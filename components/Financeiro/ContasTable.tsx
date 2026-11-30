@@ -29,7 +29,7 @@ type StatusFilterOption = 'all' | 'atrasado' | 'pendente' | 'pago';
 type ViewMode = 'grouped' | 'split';
 type SortField = 'dueDate' | 'description' | 'category' | 'amount' | 'status';
 
-const VIEW_MODE_STORAGE_KEY = 'orner_contas_view_mode';
+const VIEW_MODE_STORAGE_KEY = 'orner_contas_view_mode_v2';
 
 const formatCurrency = (value: number) => {
     if (value === undefined || value === null || isNaN(value)) return 'R$ 0,00';
@@ -94,7 +94,7 @@ const ContasTable: React.FC<ContasTableProps> = ({
             const saved = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
             if (saved === 'split' || saved === 'grouped') return saved;
         }
-        return 'grouped';
+        return 'split';
     });
     const [selectedGroup, setSelectedGroup] = useState<FinancialTransaction[] | null>(null);
     const [sortField, setSortField] = useState<SortField>('dueDate');
@@ -1090,25 +1090,12 @@ const ContasTable: React.FC<ContasTableProps> = ({
                         </div>
                     )}
 
-                    {/* Alternador Agrupado | Lado a lado */}
+                    {/* Alternador Lado a lado | Agrupado */}
                     <div
                         className="flex items-center gap-1 p-1 bg-slate-200/60 dark:bg-gray-800 rounded-lg shrink-0"
                         role="group"
                         aria-label="Modo de visualização"
                     >
-                        <button
-                            type="button"
-                            onClick={() => handleViewModeChange('grouped')}
-                            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                                viewMode === 'grouped'
-                                    ? 'bg-white dark:bg-gray-700 text-indigo-700 dark:text-indigo-300 shadow-sm'
-                                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                            }`}
-                            title="Exibir em seções agrupadas em largura total"
-                        >
-                            <GroupedRowsIcon className="w-3.5 h-3.5 shrink-0" />
-                            <span>Agrupado</span>
-                        </button>
                         <button
                             type="button"
                             onClick={() => handleViewModeChange('split')}
@@ -1121,6 +1108,19 @@ const ContasTable: React.FC<ContasTableProps> = ({
                         >
                             <SplitColumnsIcon className="w-3.5 h-3.5 shrink-0" />
                             <span>Lado a lado</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => handleViewModeChange('grouped')}
+                            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                viewMode === 'grouped'
+                                    ? 'bg-white dark:bg-gray-700 text-indigo-700 dark:text-indigo-300 shadow-sm'
+                                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                            title="Exibir em seções agrupadas em largura total"
+                        >
+                            <GroupedRowsIcon className="w-3.5 h-3.5 shrink-0" />
+                            <span>Agrupado</span>
                         </button>
                     </div>
                 </div>

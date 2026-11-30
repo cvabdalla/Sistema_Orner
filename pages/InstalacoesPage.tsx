@@ -111,6 +111,20 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
     });
 
     const [tempPainel, setTempPainel] = useState<PainelConfig>({ id: '', linhas: 1, modulos: 1, orientacao: 'Retrato' });
+    const [isClientDropdownOpen, setIsClientDropdownOpen] = useState(false);
+    const [saveNewClientToCatalog, setSaveNewClientToCatalog] = useState(true);
+    const [newClientPhone, setNewClientPhone] = useState('');
+    const clientComboboxRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (clientComboboxRef.current && !clientComboboxRef.current.contains(event.target as Node)) {
+                setIsClientDropdownOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, []);
 
     const loadData = async () => {
         setIsLoading(true);
@@ -222,6 +236,21 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
         return conflicts;
     };
 
+    const isClientAlreadyRegistered = useMemo(() => {
+        const trimmed = (apptForm.clientName || '').trim().toLowerCase();
+        if (!trimmed) return true;
+        const inLavagem = (lavagemClients || []).some(
+            lc => !lc.is_archived && lc.name?.trim().toLowerCase() === trimmed
+        );
+        if (inLavagem) return true;
+        const inOrcamentos = orcamentos.some(o => {
+            if (o.status !== 'Aprovado') return false;
+            const v = o.variants?.find(x => x.isPrincipal) || o.variants?.[0] || { formState: o.formState };
+            return (v.formState?.nomeCliente || '').trim().toLowerCase() === trimmed;
+        });
+        return inOrcamentos;
+    }, [apptForm.clientName, lavagemClients, orcamentos]);
+
     const handleSaveAppt = async (e: React.FormEvent) => {
         e.preventDefault();
         const selectedActivity = catalog.find(c => c.id === apptForm.activityId);
@@ -232,11 +261,17 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
             return;
         }
 
+        const trimmedClientName = (apptForm.clientName || '').trim();
+        if (!isPersonal && !trimmedClientName) {
+            alert("Informe ou selecione o cliente.");
+            return;
+        }
+
         const data: ActivityAppointment = {
             id: editingAppt ? editingAppt.id : `appt-${Date.now()}`,
             owner_id: currentUser.id,
             activityId: apptForm.activityId!,
-            clientName: isPersonal ? 'Agenda pessoal' : apptForm.clientName!,
+            clientName: isPersonal ? 'Agenda pessoal' : trimmedClientName,
             startDate: apptForm.startDate!,
             endDate: apptForm.endDate!,
             startTime: apptForm.startTime,
@@ -263,6 +298,24 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
         setIsSaving(true);
         try {
             await dataService.save('activity_appointments', data);
+
+            // Cadastra o novo cliente em lavagem_clients para futuras manutenções e agendamentos
+            if (!isPersonal && saveNewClientToCatalog && !isClientAlreadyRegistered && trimmedClientName) {
+                const newClient: LavagemClient = {
+                    id: `wash-cli-${Date.now()}`,
+                    owner_id: currentUser.id,
+                    name: trimmedClientName,
+                    phone: newClientPhone.trim() || undefined,
+                    cep: (apptForm.cep || '').trim(),
+                    address: (apptForm.address || '').trim(),
+                    address_number: (apptForm.number || '').trim(),
+                    complement: (apptForm.complement || '').trim(),
+                    city: (apptForm.city || '').trim(),
+                    plates_count: Number(apptForm.platesCount || 0),
+                    observations: (apptForm.observations || '').trim() || undefined,
+                };
+                await dataService.save('lavagem_clients', newClient);
+            }
 
             // Se for agendamento de atividade de instalação para cliente com orçamento aprovado, flagar "Agendamento Instalação"
             if (!isPersonal && selectedActivity?.title?.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes("instalacao")) {
@@ -297,6 +350,9 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
 
             setIsApptModalOpen(false);
             setEditingAppt(null);
+            setIsClientDropdownOpen(false);
+            setNewClientPhone('');
+            setSaveNewClientToCatalog(true);
             setApptForm({ activityId: '', clientName: '', startDate: new Date().toISOString().split('T')[0], endDate: new Date().toISOString().split('T')[0], startTime: '08:00', endTime: '12:00', isAllDay: false, cep: '', address: '', number: '', complement: '', city: '', platesCount: 0, arrangement: '', observations: '', panelsConfig: [], participantIds: [], notifyByEmail: false });
             await loadData();
         } finally { setIsSaving(false); }
@@ -334,6 +390,9 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
     const handleStartApptEdit = () => {
         if (!editingAppt) return;
         setApptForm({ ...editingAppt, participantIds: editingAppt.participantIds || [], notifyByEmail: false });
+        setIsClientDropdownOpen(false);
+        setNewClientPhone('');
+        setSaveNewClientToCatalog(false);
         setIsSummaryModalOpen(false);
         setIsApptModalOpen(true);
     };
@@ -537,31 +596,58 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
             })).sort((a, b) => a.value.localeCompare(b.value));
         }
 
-        // Outras atividades ou sem atividade selecionada: unifica os clientes relevantes com pedidos ou lavagens em aberto
-        const map = new Map<string, string>();
+        // Outras atividades (ex.: Manutenção, Visita técnica) ou sem atividade selecionada:
+        // unifica todos os clientes ativos cadastrados (lavagem_clients) + orçamentos aprovados
+        const map = new Map<string, { value: string; label: string; meta?: string }>();
         
+        // Clientes cadastrados (Clientes Solar / Manutenção / Lavagem)
+        (lavagemClients || []).forEach(lc => {
+            if (lc.is_archived) return;
+            const name = lc.name?.trim();
+            if (name && !map.has(name.toLowerCase())) {
+                const metaParts = [
+                    lc.city ? lc.city : '',
+                    lc.plates_count ? `${lc.plates_count} placas` : ''
+                ].filter(Boolean);
+                map.set(name.toLowerCase(), {
+                    value: name,
+                    label: metaParts.length > 0 ? `${name} (${metaParts.join(' · ')})` : name,
+                    meta: metaParts.join(' · ')
+                });
+            }
+        });
+
         // Clientes de orçamentos aprovados
         const approvedOrcamentos = orcamentos.filter(o => o.status === 'Aprovado');
         approvedOrcamentos.forEach(o => {
             const v = o.variants?.find(x => x.isPrincipal) || o.variants?.[0] || { formState: o.formState };
             const name = v.formState?.nomeCliente?.trim();
-            if (name && !map.has(name)) {
-                map.set(name, name);
+            if (name && !map.has(name.toLowerCase())) {
+                const plates = v.formState?.quantidadePlacas || v.formState?.qtdPlacas;
+                map.set(name.toLowerCase(), {
+                    value: name,
+                    label: plates ? `${name} (${plates} placas)` : name,
+                    meta: plates ? `${plates} placas` : undefined
+                });
             }
         });
 
-        // Clientes com lavagem em aberto
-        clientsWithOpenWashes.forEach(wc => {
-            if (wc.name && !map.has(wc.name)) {
-                map.set(wc.name, wc.name);
-            }
-        });
+        return Array.from(map.values()).sort((a, b) => a.value.localeCompare(b.value));
+    }, [catalog, apptForm.activityId, clientsWithOpenWashes, lavagemClients, orcamentos]);
 
-        return Array.from(map.entries()).map(([name, label]) => ({
-            value: name,
-            label
-        })).sort((a, b) => a.value.localeCompare(b.value));
-    }, [catalog, apptForm.activityId, clientsWithOpenWashes, orcamentos]);
+    const filteredClientOptions = useMemo(() => {
+        const query = (apptForm.clientName || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        if (!query) return clientOptions;
+        const exactMatch = clientOptions.some(
+            c => c.value.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '') === query
+        );
+        if (exactMatch) return clientOptions;
+        return clientOptions.filter(c => {
+            const normLabel = c.label.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+            const normVal = c.value.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+            return normLabel.includes(query) || normVal.includes(query);
+        });
+    }, [clientOptions, apptForm.clientName]);
 
     const approvedClients = useMemo(() => {
         const approvedOrcamentos = orcamentos.filter(o => o.status === 'Aprovado');
@@ -723,7 +809,7 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
                                     <CogIcon className="w-5 h-5" />
                                 </button>
                             )}
-                            <button onClick={() => { setEditingAppt(null); setApptForm({ activityId: '', clientName: '', startDate: new Date().toISOString().split('T')[0], endDate: new Date().toISOString().split('T')[0], startTime: '08:00', endTime: '12:00', isAllDay: false, cep: '', address: '', number: '', complement: '', city: '', platesCount: 0, arrangement: '', observations: '', panelsConfig: [], participantIds: [], notifyByEmail: false }); setIsApptModalOpen(true); }} className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 text-white rounded-xl font-bold text-[11px] shadow-xl shadow-indigo-600/20 hover:bg-indigo-700 transition-all active:scale-95">
+                            <button onClick={() => { setEditingAppt(null); setIsClientDropdownOpen(false); setNewClientPhone(''); setSaveNewClientToCatalog(true); setApptForm({ activityId: '', clientName: '', startDate: new Date().toISOString().split('T')[0], endDate: new Date().toISOString().split('T')[0], startTime: '08:00', endTime: '12:00', isAllDay: false, cep: '', address: '', number: '', complement: '', city: '', platesCount: 0, arrangement: '', observations: '', panelsConfig: [], participantIds: [], notifyByEmail: false }); setIsApptModalOpen(true); }} className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 text-white rounded-xl font-bold text-[11px] shadow-xl shadow-indigo-600/20 hover:bg-indigo-700 transition-all active:scale-95">
                                 <PlusIcon className="w-4 h-4" /> Agendar serviço
                             </button>
                         </div>
@@ -969,24 +1055,143 @@ const InstalacoesPage: React.FC<InstalacoesPageProps> = ({ currentUser }) => {
                         {!isPersonalForm && (
                             <div className="bg-white dark:bg-gray-800 p-3.5 rounded-2xl border border-gray-100 dark:border-gray-700 space-y-3 shadow-sm">
                                 <SectionHeader icon={<MapIcon />} title="Localização do serviço" color="bg-teal-600" />
-                                <div>
-                                    <label className="block text-[9px] font-bold text-gray-400 mb-1 ml-1">Cliente</label>
-                                    <select
-                                        required
-                                        value={apptForm.clientName || ''}
-                                        onChange={e => handleClientNameChange(e.target.value)}
-                                        className="w-full rounded-xl border-transparent bg-gray-50 dark:bg-gray-700 p-2.5 text-xs font-bold text-gray-800 dark:text-white shadow-sm outline-none focus:ring-2 focus:ring-indigo-500/20 cursor-pointer"
-                                    >
-                                        <option value="">Selecione o cliente...</option>
-                                        {apptForm.clientName && !clientOptions.some(o => o.value === apptForm.clientName) && (
-                                            <option value={apptForm.clientName}>{apptForm.clientName}</option>
+                                <div ref={clientComboboxRef} className="relative">
+                                    <div className="flex items-center justify-between mb-1 ml-1">
+                                        <label className="block text-[9px] font-bold text-gray-400">Cliente</label>
+                                        {apptForm.clientName?.trim() && !isClientAlreadyRegistered && (
+                                            <span className="text-[10px] font-semibold text-teal-600 dark:text-teal-400">
+                                                Cliente novo (fora da lista)
+                                            </span>
                                         )}
-                                        {clientOptions.map(c => (
-                                            <option key={c.value} value={c.value}>
-                                                {c.label}
-                                            </option>
-                                        ))}
-                                    </select>
+                                    </div>
+                                    <div className="relative flex items-center">
+                                        <input
+                                            required
+                                            type="text"
+                                            value={apptForm.clientName || ''}
+                                            onFocus={() => setIsClientDropdownOpen(true)}
+                                            onChange={e => {
+                                                handleClientNameChange(e.target.value);
+                                                setIsClientDropdownOpen(true);
+                                            }}
+                                            onKeyDown={e => {
+                                                if (e.key === 'Escape') setIsClientDropdownOpen(false);
+                                            }}
+                                            placeholder="Selecione ou digite o nome do cliente..."
+                                            autoComplete="off"
+                                            className="w-full rounded-xl border border-transparent focus:border-teal-400 bg-gray-50 dark:bg-gray-700 p-2.5 pr-14 text-xs font-bold text-gray-800 dark:text-white shadow-sm outline-none focus:ring-2 focus:ring-teal-500/20"
+                                        />
+                                        <div className="absolute right-1.5 flex items-center gap-0.5">
+                                            {apptForm.clientName && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        handleClientNameChange('');
+                                                        setNewClientPhone('');
+                                                        setIsClientDropdownOpen(true);
+                                                    }}
+                                                    className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg transition-colors"
+                                                    title="Limpar cliente"
+                                                >
+                                                    <XCircleIcon className="w-4 h-4" />
+                                                </button>
+                                            )}
+                                            <button
+                                                type="button"
+                                                onClick={() => setIsClientDropdownOpen(prev => !prev)}
+                                                className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 rounded-lg transition-colors"
+                                                title="Ver lista de clientes"
+                                            >
+                                                <ChevronDownIcon className={`w-4 h-4 transition-transform ${isClientDropdownOpen ? 'rotate-180' : ''}`} />
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {isClientDropdownOpen && (
+                                        <div className="absolute z-40 mt-1.5 w-full bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-600 shadow-xl max-h-56 overflow-y-auto custom-scrollbar">
+                                            {filteredClientOptions.length > 0 ? (
+                                                <div className="py-1">
+                                                    {filteredClientOptions.map(c => (
+                                                        <button
+                                                            key={c.value}
+                                                            type="button"
+                                                            onClick={() => {
+                                                                handleClientNameChange(c.value);
+                                                                setIsClientDropdownOpen(false);
+                                                            }}
+                                                            className={`w-full text-left px-3 py-2 text-xs font-semibold flex items-center justify-between gap-2 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 transition-colors ${
+                                                                apptForm.clientName?.trim().toLowerCase() === c.value.trim().toLowerCase()
+                                                                    ? 'bg-indigo-50/80 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300'
+                                                                    : 'text-gray-700 dark:text-gray-200'
+                                                            }`}
+                                                        >
+                                                            <span className="truncate">{c.label}</span>
+                                                            {apptForm.clientName?.trim().toLowerCase() === c.value.trim().toLowerCase() && (
+                                                                <CheckCircleIcon className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                                            )}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            ) : (
+                                                <div className="p-3 text-center text-[11px] text-gray-400 font-medium">
+                                                    Nenhum cliente encontrado na lista.
+                                                </div>
+                                            )}
+
+                                            {apptForm.clientName?.trim() && !isClientAlreadyRegistered && (
+                                                <div className="border-t border-gray-100 dark:border-gray-700 p-1.5 bg-teal-50/60 dark:bg-teal-950/20">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setSaveNewClientToCatalog(true);
+                                                            setIsClientDropdownOpen(false);
+                                                        }}
+                                                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-semibold text-teal-700 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-900/40 transition-colors text-left"
+                                                    >
+                                                        <PlusIcon className="w-3.5 h-3.5 shrink-0" />
+                                                        <span className="truncate">Usar e cadastrar "{apptForm.clientName.trim()}"</span>
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
+
+                                    {/* Opção de cadastrar automaticamente o novo cliente para futuras manutenções */}
+                                    {apptForm.clientName?.trim() && !isClientAlreadyRegistered && (
+                                        <div className="mt-2.5 p-3 rounded-xl bg-teal-50/70 dark:bg-teal-950/25 border border-teal-200/80 dark:border-teal-800/60 space-y-2.5">
+                                            <label className="flex items-start gap-2.5 cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={saveNewClientToCatalog}
+                                                    onChange={e => setSaveNewClientToCatalog(e.target.checked)}
+                                                    className="mt-0.5 w-4 h-4 rounded text-teal-600 border-teal-300 focus:ring-teal-500 cursor-pointer"
+                                                />
+                                                <div className="flex-1 min-w-0">
+                                                    <span className="block text-xs font-bold text-teal-900 dark:text-teal-200">
+                                                        Salvar cliente no cadastro para futuras manutenções
+                                                    </span>
+                                                    <span className="block text-[10px] text-teal-700/80 dark:text-teal-400/90 mt-0.5">
+                                                        Nome, endereço, quantidade de placas e telefone ficarão salvos automaticamente na lista de clientes.
+                                                    </span>
+                                                </div>
+                                            </label>
+
+                                            {saveNewClientToCatalog && (
+                                                <div className="pt-1">
+                                                    <label className="block text-[9px] font-bold text-teal-700 dark:text-teal-300 mb-1 ml-0.5">
+                                                        Telefone / WhatsApp do cliente (opcional)
+                                                    </label>
+                                                    <input
+                                                        type="text"
+                                                        value={newClientPhone}
+                                                        onChange={e => setNewClientPhone(e.target.value)}
+                                                        placeholder="(00) 00000-0000"
+                                                        className="w-full rounded-xl border border-teal-200/80 dark:border-teal-800 bg-white dark:bg-gray-800 px-3 py-2 text-xs font-semibold text-gray-800 dark:text-white outline-none focus:ring-2 focus:ring-teal-500/20"
+                                                    />
+                                                </div>
+                                            )}
+                                        </div>
+                                    )}
                                 </div>
                                 <div className="grid grid-cols-12 gap-2">
                                     <div className="col-span-4"><label className="block text-[9px] font-bold text-gray-400 mb-1 ml-1">CEP</label><input type="text" value={apptForm.cep} onChange={e => setApptForm({...apptForm, cep: e.target.value})} className="w-full rounded-xl border-transparent bg-gray-50 dark:bg-gray-700 p-2 text-xs font-bold shadow-sm" /></div>

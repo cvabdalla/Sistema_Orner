@@ -454,8 +454,8 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
     const TabButton: React.FC<{tabId: FinanceiroTab, label: string}> = ({ tabId, label }) => (
         <button
             onClick={() => setActiveTab(tabId)}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-all shrink-0 whitespace-nowrap ${
-                activeTab === tabId ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
+            className={`px-2.5 xl:px-3 py-1.5 text-xs font-semibold rounded-lg transition-all shrink-0 whitespace-nowrap ${
+                activeTab === tabId ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 dark:text-gray-400 hover:text-slate-900 dark:hover:text-gray-200'
             }`}
         >
             {label}
@@ -511,9 +511,9 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
 
     return (
         <div className="space-y-5 animate-fade-in">
-            <div className="flex flex-col 2xl:flex-row justify-between items-start 2xl:items-center gap-3 w-full">
+            <div className="flex flex-col min-[1440px]:flex-row justify-between items-start min-[1440px]:items-center gap-2.5 w-full">
                 {view === 'dashboard' ? (
-                    <div className="bg-white dark:bg-gray-800 p-1 rounded-xl border border-slate-200 dark:border-gray-700 flex flex-wrap items-center gap-1 shrink-0">
+                    <div className="bg-white dark:bg-gray-800 p-1 rounded-xl border border-slate-200 dark:border-gray-700 flex flex-wrap items-center gap-0.5 shrink-0">
                         <TabButton tabId="visaoGeral" label="Visão geral" />
                         <TabButton tabId="aReceber" label="A receber" />
                         <TabButton tabId="aPagar" label="A pagar" />
@@ -527,7 +527,7 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
                     </div>
                 )}
                 
-                <div className="flex flex-wrap items-center gap-2 w-full 2xl:w-auto 2xl:justify-end">
+                <div className="flex items-center gap-1.5 w-full min-[1440px]:w-auto min-[1440px]:justify-end">
                     {view === 'dre' && (
                         <div className="flex flex-wrap items-center gap-3 ml-auto">
                              <div className="flex items-center gap-2 bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700 rounded-xl px-4 h-11 shadow-sm">
@@ -584,36 +584,36 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
                     )}
 
                     {view !== 'dre' && (
-                        <div className="flex flex-wrap items-center gap-2">
-                             <div className="flex items-center gap-1.5 bg-white dark:bg-gray-800 px-2.5 rounded-xl border border-slate-200 dark:border-gray-700 shrink-0 h-9">
-                                <TableIcon className="w-4 h-4 text-slate-400 shrink-0" />
+                        <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 w-full min-[1440px]:w-auto">
+                             <div className="flex items-center gap-1.5 bg-white dark:bg-gray-800 px-2 rounded-xl border border-slate-200 dark:border-gray-700 shrink-0 h-9">
+                                <TableIcon className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                                 <select 
                                     value={selectedBankFilter} 
                                     onChange={(e) => setSelectedBankFilter(e.target.value)} 
-                                    className="bg-transparent border-none text-xs font-semibold text-slate-700 dark:text-slate-200 focus:ring-0 p-0 pr-6 cursor-pointer h-full outline-none"
+                                    className="bg-transparent border-none text-xs font-semibold text-slate-700 dark:text-slate-200 focus:ring-0 p-0 pr-5 cursor-pointer h-full outline-none max-w-[135px] truncate"
                                 >
                                     <option value="all">Todos os bancos</option>
                                     {bankAccounts.map(b => <option key={b.id} value={b.id}>{b.accountName}</option>)}
                                 </select>
                              </div>
 
-                             <div className="flex items-center gap-1 bg-white dark:bg-gray-800 px-1.5 rounded-xl border border-slate-200 dark:border-gray-700 shrink-0 h-9">
+                             <div className="flex items-center gap-0.5 bg-white dark:bg-gray-800 px-1 rounded-xl border border-slate-200 dark:border-gray-700 shrink-0 h-9">
                                 <button
                                     type="button"
                                     onClick={() => shiftMonthRange(-1)}
-                                    className="px-1.5 py-1 text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 rounded-md hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors text-xs font-bold"
+                                    className="px-1.5 py-1 text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 rounded-md hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors text-xs font-bold leading-none"
                                     title="Mês anterior"
                                 >
                                     ‹
                                 </button>
-                                <CalendarIcon className="w-3.5 h-3.5 text-slate-400 shrink-0 ml-0.5" />
-                                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="bg-transparent border-none text-xs font-semibold text-slate-700 dark:text-slate-200 focus:ring-0 p-0 cursor-pointer w-[108px] text-center tabular-nums" />
+                                <CalendarIcon className="hidden 2xl:block w-3.5 h-3.5 text-slate-400 shrink-0 ml-0.5" />
+                                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="bg-transparent border-none text-xs font-semibold text-slate-700 dark:text-slate-200 focus:ring-0 p-0 cursor-pointer w-[106px] text-center tabular-nums" />
                                 <span className="text-slate-400 text-xs">–</span>
-                                <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="bg-transparent border-none text-xs font-semibold text-slate-700 dark:text-slate-200 focus:ring-0 p-0 cursor-pointer w-[108px] text-center tabular-nums" />
+                                <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="bg-transparent border-none text-xs font-semibold text-slate-700 dark:text-slate-200 focus:ring-0 p-0 cursor-pointer w-[106px] text-center tabular-nums" />
                                 <button
                                     type="button"
                                     onClick={() => shiftMonthRange(1)}
-                                    className="px-1.5 py-1 text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 rounded-md hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors text-xs font-bold"
+                                    className="px-1.5 py-1 text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 rounded-md hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors text-xs font-bold leading-none"
                                     title="Próximo mês"
                                 >
                                     ›
@@ -622,7 +622,7 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
 
                              <button 
                                 onClick={() => setImportModalOpen(true)}
-                                className="flex items-center gap-1.5 px-3 bg-white hover:bg-slate-50 dark:bg-gray-800 dark:hover:bg-gray-700/60 border border-slate-200 dark:border-gray-700 rounded-xl text-slate-700 dark:text-slate-200 font-semibold text-xs transition-colors h-9 cursor-pointer shrink-0 whitespace-nowrap"
+                                className="flex items-center gap-1.5 px-2.5 bg-white hover:bg-slate-50 dark:bg-gray-800 dark:hover:bg-gray-700/60 border border-slate-200 dark:border-gray-700 rounded-xl text-slate-700 dark:text-slate-200 font-semibold text-xs transition-colors h-9 cursor-pointer shrink-0 whitespace-nowrap"
                              >
                                 <UploadIcon className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                                 <span>Importar extrato</span>
@@ -630,7 +630,7 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
 
                             <button 
                                 onClick={() => handleOpenModal(undefined, activeTab === 'aReceber' ? 'receita' : activeTab === 'aPagar' ? 'despesa' : undefined)} 
-                                className="flex items-center gap-1.5 px-3.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 shadow-sm font-semibold text-xs transition-colors h-9 cursor-pointer shrink-0 whitespace-nowrap"
+                                className="flex items-center gap-1.5 px-3 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 shadow-sm font-semibold text-xs transition-colors h-9 cursor-pointer shrink-0 whitespace-nowrap"
                             >
                                 <AddIcon className="w-4 h-4 shrink-0" />
                                 <span>Nova transação</span>
