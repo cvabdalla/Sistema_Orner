@@ -15,12 +15,12 @@ const WelcomePage: React.FC<WelcomePageProps> = ({ currentUser, userPermissions,
     const allowedModules = React.useMemo(() => {
         const isAdmin = userPermissions.includes('ALL');
         
-        return MENU_ITEMS.map(item => {
+        return MENU_ITEMS.filter(item => !item.hidden).map(item => {
             if (item.id === 'DASHBOARD') return null;
 
             if (item.children) {
                 const allowedChildren = item.children.filter(child => 
-                    isAdmin || userPermissions.includes(child.id as string)
+                    !child.hidden && (isAdmin || userPermissions.includes(child.id as string))
                 );
                 if (allowedChildren.length > 0) {
                     return { ...item, children: allowedChildren };

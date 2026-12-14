@@ -205,10 +205,22 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     address_number: "",
     complement: "",
     city: "",
+    uf: "",
     plates_count: 0,
     installation_end_date: "",
     observations: "",
   });
+  const [approvalMissingFields, setApprovalMissingFields] = useState<string[]>(
+    [],
+  );
+  const [matchedClientIdForUpdate, setMatchedClientIdForUpdate] =
+    useState<string>("");
+  const [pricingBlockedOrcamento, setPricingBlockedOrcamento] =
+    useState<SavedOrcamento | null>(null);
+  const [approvalToast, setApprovalToast] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
   const lastFetchedCep = useRef("");
   const [orcamentoToDeleteId, setOrcamentoToDeleteId] = useState<number | null>(
     null,
@@ -1283,6 +1295,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     updatedFormState,
     pular_lavagem,
     clienteExistenteId,
+    clientId,
     tipo_aprovacao,
     clientNameForSales,
     dateForSales,
@@ -1291,6 +1304,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     updatedFormState: any;
     pular_lavagem: boolean;
     clienteExistenteId?: string;
+    clientId?: string;
     tipo_aprovacao: "novo_cliente" | "cliente_existente" | "sem_cliente";
     clientNameForSales: string;
     dateForSales: string;
@@ -1330,6 +1344,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
       formState: updatedFormState,
       variants: updatedVariants,
       pular_lavagem,
+      client_id: clientId || clienteExistenteId || orcamento.client_id || undefined,
       clienteExistenteId: clienteExistenteId || undefined,
       tipo_aprovacao,
     };
@@ -1428,16 +1443,239 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
 
     setIsClientModalOpen(false);
     setSelectedOrcamentoToApprove(null);
+    setApprovalMissingFields([]);
+    setMatchedClientIdForUpdate("");
     await loadData();
+  };
+
+  const isSolarV2Orcamento = (orc: SavedOrcamento): boolean =>
+    Boolean(
+      orc.version === 2 ||
+        orc.formState?.solarV2 ||
+        orc.variants?.some((v) => v.formState?.solarV2FormState),
+    );
+
+  const evaluateSolarV2Approval = (orcamento: SavedOrcamento) => {
+    const variant = orcamento.variants?.find((v) => v.isPrincipal) ||
+      orcamento.variants?.[0] || {
+        id: "default",
+        name: "Principal",
+        isPrincipal: true,
+        formState: orcamento.formState || {},
+        calculated: orcamento.calculated || {},
+      };
+    const fs = variant.formState || {};
+    const calc = variant.calculated || {};
+    const solarClient = fs.solarV2FormState?.client || {};
+
+    const commercialPrice = parseSafeNumber(
+      calc.precoVendaFinal || calc.valorFinalSistema || 0,
+    );
+    const hasValidPricing =
+      commercialPrice > 0 && fs.solarV2Validated !== false;
+
+    const explicitClientId =
+      orcamento.client_id ||
+      orcamento.clienteExistenteId ||
+      fs.clienteExistenteId ||
+      (solarClient.clientId ? String(solarClient.clientId) : "");
+
+    const rawName = String(solarClient.name || fs.nomeCliente || "").trim();
+    const normalizedName = rawName.toLowerCase();
+
+    const matchedExistingClient =
+      lavagemClients.find(
+        (c) =>
+          (explicitClientId && c.id === explicitClientId) ||
+          c.id === `wash-auto-${orcamento.id}`,
+      ) ||
+      (normalizedName
+        ? lavagemClients.find(
+            (c) => (c.name || "").trim().toLowerCase() === normalizedName,
+          )
+        : undefined);
+
+    const merged = {
+      name: (
+        solarClient.name ||
+        fs.nomeCliente ||
+        matchedExistingClient?.name ||
+        ""
+      ).trim(),
+      phone: String(
+        solarClient.phone ||
+          fs.telefoneTitular ||
+          matchedExistingClient?.phone ||
+          "",
+      ).trim(),
+      cep: String(
+        solarClient.cep || fs.cep || matchedExistingClient?.cep || "",
+      ).trim(),
+      address: String(
+        solarClient.address ||
+          fs.enderecoCompleto ||
+          matchedExistingClient?.address ||
+          "",
+      ).trim(),
+      address_number: String(
+        solarClient.addressNumber ||
+          fs.numero ||
+          matchedExistingClient?.address_number ||
+          "",
+      ).trim(),
+      neighborhood: String(
+        solarClient.neighborhood ||
+          fs.bairro ||
+          matchedExistingClient?.neighborhood ||
+          "",
+      ).trim(),
+      complement: String(
+        solarClient.complement ||
+          fs.complemento ||
+          matchedExistingClient?.complement ||
+          "",
+      ).trim(),
+      city: String(
+        solarClient.city || fs.cidade || matchedExistingClient?.city || "",
+      ).trim(),
+      uf: String(
+        solarClient.uf || fs.uf || matchedExistingClient?.uf || "",
+      ).trim(),
+      document: String(
+        solarClient.document ||
+          fs.cpfCnpj ||
+          matchedExistingClient?.document ||
+          "",
+      ).trim(),
+      email: String(
+        solarClient.email || fs.email || matchedExistingClient?.email || "",
+      ).trim(),
+      consumer_unit: String(
+        solarClient.consumerUnit ||
+          fs.unidadeConsumidora ||
+          matchedExistingClient?.consumer_unit ||
+          "",
+      ).trim(),
+      segment: String(
+        solarClient.segment || matchedExistingClient?.segment || "Residencial",
+      ).trim(),
+      plates_count:
+        Number(calc.placasQtd) || Number(fs.terceiroInstalacaoQtd) || 0,
+    };
+
+    const missingFields: string[] = [];
+    if (!merged.name) missingFields.push("Nome completo");
+    if (merged.phone.replace(/\D/g, "").length < 10)
+      missingFields.push("Telefone / WhatsApp");
+    if (merged.cep.replace(/\D/g, "").length !== 8) missingFields.push("CEP");
+    if (!merged.address) missingFields.push("Logradouro / Endereço");
+    if (!merged.address_number) missingFields.push("Número do endereço");
+    if (!merged.city) missingFields.push("Cidade");
+    if (merged.plates_count <= 0) missingFields.push("Quantidade de placas");
+
+    return {
+      variant,
+      fs,
+      calc,
+      solarClient,
+      hasValidPricing,
+      matchedExistingClient,
+      merged,
+      missingFields,
+    };
+  };
+
+  const buildSyncedSolarV2FormState = (
+    baseFs: Record<string, any>,
+    clientData: {
+      clientId?: string;
+      name: string;
+      phone: string;
+      cep: string;
+      address: string;
+      address_number: string;
+      complement: string;
+      city: string;
+      uf?: string;
+      plates_count?: number;
+      observations?: string;
+      installation_end_date?: string;
+    },
+    extraFlags?: Record<string, any>,
+  ) => {
+    const existingV2State = baseFs.solarV2FormState;
+    return {
+      ...baseFs,
+      nomeCliente: clientData.name,
+      telefoneTitular: clientData.phone,
+      cep: clientData.cep,
+      enderecoCompleto: clientData.address,
+      cidade: clientData.city,
+      uf: clientData.uf || baseFs.uf || "",
+      numero: clientData.address_number,
+      complemento: clientData.complement,
+      ...(clientData.plates_count !== undefined
+        ? { terceiroInstalacaoQtd: clientData.plates_count }
+        : {}),
+      ...(clientData.observations !== undefined
+        ? { observacoesCliente: clientData.observations }
+        : {}),
+      ...(clientData.installation_end_date !== undefined
+        ? { installation_end_date: clientData.installation_end_date }
+        : {}),
+      ...(existingV2State
+        ? {
+            solarV2FormState: {
+              ...existingV2State,
+              client: {
+                ...(existingV2State.client || {}),
+                ...(clientData.clientId ? { clientId: clientData.clientId } : {}),
+                name: clientData.name,
+                phone: clientData.phone,
+                cep: clientData.cep,
+                address: clientData.address,
+                addressNumber: clientData.address_number,
+                complement: clientData.complement,
+                city: clientData.city,
+                uf: clientData.uf || existingV2State.client?.uf || "",
+              },
+            },
+          }
+        : {}),
+      ...(extraFlags || {}),
+    };
   };
 
   const handleSaveApproveClient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedOrcamentoToApprove) return;
+
+    const isV2 = isSolarV2Orcamento(selectedOrcamentoToApprove);
+    if (isV2) {
+      const missingNow: string[] = [];
+      if (!(clientForm.name || "").trim()) missingNow.push("Nome completo");
+      if ((clientForm.phone || "").replace(/\D/g, "").length < 10)
+        missingNow.push("Telefone / WhatsApp");
+      if ((clientForm.cep || "").replace(/\D/g, "").length !== 8)
+        missingNow.push("CEP");
+      if (!(clientForm.address || "").trim())
+        missingNow.push("Logradouro / Endereço");
+      if (!(clientForm.address_number || "").trim())
+        missingNow.push("Número do endereço");
+      if (!(clientForm.city || "").trim()) missingNow.push("Cidade");
+      if ((Number(clientForm.plates_count) || 0) <= 0)
+        missingNow.push("Quantidade de placas");
+
+      if (missingNow.length > 0) {
+        setApprovalMissingFields(missingNow);
+        return;
+      }
+    }
+
     setIsSavingClient(true);
 
     try {
-      let variant =
+      const variant =
         selectedOrcamentoToApprove.variants?.find((v) => v.isPrincipal) ||
         selectedOrcamentoToApprove.variants?.[0] || {
           id: "default",
@@ -1447,65 +1685,146 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
           calculated: selectedOrcamentoToApprove.calculated || {},
         };
 
-      // Map edited modal inputs into the budget variant fields so they persist within the budget itself
-      const updatedFormState = {
-        ...(variant.formState || {}),
-        nomeCliente: clientForm.name,
-        telefoneTitular: clientForm.phone,
-        cep: clientForm.cep,
-        enderecoCompleto: clientForm.address,
-        cidade: clientForm.city,
-        numero: clientForm.address_number,
-        complemento: clientForm.complement,
-        terceiroInstalacaoQtd: clientForm.plates_count,
-        observacoesCliente: clientForm.observations,
-        installation_end_date: clientForm.installation_end_date,
-        dataOrcamento: new Date().toISOString().split("T")[0],
-        naoCadastrarLavagem: false,
-        pular_lavagem: false,
-      };
+      const today = new Date().toISOString().split("T")[0];
+      const existingToUpdate = matchedClientIdForUpdate
+        ? lavagemClients.find((c) => c.id === matchedClientIdForUpdate)
+        : undefined;
+      const isExistingDistinctClient =
+        Boolean(existingToUpdate) &&
+        existingToUpdate!.id !== `wash-auto-${selectedOrcamentoToApprove.id}`;
+      const alreadyCountedPlates = Boolean(
+        variant.formState?.solarV2PlatesSummed ||
+          selectedOrcamentoToApprove.lavagem_cadastrada,
+      );
+      const budgetPlates = Number(clientForm.plates_count) || 0;
+      const willSumPlates =
+        isExistingDistinctClient && !alreadyCountedPlates && budgetPlates > 0;
+
+      const targetClientId = existingToUpdate
+        ? existingToUpdate.id
+        : `wash-auto-${selectedOrcamentoToApprove.id}`;
+      const finalPlatesCount = willSumPlates
+        ? (Number(existingToUpdate!.plates_count) || 0) + budgetPlates
+        : isExistingDistinctClient
+          ? Number(existingToUpdate!.plates_count) || budgetPlates
+          : budgetPlates;
+
+      const updatedFormState = buildSyncedSolarV2FormState(
+        variant.formState || {},
+        {
+          clientId: targetClientId,
+          name: clientForm.name || "Cliente Solar",
+          phone: clientForm.phone || "",
+          cep: clientForm.cep || "",
+          address: clientForm.address || "",
+          address_number: clientForm.address_number || "",
+          complement: clientForm.complement || "",
+          city: clientForm.city || "",
+          uf: clientForm.uf || variant.formState?.uf || "",
+          plates_count: budgetPlates,
+          observations: clientForm.observations || "",
+          installation_end_date: clientForm.installation_end_date || today,
+        },
+        {
+          dataOrcamento: today,
+          naoCadastrarLavagem: false,
+          pular_lavagem: false,
+          ...(isExistingDistinctClient
+            ? { clienteExistenteId: targetClientId }
+            : {}),
+          ...(isV2 ? { solarV2PlatesSummed: true } : {}),
+        },
+      );
 
       // Salva ou atualiza em lavagem_clients
-      const clientId = `wash-auto-${selectedOrcamentoToApprove.id}`;
-      const newWashClient: LavagemClient = {
-        id: clientId,
-        owner_id: selectedOrcamentoToApprove.owner_id,
+      const solarV2ClientRef = variant.formState?.solarV2FormState?.client || {};
+      const savedWashClient: LavagemClient = {
+        ...(existingToUpdate || {}),
+        id: targetClientId,
+        owner_id:
+          existingToUpdate?.owner_id || selectedOrcamentoToApprove.owner_id,
         name: clientForm.name || "Cliente Solar",
         cep: clientForm.cep || "",
         address: clientForm.address || "",
         address_number: clientForm.address_number || "",
+        neighborhood:
+          clientForm.neighborhood ||
+          solarV2ClientRef.neighborhood ||
+          variant.formState?.bairro ||
+          existingToUpdate?.neighborhood ||
+          "",
         complement: clientForm.complement || "",
         city: clientForm.city || "",
-        plates_count: Number(clientForm.plates_count) || 0,
+        uf: clientForm.uf || existingToUpdate?.uf || "",
+        plates_count: finalPlatesCount,
         phone: clientForm.phone || "",
+        document:
+          clientForm.document ||
+          solarV2ClientRef.document ||
+          variant.formState?.cpfCnpj ||
+          existingToUpdate?.document ||
+          "",
+        email:
+          clientForm.email ||
+          solarV2ClientRef.email ||
+          variant.formState?.email ||
+          existingToUpdate?.email ||
+          "",
+        consumer_unit:
+          clientForm.consumer_unit ||
+          solarV2ClientRef.consumerUnit ||
+          variant.formState?.unidadeConsumidora ||
+          existingToUpdate?.consumer_unit ||
+          "",
+        segment:
+          clientForm.segment ||
+          solarV2ClientRef.segment ||
+          existingToUpdate?.segment ||
+          "Residencial",
         observations:
           clientForm.observations ||
+          existingToUpdate?.observations ||
           `Importado via orçamento em ${new Date().toLocaleDateString("pt-BR")}.`,
         installation_end_date:
           clientForm.installation_end_date ||
-          new Date().toISOString().split("T")[0],
+          existingToUpdate?.installation_end_date ||
+          today,
       };
-      await dataService.save("lavagem_clients", newWashClient);
+      await dataService.save("lavagem_clients", savedWashClient);
       setLavagemClients((prev) => [
-        ...prev.filter((c) => c.id !== clientId),
-        newWashClient,
+        ...prev.filter((c) => c.id !== targetClientId),
+        savedWashClient,
       ]);
 
       await saveApprovalToOrcamentoAndSales({
         orcamento: selectedOrcamentoToApprove,
         updatedFormState,
         pular_lavagem: false,
-        tipo_aprovacao: "novo_cliente",
-        clientNameForSales: clientForm.name || "",
-        dateForSales:
-          clientForm.installation_end_date ||
-          new Date().toISOString().split("T")[0],
+        clientId: targetClientId,
+        clienteExistenteId: isExistingDistinctClient
+          ? targetClientId
+          : undefined,
+        tipo_aprovacao: isExistingDistinctClient
+          ? "cliente_existente"
+          : "novo_cliente",
+        clientNameForSales: savedWashClient.name,
+        dateForSales: savedWashClient.installation_end_date || today,
       });
 
-      alert("Novo cliente solar cadastrado e orçamento APROVADO com sucesso!");
+      setApprovalToast({
+        type: "success",
+        message: willSumPlates
+          ? `Cadastro atualizado e orçamento aprovado! "${savedWashClient.name}" recebeu +${budgetPlates} placas (total: ${finalPlatesCount} placas).`
+          : isExistingDistinctClient
+            ? `Cadastro atualizado e orçamento aprovado para "${savedWashClient.name}".`
+            : `Cliente "${savedWashClient.name}" cadastrado e orçamento aprovado com sucesso!`,
+      });
     } catch (err) {
       console.error("Erro ao aprovar orçamento e salvar cliente:", err);
-      alert("Ocorreu um erro ao salvar o cadastro.");
+      setApprovalToast({
+        type: "error",
+        message: "Ocorreu um erro ao salvar o cadastro e aprovar o orçamento.",
+      });
     } finally {
       setIsSavingClient(false);
     }
@@ -1515,20 +1834,26 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     if (e) e.preventDefault();
     if (!selectedOrcamentoToApprove) return;
     if (!selectedExistingClientId) {
-      alert("Por favor, selecione um cliente existente na lista.");
+      setApprovalToast({
+        type: "error",
+        message: "Por favor, selecione um cliente existente na lista.",
+      });
       return;
     }
     const existingClient = lavagemClients.find(
       (c) => c.id === selectedExistingClientId,
     );
     if (!existingClient) {
-      alert("Cliente selecionado não encontrado.");
+      setApprovalToast({
+        type: "error",
+        message: "Cliente selecionado não encontrado.",
+      });
       return;
     }
 
     setIsSavingClient(true);
     try {
-      let variant =
+      const variant =
         selectedOrcamentoToApprove.variants?.find((v) => v.isPrincipal) ||
         selectedOrcamentoToApprove.variants?.[0] || {
           id: "default",
@@ -1557,24 +1882,31 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
         );
       }
 
-      const updatedFormState = {
-        ...(variant.formState || {}),
-        nomeCliente: existingClient.name,
-        telefoneTitular:
-          existingClient.phone || variant.formState?.telefoneTitular || "",
-        cep: existingClient.cep || variant.formState?.cep || "",
-        enderecoCompleto:
-          existingClient.address || variant.formState?.enderecoCompleto || "",
-        cidade: existingClient.city || variant.formState?.cidade || "",
-        numero:
-          existingClient.address_number || variant.formState?.numero || "",
-        complemento:
-          existingClient.complement || variant.formState?.complemento || "",
-        clienteExistenteId: existingClient.id,
-        dataOrcamento: new Date().toISOString().split("T")[0],
-        naoCadastrarLavagem: false,
-        pular_lavagem: false,
-      };
+      const updatedFormState = buildSyncedSolarV2FormState(
+        variant.formState || {},
+        {
+          clientId: existingClient.id,
+          name: existingClient.name,
+          phone:
+            existingClient.phone || variant.formState?.telefoneTitular || "",
+          cep: existingClient.cep || variant.formState?.cep || "",
+          address:
+            existingClient.address || variant.formState?.enderecoCompleto || "",
+          address_number:
+            existingClient.address_number || variant.formState?.numero || "",
+          complement:
+            existingClient.complement || variant.formState?.complemento || "",
+          city: existingClient.city || variant.formState?.cidade || "",
+          uf: existingClient.uf || variant.formState?.uf || "",
+        },
+        {
+          clienteExistenteId: existingClient.id,
+          dataOrcamento: new Date().toISOString().split("T")[0],
+          naoCadastrarLavagem: false,
+          pular_lavagem: false,
+          ...(shouldAddPlatesToExisting ? { solarV2PlatesSummed: true } : {}),
+        },
+      );
 
       await saveApprovalToOrcamentoAndSales({
         orcamento: selectedOrcamentoToApprove,
@@ -1588,12 +1920,16 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
           new Date().toISOString().split("T")[0],
       });
 
-      alert(
-        `Orçamento APROVADO com sucesso e vinculado ao cliente "${existingClient.name}"!`,
-      );
+      setApprovalToast({
+        type: "success",
+        message: `Orçamento aprovado e vinculado ao cliente "${existingClient.name}".`,
+      });
     } catch (err) {
       console.error("Erro ao vincular cliente existente:", err);
-      alert("Ocorreu um erro ao vincular o cliente.");
+      setApprovalToast({
+        type: "error",
+        message: "Ocorreu um erro ao vincular o cliente.",
+      });
     } finally {
       setIsSavingClient(false);
     }
@@ -1604,7 +1940,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     setIsSavingClient(true);
 
     try {
-      let variant =
+      const variant =
         selectedOrcamentoToApprove.variants?.find((v) => v.isPrincipal) ||
         selectedOrcamentoToApprove.variants?.[0] || {
           id: "default",
@@ -1635,12 +1971,17 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
           new Date().toISOString().split("T")[0],
       });
 
-      alert(
-        "Orçamento APROVADO com sucesso sem cadastro de cliente solar (ideal para componentes extras)!",
-      );
+      setApprovalToast({
+        type: "success",
+        message:
+          "Orçamento aprovado sem cadastro de cliente solar (componentes extras).",
+      });
     } catch (err) {
       console.error("Erro ao aprovar orçamento sem cliente:", err);
-      alert("Ocorreu um erro ao aprovar o orçamento.");
+      setApprovalToast({
+        type: "error",
+        message: "Ocorreu um erro ao aprovar o orçamento.",
+      });
     } finally {
       setIsSavingClient(false);
     }
@@ -1665,7 +2006,10 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
       await dataService.save("orcamentos", updatedOrcamento);
     } catch (err) {
       console.error("Erro ao salvar motivo de perda:", err);
-      alert("Ocorreu um erro ao salvar o motivo da perda do orçamento.");
+      setApprovalToast({
+        type: "error",
+        message: "Ocorreu um erro ao salvar o motivo da perda do orçamento.",
+      });
     } finally {
       setShowLostReasonModal(false);
       setPendingLostOrcamentoId(null);
@@ -1685,7 +2029,254 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     }
 
     if (newStatus === "Aprovado") {
-      let variant = orcamento.variants?.find((v) => v.isPrincipal) ||
+      setApprovalMissingFields([]);
+      setMatchedClientIdForUpdate("");
+      setApprovalToast(null);
+
+      // Fluxo inteligente para orçamentos criados no Orçamento Solar V2
+      if (isSolarV2Orcamento(orcamento)) {
+        const evalV2 = evaluateSolarV2Approval(orcamento);
+
+        // 1) Trava de Formação de Preço validada antes de aprovar
+        if (!evalV2.hasValidPricing) {
+          setPricingBlockedOrcamento(orcamento);
+          return;
+        }
+
+        const today = new Date().toISOString().split("T")[0];
+
+        // 2) Trava de cadastro 100% completo: se faltar qualquer dado essencial, abre o modal pré-preenchido
+        if (evalV2.missingFields.length > 0) {
+          setSelectedOrcamentoToApprove(orcamento);
+          setApprovalMissingFields(evalV2.missingFields);
+          setMatchedClientIdForUpdate(evalV2.matchedExistingClient?.id || "");
+          setClientForm({
+            name: evalV2.merged.name,
+            phone: evalV2.merged.phone,
+            cep: evalV2.merged.cep,
+            address: evalV2.merged.address,
+            address_number: evalV2.merged.address_number,
+            complement: evalV2.merged.complement,
+            city: evalV2.merged.city,
+            uf: evalV2.merged.uf,
+            plates_count: evalV2.merged.plates_count,
+            installation_end_date:
+              evalV2.matchedExistingClient?.installation_end_date || today,
+            observations:
+              evalV2.matchedExistingClient?.observations ||
+              `Importado via Orçamento Solar V2 em ${new Date().toLocaleDateString("pt-BR")}.`,
+          });
+          setApprovalMode("novo");
+          setSelectedExistingClientId(evalV2.matchedExistingClient?.id || "");
+          setSearchExistingClient("");
+          setShouldAddPlatesToExisting(true);
+          setIsClientModalOpen(true);
+          return;
+        }
+
+        // 3) Cadastro completo no V2 -> aprova diretamente sem abrir modal de cadastro
+        setIsSavingClient(true);
+        try {
+          const alreadyCountedPlates = Boolean(
+            evalV2.fs.solarV2PlatesSummed || orcamento.lavagem_cadastrada,
+          );
+
+          if (evalV2.matchedExistingClient) {
+            const isSameQuoteWashClient =
+              evalV2.matchedExistingClient.id === `wash-auto-${orcamento.id}`;
+            const willSumPlates =
+              !isSameQuoteWashClient &&
+              !alreadyCountedPlates &&
+              evalV2.merged.plates_count > 0;
+            const finalPlatesCount = willSumPlates
+              ? (Number(evalV2.matchedExistingClient.plates_count) || 0) +
+                evalV2.merged.plates_count
+              : isSameQuoteWashClient
+                ? evalV2.merged.plates_count ||
+                  Number(evalV2.matchedExistingClient.plates_count) ||
+                  0
+                : Number(evalV2.matchedExistingClient.plates_count) ||
+                  evalV2.merged.plates_count;
+
+            const updatedClient: LavagemClient = {
+              ...evalV2.matchedExistingClient,
+              name: evalV2.merged.name || evalV2.matchedExistingClient.name,
+              phone:
+                evalV2.merged.phone || evalV2.matchedExistingClient.phone || "",
+              cep: evalV2.merged.cep || evalV2.matchedExistingClient.cep || "",
+              address:
+                evalV2.merged.address ||
+                evalV2.matchedExistingClient.address ||
+                "",
+              address_number:
+                evalV2.merged.address_number ||
+                evalV2.matchedExistingClient.address_number ||
+                "",
+              neighborhood:
+                evalV2.merged.neighborhood ||
+                evalV2.matchedExistingClient.neighborhood ||
+                "",
+              complement:
+                evalV2.merged.complement ||
+                evalV2.matchedExistingClient.complement ||
+                "",
+              city:
+                evalV2.merged.city || evalV2.matchedExistingClient.city || "",
+              uf: evalV2.merged.uf || evalV2.matchedExistingClient.uf || "",
+              document:
+                evalV2.merged.document ||
+                evalV2.matchedExistingClient.document ||
+                "",
+              email:
+                evalV2.merged.email || evalV2.matchedExistingClient.email || "",
+              consumer_unit:
+                evalV2.merged.consumer_unit ||
+                evalV2.matchedExistingClient.consumer_unit ||
+                "",
+              segment:
+                evalV2.merged.segment ||
+                evalV2.matchedExistingClient.segment ||
+                "Residencial",
+              plates_count: finalPlatesCount,
+              installation_end_date:
+                evalV2.matchedExistingClient.installation_end_date || today,
+            };
+
+            await dataService.save("lavagem_clients", updatedClient);
+            setLavagemClients((prev) =>
+              prev.map((c) => (c.id === updatedClient.id ? updatedClient : c)),
+            );
+
+            const updatedFormState = buildSyncedSolarV2FormState(
+              evalV2.fs,
+              {
+                clientId: updatedClient.id,
+                name: updatedClient.name,
+                phone: updatedClient.phone || "",
+                cep: updatedClient.cep || "",
+                address: updatedClient.address || "",
+                address_number: updatedClient.address_number || "",
+                complement: updatedClient.complement || "",
+                city: updatedClient.city || "",
+                uf: updatedClient.uf || "",
+                plates_count: evalV2.merged.plates_count,
+                installation_end_date:
+                  updatedClient.installation_end_date || today,
+              },
+              {
+                dataOrcamento: today,
+                naoCadastrarLavagem: false,
+                pular_lavagem: false,
+                solarV2PlatesSummed: true,
+                ...(!isSameQuoteWashClient
+                  ? { clienteExistenteId: updatedClient.id }
+                  : {}),
+              },
+            );
+
+            await saveApprovalToOrcamentoAndSales({
+              orcamento,
+              updatedFormState,
+              pular_lavagem: false,
+              clientId: updatedClient.id,
+              clienteExistenteId: isSameQuoteWashClient
+                ? undefined
+                : updatedClient.id,
+              tipo_aprovacao: isSameQuoteWashClient
+                ? "novo_cliente"
+                : "cliente_existente",
+              clientNameForSales: updatedClient.name,
+              dateForSales: updatedClient.installation_end_date || today,
+            });
+
+            setApprovalToast({
+              type: "success",
+              message: willSumPlates
+                ? `Orçamento aprovado! Vinculado a "${updatedClient.name}" com +${evalV2.merged.plates_count} placas somadas (total: ${finalPlatesCount} placas).`
+                : `Orçamento aprovado e vinculado automaticamente ao cliente "${updatedClient.name}".`,
+            });
+          } else {
+            const clientId = `wash-auto-${orcamento.id}`;
+            const newWashClient: LavagemClient = {
+              id: clientId,
+              owner_id: orcamento.owner_id,
+              name: evalV2.merged.name,
+              phone: evalV2.merged.phone,
+              cep: evalV2.merged.cep,
+              address: evalV2.merged.address,
+              address_number: evalV2.merged.address_number,
+              neighborhood: evalV2.merged.neighborhood,
+              complement: evalV2.merged.complement,
+              city: evalV2.merged.city,
+              uf: evalV2.merged.uf,
+              document: evalV2.merged.document,
+              email: evalV2.merged.email,
+              consumer_unit: evalV2.merged.consumer_unit,
+              segment: evalV2.merged.segment,
+              plates_count: evalV2.merged.plates_count,
+              installation_end_date: today,
+              observations: `Importado via Orçamento Solar V2 em ${new Date().toLocaleDateString("pt-BR")}.`,
+            };
+
+            await dataService.save("lavagem_clients", newWashClient);
+            setLavagemClients((prev) => [
+              ...prev.filter((c) => c.id !== clientId),
+              newWashClient,
+            ]);
+
+            const updatedFormState = buildSyncedSolarV2FormState(
+              evalV2.fs,
+              {
+                clientId,
+                name: newWashClient.name,
+                phone: newWashClient.phone || "",
+                cep: newWashClient.cep,
+                address: newWashClient.address,
+                address_number: newWashClient.address_number,
+                complement: newWashClient.complement,
+                city: newWashClient.city,
+                uf: newWashClient.uf || "",
+                plates_count: newWashClient.plates_count,
+                observations: newWashClient.observations,
+                installation_end_date: today,
+              },
+              {
+                dataOrcamento: today,
+                naoCadastrarLavagem: false,
+                pular_lavagem: false,
+                solarV2PlatesSummed: true,
+              },
+            );
+
+            await saveApprovalToOrcamentoAndSales({
+              orcamento,
+              updatedFormState,
+              pular_lavagem: false,
+              clientId,
+              tipo_aprovacao: "novo_cliente",
+              clientNameForSales: newWashClient.name,
+              dateForSales: today,
+            });
+
+            setApprovalToast({
+              type: "success",
+              message: `Orçamento aprovado! Cliente "${newWashClient.name}" cadastrado automaticamente e enviado ao Resumo de Vendas.`,
+            });
+          }
+        } catch (err) {
+          console.error("Erro na aprovação direta do Orçamento Solar V2:", err);
+          setApprovalToast({
+            type: "error",
+            message: "Não foi possível aprovar o orçamento automaticamente.",
+          });
+        } finally {
+          setIsSavingClient(false);
+        }
+        return;
+      }
+
+      // Fluxo legado (orçamentos antigos continuam abrindo a tela de cadastro normalmente)
+      const variant = orcamento.variants?.find((v) => v.isPrincipal) ||
         orcamento.variants?.[0] || {
           formState: orcamento.formState,
           calculated: orcamento.calculated,
@@ -1724,9 +2315,10 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
         phone: existingClient?.phone || fs.telefoneTitular || "",
         cep: existingClient?.cep || fs.cep || "",
         address: existingClient?.address || fs.enderecoCompleto || "",
-        address_number: existingClient?.address_number || "",
-        complement: existingClient?.complement || "",
+        address_number: existingClient?.address_number || fs.numero || "",
+        complement: existingClient?.complement || fs.complemento || "",
         city: existingClient?.city || fs.cidade || "",
+        uf: existingClient?.uf || fs.uf || "",
         plates_count:
           existingClient?.plates_count ||
           Number(fs.terceiroInstalacaoQtd) ||
@@ -2213,27 +2805,49 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
     );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3.5">
+      {approvalToast && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-sm font-semibold shadow-sm ${
+            approvalToast.type === "success"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/50 dark:bg-emerald-950/40 dark:text-emerald-200"
+              : "border-red-200 bg-red-50 text-red-800 dark:border-red-800/50 dark:bg-red-950/40 dark:text-red-200"
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            <CheckCircleIcon className="w-5 h-5 shrink-0" />
+            <span>{approvalToast.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setApprovalToast(null)}
+            className="rounded-lg px-2 py-1 text-xs font-bold opacity-75 hover:opacity-100"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
       {/* Bento Dashboard Section - Executive High End Stats */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        <div className="bg-gradient-to-br from-indigo-900 via-indigo-950 to-slate-900 p-5 rounded-2xl shadow-xl shadow-indigo-950/10 text-white relative overflow-hidden group hover:scale-[1.01] transition-all duration-300 border border-indigo-800/20">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+        <div className="bg-gradient-to-br from-indigo-900 via-indigo-950 to-slate-900 px-4 py-3.5 rounded-2xl shadow-xl shadow-indigo-950/10 text-white relative overflow-hidden group hover:scale-[1.01] transition-all duration-300 border border-indigo-800/20">
           <div className="absolute right-0 bottom-0 translate-x-4 translate-y-4 opacity-10">
-            <DollarIcon className="w-32 h-32 text-indigo-100" />
+            <DollarIcon className="w-24 h-24 text-indigo-100" />
           </div>
           <div className="flex justify-between items-start">
             <div>
               <p className="text-[10px] font-black text-indigo-300 tracking-widest">
                 Volume Comercial
               </p>
-              <h3 className="text-2xl font-black mt-1 leading-none tracking-tight">
+              <h3 className="text-xl font-black mt-0.5 leading-none tracking-tight">
                 {formatCurrency(filtered.totalVendaFiltrado)}
               </h3>
             </div>
-            <span className="p-2.5 bg-indigo-800/40 rounded-xl border border-indigo-700/30 text-indigo-200">
-              <DollarIcon className="w-5 h-5" />
+            <span className="p-2 bg-indigo-800/40 rounded-xl border border-indigo-700/30 text-indigo-200">
+              <DollarIcon className="w-4 h-4" />
             </span>
           </div>
-          <div className="mt-4 flex items-center justify-between border-t border-indigo-800/30 pt-3">
+          <div className="mt-2.5 flex items-center justify-between border-t border-indigo-800/30 pt-2">
             <span className="text-[10px] text-indigo-300 font-bold tracking-wider">
               Ticket Médio
             </span>
@@ -2243,58 +2857,58 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
           </div>
         </div>
 
-        <div className="bg-white dark:bg-gray-800 p-5 rounded-2xl shadow-lg hover:shadow-xl hover:scale-[1.01] transition-all duration-300 border border-gray-100 dark:border-gray-700 relative overflow-hidden group">
+        <div className="bg-white dark:bg-gray-800 px-4 py-3.5 rounded-2xl shadow-lg hover:shadow-xl hover:scale-[1.01] transition-all duration-300 border border-gray-100 dark:border-gray-700 relative overflow-hidden group">
           <div className="absolute right-0 bottom-0 translate-x-4 translate-y-4 opacity-5">
-            <TrendUpIcon className="w-32 h-32 text-emerald-600" />
+            <TrendUpIcon className="w-24 h-24 text-emerald-600" />
           </div>
           <div className="flex justify-between items-start">
             <div>
               <p className="text-[10px] font-black text-gray-400 dark:text-gray-500 tracking-widest">
                 Lucratividade Estimada
               </p>
-              <h3 className="text-2xl font-black mt-1 leading-none tracking-tight text-emerald-600 dark:text-emerald-400">
+              <h3 className="text-xl font-black mt-0.5 leading-none tracking-tight text-emerald-600 dark:text-emerald-400">
                 {formatCurrency(filtered.totalLucroFiltrado)}
               </h3>
             </div>
-            <span className="p-2.5 bg-emerald-50 dark:bg-emerald-950/30 rounded-xl border border-emerald-100 dark:border-emerald-800/20 text-emerald-600 dark:text-emerald-400">
-              <TrendUpIcon className="w-5 h-5" />
+            <span className="p-2 bg-emerald-50 dark:bg-emerald-950/30 rounded-xl border border-emerald-100 dark:border-emerald-800/20 text-emerald-600 dark:text-emerald-400">
+              <TrendUpIcon className="w-4 h-4" />
             </span>
           </div>
-          <div className="mt-4 flex items-center justify-between border-t border-gray-100 dark:border-gray-700 pt-3">
+          <div className="mt-2.5 flex items-center justify-between border-t border-gray-100 dark:border-gray-700 pt-2">
             <span className="text-[10px] text-gray-400 font-bold tracking-wider">
               Margem Média Geral
             </span>
-            <span className="text-xs font-extrabold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-0.5 rounded-full border border-emerald-100 dark:border-emerald-800/10">
+            <span className="text-xs font-extrabold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-full border border-emerald-100 dark:border-emerald-800/10">
               {avgMargin.toFixed(1)}%
             </span>
           </div>
         </div>
 
-        <div className="bg-white dark:bg-gray-800 p-5 rounded-2xl shadow-lg hover:shadow-xl hover:scale-[1.01] transition-all duration-300 border border-gray-100 dark:border-gray-700 relative overflow-hidden group">
+        <div className="bg-white dark:bg-gray-800 px-4 py-3.5 rounded-2xl shadow-lg hover:shadow-xl hover:scale-[1.01] transition-all duration-300 border border-gray-100 dark:border-gray-700 relative overflow-hidden group">
           <div className="absolute right-0 bottom-0 translate-x-4 translate-y-4 opacity-5">
-            <CheckCircleIcon className="w-32 h-32 text-indigo-600" />
+            <CheckCircleIcon className="w-24 h-24 text-indigo-600" />
           </div>
           <div className="flex justify-between items-start">
             <div>
               <p className="text-[10px] font-black text-gray-400 dark:text-gray-500 tracking-widest">
                 Funil & Conversão
               </p>
-              <h3 className="text-2xl font-black mt-1 leading-none tracking-tight text-indigo-600 dark:text-indigo-400">
+              <h3 className="text-xl font-black mt-0.5 leading-none tracking-tight text-indigo-600 dark:text-indigo-400">
                 {approvedStatsCount}{" "}
                 <span className="text-xs font-bold text-gray-400">
                   de {allLength} proj.
                 </span>
               </h3>
             </div>
-            <span className="p-2.5 bg-indigo-50 dark:bg-indigo-950/30 rounded-xl border border-indigo-100 dark:border-indigo-800/10 text-indigo-600 dark:text-indigo-400">
-              <CheckCircleIcon className="w-5 h-5" />
+            <span className="p-2 bg-indigo-50 dark:bg-indigo-950/30 rounded-xl border border-indigo-100 dark:border-indigo-800/10 text-indigo-600 dark:text-indigo-400">
+              <CheckCircleIcon className="w-4 h-4" />
             </span>
           </div>
-          <div className="mt-4 flex items-center justify-between border-t border-gray-100 dark:border-gray-700 pt-3">
+          <div className="mt-2.5 flex items-center justify-between border-t border-gray-100 dark:border-gray-700 pt-2">
             <span className="text-[10px] text-gray-400 font-bold tracking-wider">
               Aproveitamento
             </span>
-            <span className="text-xs font-extrabold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 px-2.5 py-0.5 rounded-full border border-indigo-100 dark:border-indigo-800/10">
+            <span className="text-xs font-extrabold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 px-2 py-0.5 rounded-full border border-indigo-100 dark:border-indigo-800/10">
               {conversionRate.toFixed(1)}%
             </span>
           </div>
@@ -2302,28 +2916,28 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
       </div>
 
       {/* Action Header & Section */}
-      <div className="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-xl border border-gray-100/50 dark:border-gray-700/60">
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-6 gap-4">
+      <div className="bg-white dark:bg-gray-800 p-4 rounded-2xl shadow-xl border border-gray-100/50 dark:border-gray-700/60">
+        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center mb-3 gap-2.5">
           <div>
-            <h2 className="text-xl font-black text-gray-800 dark:text-white leading-tight tracking-tight">
+            <h2 className="text-lg font-black text-gray-800 dark:text-white leading-tight tracking-tight">
               Projetos & Oportunidades
             </h2>
-            <p className="text-xs text-gray-400 font-bold mt-1">
+            <p className="text-xs text-gray-400 font-bold mt-0.5">
               Gestão inteligente e acompanhamento comercial da sua carteira
               solar.
             </p>
           </div>
           <button
-            onClick={() => setCurrentPage("NOVO_ORCAMENTO")}
-            className="flex items-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-lg shadow-indigo-600/15 hover:shadow-indigo-600/30 transition-all font-black text-xs tracking-wider tracking-widest"
+            onClick={() => setCurrentPage("ORCAMENTO_SOLAR_V2")}
+            className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-lg shadow-indigo-600/15 hover:shadow-indigo-600/30 transition-all font-black text-xs tracking-wider"
           >
             <AddIcon className="w-4 h-4" /> Novo Projeto
           </button>
         </div>
 
-        <div className="flex flex-col gap-4 mb-6">
+        <div className="flex flex-col gap-2.5 mb-3.5">
           {/* Modern Navigation Pill Status Filter Bar */}
-          <div className="bg-gray-50 dark:bg-gray-900/40 p-1.5 rounded-2xl border border-gray-100/60 dark:border-gray-700/30 flex flex-wrap gap-1">
+          <div className="bg-gray-50 dark:bg-gray-900/40 p-1 rounded-xl border border-gray-100/60 dark:border-gray-700/30 flex flex-wrap gap-1">
             {[
               {
                 id: "Em Aberto",
@@ -2391,13 +3005,13 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                 <button
                   key={tab.id}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-black tracking-tight transition-all duration-200 ${
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-black tracking-tight transition-all duration-200 ${
                     isActive ? tab.color : `bg-transparent ${tab.inactive}`
                   }`}
                 >
                   <span>{tab.label}</span>
                   <span
-                    className={`px-1.5 py-0.5 rounded-lg text-[9px] font-black leading-none ${
+                    className={`px-1.5 py-0.5 rounded-md text-[9px] font-black leading-none ${
                       isActive ? "bg-white/20 text-white" : tab.countColor
                     }`}
                   >
@@ -2409,7 +3023,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
           </div>
 
           {/* Second Level Filter Row */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-gray-50/50 dark:bg-gray-900/10 p-4 rounded-2xl border border-gray-100/60 dark:border-gray-700/30">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 bg-gray-50/50 dark:bg-gray-900/10 p-2.5 rounded-xl border border-gray-100/60 dark:border-gray-700/30">
             <div className="md:col-span-5 relative">
               <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">
                 <SearchIcon className="w-4 h-4" />
@@ -2419,7 +3033,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                 placeholder="Buscar cliente ou parceiro comercial..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-gray-200 dark:border-gray-700 text-xs font-bold bg-white dark:bg-gray-800 outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-gray-700 dark:text-gray-100 transition-all placeholder:text-gray-400"
+                className="w-full pl-9 pr-3 py-2 rounded-lg border border-gray-200 dark:border-gray-700 text-xs font-bold bg-white dark:bg-gray-800 outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 text-gray-700 dark:text-gray-100 transition-all placeholder:text-gray-400"
               />
             </div>
 
@@ -2427,7 +3041,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
               <div className="md:col-span-3 relative" ref={userDropdownRef}>
                 <button
                   onClick={() => setIsUserDropdownOpen(!isUserDropdownOpen)}
-                  className="flex items-center justify-between w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2.5 rounded-xl text-xs font-black text-gray-600 dark:text-gray-300 transition-all hover:bg-gray-50"
+                  className="flex items-center justify-between w-full bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 px-3 py-2 rounded-lg text-xs font-black text-gray-600 dark:text-gray-300 transition-all hover:bg-gray-50"
                 >
                   <div className="flex items-center gap-2 truncate">
                     <UsersIcon className="w-4 h-4 text-gray-400" />
@@ -2442,7 +3056,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                   />
                 </button>
                 {isUserDropdownOpen && (
-                  <div className="absolute top-full left-0 mt-2 w-full bg-white dark:bg-gray-800 rounded-xl shadow-2xl border border-gray-100 dark:border-gray-700 z-50 animate-fade-in py-2 max-h-64 overflow-y-auto">
+                  <div className="absolute top-full left-0 mt-1.5 w-full bg-white dark:bg-gray-800 rounded-xl shadow-2xl border border-gray-100 dark:border-gray-700 z-50 animate-fade-in py-2 max-h-64 overflow-y-auto">
                     <p className="px-4 py-1.5 text-[8px] font-black text-gray-400 tracking-widest border-b border-gray-50 dark:border-gray-700/50 mb-1">
                       Filtrar por Vendedor
                     </p>
@@ -2455,7 +3069,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                       .map((user) => (
                         <label
                           key={user.id}
-                          className="flex items-center px-4 py-2.5 hover:bg-gray-50 dark:hover:bg-gray-700/50 cursor-pointer group transition-colors"
+                          className="flex items-center px-4 py-2 hover:bg-gray-50 dark:hover:bg-gray-700/50 cursor-pointer group transition-colors"
                         >
                           <input
                             type="checkbox"
@@ -2482,7 +3096,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
               </div>
             )}
 
-            <div className="md:col-span-4 flex items-center gap-2 bg-white dark:bg-gray-800 px-3 py-1.5 border border-gray-200 dark:border-gray-700 rounded-xl">
+            <div className="md:col-span-4 flex items-center gap-2 bg-white dark:bg-gray-800 px-3 py-1.5 border border-gray-200 dark:border-gray-700 rounded-lg">
               <span className="text-gray-400">
                 <CalendarIcon className="w-4 h-4" />
               </span>
@@ -2504,20 +3118,20 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
         </div>
 
         {/* Redesigned CRM Grid List */}
-        <div className="space-y-8">
+        <div className="space-y-4">
           {groupedMonths.map((month) => (
-            <div key={month.key} className="space-y-4">
+            <div key={month.key} className="space-y-2.5">
               {/* Month block divider section */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-gray-50/70 dark:bg-gray-900/60 px-5 py-3.5 rounded-2xl border border-gray-100/50 dark:border-gray-800/40 gap-3">
-                <div className="flex items-center gap-3">
-                  <span className="p-1 px-3 bg-indigo-600/10 text-indigo-700 dark:text-indigo-400 text-xs font-black rounded-xl tracking-wider">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-gray-50/70 dark:bg-gray-900/60 px-3.5 py-2 rounded-xl border border-gray-100/50 dark:border-gray-800/40 gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="py-0.5 px-2.5 bg-indigo-600/10 text-indigo-700 dark:text-indigo-400 text-xs font-black rounded-lg tracking-wider">
                     {month.label}
                   </span>
                   <span className="text-xs text-gray-400 font-bold">
                     {month.count} {month.count === 1 ? "projeto" : "projetos"}
                   </span>
                 </div>
-                <div className="flex items-center gap-4 text-xs font-bold text-gray-500 dark:text-gray-400">
+                <div className="flex items-center gap-3.5 text-xs font-bold text-gray-500 dark:text-gray-400">
                   <div>
                     <span className="text-gray-400 text-[10px] font-black mr-1.5">
                       Valor Orçado:
@@ -2527,7 +3141,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                     </span>
                   </div>
                   {month.totalProfit > 0 && (
-                    <div className="border-l border-gray-200 dark:border-gray-800 pl-4">
+                    <div className="border-l border-gray-200 dark:border-gray-800 pl-3.5">
                       <span className="text-gray-400 text-[10px] font-black mr-1.5">
                         Lucro Est.:
                       </span>
@@ -2540,7 +3154,7 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
               </div>
 
               {/* List of budgets for this month */}
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 pl-0 sm:pl-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 pl-0 sm:pl-2">
                 {month.items.map((orc) => {
                   const d = getDisplayData(orc);
                   const isReadOnlyStatus = orc.status === "Finalizado";
@@ -3656,14 +4270,35 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
 
       {isClientModalOpen && selectedOrcamentoToApprove && (
         <Modal
-          title="Aprovação do Orçamento"
+          title={
+            approvalMissingFields.length > 0
+              ? "Completar cadastro do cliente para aprovar"
+              : "Aprovação do Orçamento"
+          }
           onClose={() => {
             setIsClientModalOpen(false);
             setSelectedOrcamentoToApprove(null);
+            setApprovalMissingFields([]);
+            setMatchedClientIdForUpdate("");
           }}
           maxWidth="max-w-2xl"
         >
           <div className="space-y-5 pt-1 animate-fade-in">
+            {approvalMissingFields.length > 0 && (
+              <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 space-y-1.5">
+                <p className="text-xs font-black text-amber-900 dark:text-amber-200">
+                  Cadastro incompleto para aprovação automática
+                </p>
+                <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                  Preencha os campos pendentes abaixo para concluir a aprovação
+                  e manter o cadastro do cliente completo:
+                </p>
+                <p className="text-xs font-bold text-amber-900 dark:text-amber-100">
+                  Faltando: {approvalMissingFields.join(", ")}.
+                </p>
+              </div>
+            )}
+
             {/* Resumo informativo do Orçamento sendo aprovado */}
             {(() => {
               const d = getDisplayData(selectedOrcamentoToApprove);
@@ -3968,6 +4603,8 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                     onClick={() => {
                       setIsClientModalOpen(false);
                       setSelectedOrcamentoToApprove(null);
+                      setApprovalMissingFields([]);
+                      setMatchedClientIdForUpdate("");
                     }}
                     className="w-full sm:w-auto px-5 py-3.5 bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 rounded-xl font-bold text-xs hover:bg-gray-200 transition-all"
                   >
@@ -3986,7 +4623,11 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                     disabled={isSavingClient}
                     className="w-full sm:flex-1 py-3.5 bg-indigo-600 text-white rounded-xl font-bold text-xs shadow-lg shadow-indigo-600/20 hover:bg-indigo-700 transition-all active:scale-95"
                   >
-                    {isSavingClient ? "Gravando..." : "Aprovar e cadastrar cliente"}
+                    {isSavingClient
+                      ? "Gravando..."
+                      : matchedClientIdForUpdate
+                        ? "Atualizar cadastro e aprovar"
+                        : "Aprovar e cadastrar cliente"}
                   </button>
                 </div>
               </form>
@@ -4247,6 +4888,48 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                 </div>
               </div>
             )}
+          </div>
+        </Modal>
+      )}
+
+      {pricingBlockedOrcamento && (
+        <Modal
+          title="Formação de preço pendente"
+          onClose={() => setPricingBlockedOrcamento(null)}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-4 pt-1">
+            <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-2">
+              <p className="text-sm font-bold text-amber-900 dark:text-amber-200">
+                Não é possível aprovar este orçamento ainda
+              </p>
+              <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                O orçamento ainda não possui o valor comercial calculado e
+                validado na etapa de Formação de preço. Abra o orçamento,
+                conclua a precificação e salve antes de mudar o status para
+                Aprovado.
+              </p>
+            </div>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setPricingBlockedOrcamento(null)}
+                className="px-4 py-2.5 rounded-xl bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 text-xs font-bold hover:bg-gray-200 transition-colors"
+              >
+                Fechar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = pricingBlockedOrcamento;
+                  setPricingBlockedOrcamento(null);
+                  onEdit(target);
+                }}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-md shadow-indigo-600/20 transition-colors"
+              >
+                Abrir orçamento
+              </button>
+            </div>
           </div>
         </Modal>
       )}

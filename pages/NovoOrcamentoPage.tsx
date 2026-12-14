@@ -23,7 +23,7 @@ const parseNumber = (val: any): number => {
     return isNaN(parsed) ? 0 : parsed;
 };
 
-const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcamento, currentUser, isReadOnly: isReadOnlyProp }: NovoOrcamentoPageProps): React.ReactElement => {
+const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcamento, currentUser, isReadOnly: isReadOnlyProp, unifiedBridge }: NovoOrcamentoPageProps): React.ReactElement => {
     const [isModalOpen, setModalOpen] = useState(false);
     const [isPriceCalcModalOpen, setPriceCalcModalOpen] = useState(false);
     const [desiredMargin, setDesiredMargin] = useState('');
@@ -201,11 +201,11 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
         dataOrcamento: new Date().toISOString().split('T')[0],
         nomeCliente: '',
         fornecedor: '',
-        custoSistema: 14687.02,
-        maoDeObraGeral: 6490.68,
+        custoSistema: unifiedBridge ? 0 : 14687.02,
+        maoDeObraGeral: unifiedBridge ? 0 : 6490.68,
         visitaTecnicaCusto: 400,
         projetoHomologacaoCusto: 600,
-        terceiroInstalacaoQtd: 12,
+        terceiroInstalacaoQtd: unifiedBridge ? 0 : 12,
         terceiroInstalacaoCusto: 120, // Default fallback
         deslocamento: 0,
         pedagio: 0,
@@ -1268,11 +1268,16 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
         };
 
         try {
-            await dataService.save('orcamentos', budgetToSave);
-            setSaveModalOpen(false);
-            alert('Projeto salvo com sucesso!');
-            clearEditingOrcamento();
-            setCurrentPage('ORCAMENTO');
+            if (unifiedBridge?.onCustomSave) {
+                await unifiedBridge.onCustomSave(budgetToSave);
+                setSaveModalOpen(false);
+            } else {
+                await dataService.save('orcamentos', budgetToSave);
+                setSaveModalOpen(false);
+                alert('Projeto salvo com sucesso!');
+                clearEditingOrcamento();
+                setCurrentPage('ORCAMENTO');
+            }
         } catch (e: any) {
             alert(`Erro ao salvar no banco.`);
         } finally {
@@ -1327,8 +1332,121 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
         setRenameModalOpen(false);
     }
 
+    // Ponte opcional para o modo unificado (Orçamento Solar V2): não altera nada no fluxo standalone
+    useEffect(() => {
+        if (!unifiedBridge?.controlRef) return;
+        unifiedBridge.controlRef.current = {
+            selectVariant: (id: string) => setActiveVariantId(id),
+            addVariant: () => {
+                if (isReadOnly) return null;
+                const newId = Date.now().toString();
+                const activeVariant = variants.find(v => v.id === activeVariantId) || variants[0];
+                const today = new Date().toISOString().split('T')[0];
+                const newVariant: OrcamentoVariant = {
+                    id: newId,
+                    name: `Opção ${variants.length + 1}`,
+                    isPrincipal: false,
+                    formState: {
+                        ...activeVariant.formState,
+                        dataOrcamento: today,
+                    },
+                    calculated: { ...activeVariant.calculated },
+                };
+                setVariants(prev => [...prev, newVariant]);
+                setActiveVariantId(newId);
+                return newId;
+            },
+            removeVariant: (id: string) => {
+                if (isReadOnly) return;
+                if (variants.length <= 1) {
+                    alert('Você precisa ter pelo menos uma opção.');
+                    return;
+                }
+                if (window.confirm('Tem certeza que deseja excluir esta opção?')) {
+                    const newVariants = variants.filter(v => v.id !== id);
+                    setVariants(newVariants);
+                    if (activeVariantId === id && newVariants[0]) {
+                        setActiveVariantId(newVariants[0].id);
+                    }
+                }
+            },
+            setPrincipal: (id: string) => {
+                if (isReadOnly) return;
+                setVariants(prev => prev.map(v => ({ ...v, isPrincipal: v.id === id })));
+            },
+            startRename: () => startRename(),
+            patchActiveFormState: (partial: Record<string, any>) => {
+                if (!partial || Object.keys(partial).length === 0) return;
+                setVariants(prev =>
+                    prev.map(v => {
+                        if (v.id !== activeVariantId) return v;
+                        let changed = false;
+                        const nextFs = { ...v.formState };
+                        Object.entries(partial).forEach(([k, val]) => {
+                            if (nextFs[k] !== val) {
+                                nextFs[k] = val;
+                                changed = true;
+                            }
+                        });
+                        return changed ? { ...v, formState: nextFs } : v;
+                    }),
+                );
+            },
+            loadVariants: (loaded: OrcamentoVariant[], targetActiveId?: string) => {
+                if (!loaded || loaded.length === 0) return;
+                setVariants(loaded);
+                const chosen =
+                    (targetActiveId && loaded.find(v => v.id === targetActiveId)?.id) ||
+                    loaded.find(v => v.isPrincipal)?.id ||
+                    loaded[0].id;
+                setActiveVariantId(chosen);
+            },
+            resetVariants: () => {
+                const fresh: OrcamentoVariant = {
+                    id: '1',
+                    name: 'Opção 1',
+                    isPrincipal: true,
+                    formState: {
+                        ...initialFormState,
+                        dataOrcamento: new Date().toISOString().split('T')[0],
+                    },
+                    calculated: {},
+                };
+                setVariants([fresh]);
+                setActiveVariantId('1');
+            },
+            getSnapshot: () => ({
+                variants,
+                activeVariantId,
+                activeFormState: formState,
+                activeCalculated: calculated,
+            }),
+        };
+    }, [unifiedBridge, variants, activeVariantId, formState, calculated, isReadOnly]);
+
+    useEffect(() => {
+        if (!unifiedBridge?.onStateChange) return;
+        unifiedBridge.onStateChange({
+            variants,
+            activeVariantId,
+            activeFormState: formState,
+            activeCalculated: calculated,
+        });
+    }, [variants, activeVariantId, formState, calculated]);
+
+    const isUnified = Boolean(unifiedBridge);
+    const unifiedFieldCls = isReadOnly
+        ? 'w-full h-8 px-2.5 text-xs rounded-md border bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500 cursor-not-allowed outline-none'
+        : 'w-full h-8 px-2.5 text-xs rounded-md border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-600 transition-colors';
+    const unifiedCurrencyFieldCls = isReadOnly
+        ? 'w-full h-8 pr-2.5 pl-8 text-xs font-medium tabular-nums rounded-md border bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-500 cursor-not-allowed outline-none'
+        : 'w-full h-8 pr-2.5 pl-8 text-xs font-medium tabular-nums rounded-md border bg-white dark:bg-slate-950 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-indigo-600 transition-colors';
+    const unifiedSmallFieldCls = isReadOnly
+        ? 'h-7 px-1.5 text-center rounded-md border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-500 text-xs font-medium tabular-nums cursor-not-allowed outline-none'
+        : 'h-7 px-1.5 text-center rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 text-xs font-medium tabular-nums focus:outline-none focus:border-indigo-600';
+
     return (
-        <div className="space-y-4">
+        <div className={isUnified ? 'space-y-3' : 'space-y-4'}>
             {isReadOnlyProp && (
                 <div className="flex items-center justify-between bg-amber-50 dark:bg-amber-950/20 text-amber-800 dark:text-amber-300 px-4 py-2.5 rounded-xl border border-amber-200/50 dark:border-amber-900/20 text-xs font-bold font-sans">
                     <div className="flex items-center gap-2">
@@ -1350,6 +1468,7 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                 </div>
             )}
             {/* Top Navigation & Option Variants Row */}
+            {!unifiedBridge?.hideVariantBar && (
             <div className="flex flex-col md:flex-row justify-between items-center gap-3 bg-white dark:bg-gray-800 p-3 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50">
                 <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
                     {variants.map(variant => {
@@ -1408,8 +1527,99 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                     </button>
                 )}
             </div>
+            )}
 
             {/* Core Financial Indicators Grid */}
+            {isUnified ? (
+                <section
+                    aria-label="Indicadores de formação de preço"
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800"
+                >
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                            <span className="text-xs text-slate-500 dark:text-slate-400 block">
+                                Preço de venda final
+                            </span>
+                            <span className="text-xl font-semibold text-slate-900 dark:text-slate-100 tracking-tight tabular-nums block mt-0.5">
+                                {formatCurrency(calculated.precoVendaFinal || 0)}
+                            </span>
+                        </div>
+                        {!isReadOnly && (
+                            <button
+                                type="button"
+                                onClick={() => setPriceCalcModalOpen(true)}
+                                className="p-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-400 border border-slate-200 dark:border-slate-700 rounded-md transition-colors shrink-0"
+                                title="Ajustar preço final (Mão de Obra ajustável)"
+                            >
+                                <CalculatorIcon className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                            <span className="text-xs text-slate-500 dark:text-slate-400 block">
+                                Lucro líquido
+                            </span>
+                            <span className="text-xl font-semibold text-emerald-700 dark:text-emerald-400 tracking-tight tabular-nums block mt-0.5">
+                                {formatCurrency(calculated.lucroLiquido || 0)}
+                            </span>
+                        </div>
+                        {!isReadOnly && (
+                            <button
+                                type="button"
+                                onClick={() => setNetProfitCalcModalOpen(true)}
+                                className="p-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-emerald-400 border border-slate-200 dark:border-slate-700 rounded-md transition-colors shrink-0"
+                                title="Ajustar lucro líquido desejado"
+                            >
+                                <CalculatorIcon className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                            <span className="text-xs text-slate-500 dark:text-slate-400 block">
+                                Margem líquida
+                            </span>
+                            <span className="text-xl font-semibold text-indigo-700 dark:text-indigo-400 tracking-tight tabular-nums block mt-0.5">
+                                {calculated.margemLiquida?.toFixed(2) || 0}%
+                            </span>
+                        </div>
+                        {!isReadOnly && (
+                            <button
+                                type="button"
+                                onClick={() => setNetMarginCalcModalOpen(true)}
+                                className="p-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-400 border border-slate-200 dark:border-slate-700 rounded-md transition-colors shrink-0"
+                                title="Ajustar margem líquida alvo"
+                            >
+                                <CalculatorIcon className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                            <span className="text-xs text-slate-500 dark:text-slate-400 block">
+                                Margem de serviço
+                            </span>
+                            <span className="text-xl font-semibold text-orange-700 dark:text-orange-400 tracking-tight tabular-nums block mt-0.5">
+                                {calculated.margemLiquidaServico?.toFixed(2) || 0}%
+                            </span>
+                        </div>
+                        {!isReadOnly && (
+                            <button
+                                type="button"
+                                onClick={() => setModalOpen(true)}
+                                className="p-1.5 bg-slate-50 dark:bg-slate-800 hover:bg-orange-50 dark:hover:bg-orange-950/40 text-slate-600 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 border border-slate-200 dark:border-slate-700 rounded-md transition-colors shrink-0"
+                                title="Ajustar margem líquida de serviço"
+                            >
+                                <CalculatorIcon className="w-4 h-4" />
+                            </button>
+                        )}
+                    </div>
+                </section>
+            ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {/* Preço venda card */}
                 <div className="bg-gradient-to-br from-indigo-600 via-indigo-700 to-violet-800 rounded-xl p-3.5 text-white shadow-md flex items-center justify-between border border-indigo-500/10 relative overflow-hidden group">
@@ -1486,41 +1696,51 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                     )}
                 </div>
             </div>
+            )}
 
             {/* Main Interactive Work Stage */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className={`grid grid-cols-1 lg:grid-cols-12 ${isUnified ? 'gap-3 items-start' : 'gap-4'}`}>
                 
                 {/* Form Input Columns */}
-                <div className="lg:col-span-8 space-y-4">
+                <div className={`lg:col-span-8 ${isUnified ? 'space-y-3' : 'space-y-4'}`}>
                     
                     {/* Panel 1: Dados do Cliente */}
-                    <div className="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 p-4 relative overflow-hidden">
-                        <h3 className="text-xs font-bold text-gray-800 dark:text-white border-b border-gray-100 dark:border-gray-700/60 pb-2 mb-4 flex items-center gap-2">
-                            <span className="w-1.5 h-3.5 bg-indigo-600 rounded-full"></span> 
-                            Dados iniciais do projeto
-                        </h3>
+                    <div className={isUnified ? 'bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden' : 'bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 p-4 relative overflow-hidden'}>
+                        {isUnified ? (
+                            <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-800">
+                                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                    1. Dados iniciais do projeto
+                                </h3>
+                            </div>
+                        ) : (
+                            <h3 className="text-xs font-bold text-gray-800 dark:text-white border-b border-gray-100 dark:border-gray-700/60 pb-2 mb-4 flex items-center gap-2">
+                                <span className="w-1.5 h-3.5 bg-indigo-600 rounded-full"></span> 
+                                Dados iniciais do projeto
+                            </h3>
+                        )}
                         
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                            <div className="space-y-1">
-                                <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1">Data do orçamento</label>
+                        <div className={isUnified ? 'p-3 space-y-2.5' : ''}>
+                        <div className={`grid grid-cols-1 md:grid-cols-2 ${isUnified ? 'gap-2.5' : 'gap-3.5'}`}>
+                            <div className={isUnified ? '' : 'space-y-1'}>
+                                <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1'}>Data do orçamento</label>
                                 <input 
                                     type="date" 
                                     name="dataOrcamento" 
                                     value={formState.dataOrcamento} 
                                     onChange={handleInputChange} 
                                     disabled={isReadOnly} 
-                                    className={`w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 py-1.5 px-3 text-xs outline-none text-gray-700 dark:text-white font-semibold focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 focus:border-indigo-500 transition-all ${isReadOnly ? 'opacity-70 cursor-not-allowed bg-gray-50' : 'cursor-pointer'}`} 
+                                    className={isUnified ? `${unifiedFieldCls} tabular-nums` : `w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 py-1.5 px-3 text-xs outline-none text-gray-700 dark:text-white font-semibold focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 focus:border-indigo-500 transition-all ${isReadOnly ? 'opacity-70 cursor-not-allowed bg-gray-50' : 'cursor-pointer'}`} 
                                 />
                             </div>
-                            <div className="space-y-1">
-                                <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1">Nome do cliente</label>
+                            <div className={isUnified ? '' : 'space-y-1'}>
+                                <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1'}>Nome do cliente</label>
                                 <input 
                                     type="text" 
                                     name="nomeCliente" 
                                     value={formState.nomeCliente} 
                                     onChange={handleInputChange} 
                                     disabled={isReadOnly} 
-                                    className={`w-full rounded-lg border py-1.5 px-3 text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none text-gray-900 dark:text-white font-semibold transition-all ${
+                                    className={isUnified ? unifiedFieldCls : `w-full rounded-lg border py-1.5 px-3 text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none text-gray-900 dark:text-white font-semibold transition-all ${
                                         isReadOnly 
                                         ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                         : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1530,16 +1750,16 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                             </div>
                         </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 mt-3.5">
-                            <div className="space-y-1">
-                                <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1">Fornecedor do kit</label>
+                        <div className={`grid grid-cols-1 md:grid-cols-3 ${isUnified ? 'gap-2.5' : 'gap-3.5 mt-3.5'}`}>
+                            <div className={isUnified ? '' : 'space-y-1'}>
+                                <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1'}>Fornecedor do kit</label>
                                 <div className="relative">
                                     <select 
                                         name="fornecedor" 
                                         value={formState.fornecedor} 
                                         onChange={handleInputChange} 
                                         disabled={isReadOnly} 
-                                        className={`w-full rounded-lg border py-1.5 px-3 text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none text-gray-900 dark:text-white font-semibold transition-all appearance-none cursor-pointer ${
+                                        className={isUnified ? `${unifiedFieldCls} pr-7 appearance-none cursor-pointer` : `w-full rounded-lg border py-1.5 px-3 text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none text-gray-900 dark:text-white font-semibold transition-all appearance-none cursor-pointer ${
                                             isReadOnly 
                                             ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                             : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1550,17 +1770,17 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             <option key={sup.id} value={sup.name}>{sup.name}</option>
                                         ))}
                                     </select>
-                                    {!isReadOnly && <div className="absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none text-gray-400"><ChevronDownIcon className="w-3.5 h-3.5" /></div>}
+                                    {!isReadOnly && <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none text-slate-400"><ChevronDownIcon className="w-3.5 h-3.5" /></div>}
                                 </div>
                                 {suppliers.length === 0 && !isReadOnly && (
-                                    <p className="text-[9px] text-orange-600 font-semibold mt-1 leading-tight bg-orange-50 dark:bg-orange-950/20 px-2 py-0.5 rounded border border-orange-100 dark:border-orange-900/30">Nenhum fornecedor cadastrado nas Configurações Gerais.</p>
+                                    <p className="text-[10px] text-orange-700 dark:text-orange-400 font-medium mt-1 leading-tight bg-orange-50 dark:bg-orange-950/20 px-2 py-0.5 rounded border border-orange-200 dark:border-orange-900/30">Nenhum fornecedor cadastrado nas Configurações Gerais.</p>
                                 )}
                             </div>
 
-                            <div className="space-y-1">
-                                <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1">Custo do sistema (kit)</label>
+                            <div className={isUnified ? '' : 'space-y-1'}>
+                                <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1'}>Custo do sistema (kit)</label>
                                 <div className="relative flex items-center">
-                                    <span className="absolute left-3 inset-y-0 flex items-center text-xs font-semibold text-gray-450 pointer-events-none select-none">R$</span>
+                                    <span className={`absolute left-2.5 inset-y-0 flex items-center text-xs pointer-events-none select-none ${isUnified ? 'text-slate-400 font-medium' : 'font-semibold text-gray-450'}`}>R$</span>
                                     <input 
                                         type="text" 
                                         inputMode="decimal" 
@@ -1568,7 +1788,7 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                         value={formState.custoSistema} 
                                         onChange={handleInputChange} 
                                         disabled={isReadOnly} 
-                                        className={`w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
+                                        className={isUnified ? unifiedCurrencyFieldCls : `w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
                                             isReadOnly 
                                             ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                             : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1577,10 +1797,10 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                 </div>
                             </div>
 
-                            <div className="space-y-1">
-                                <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1">Mão de obra geral</label>
+                            <div className={isUnified ? '' : 'space-y-1'}>
+                                <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450 ml-1'}>Mão de obra geral</label>
                                 <div className="relative flex items-center">
-                                    <span className="absolute left-3 inset-y-0 flex items-center text-xs font-semibold text-gray-450 pointer-events-none select-none">R$</span>
+                                    <span className={`absolute left-2.5 inset-y-0 flex items-center text-xs pointer-events-none select-none ${isUnified ? 'text-slate-400 font-medium' : 'font-semibold text-gray-450'}`}>R$</span>
                                     <input 
                                         type="text" 
                                         inputMode="decimal" 
@@ -1588,7 +1808,7 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                         value={formState.maoDeObraGeral} 
                                         onChange={handleInputChange} 
                                         disabled={isReadOnly} 
-                                        className={`w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
+                                        className={isUnified ? unifiedCurrencyFieldCls : `w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
                                             isReadOnly 
                                             ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                             : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1597,20 +1817,35 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                 </div>
                             </div>
                         </div>
+                        </div>
                     </div>
 
                     {/* Panel 2: Custos de Instalação e Terceiros */}
-                    <div className="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 p-4">
-                        <h3 className="text-xs font-bold text-gray-800 dark:text-white border-b border-gray-100 dark:border-gray-700/60 pb-2 mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                                <span className="w-1.5 h-3.5 bg-orange-500 rounded-full"></span> 
-                                Serviços e custos de instalação
+                    <div className={isUnified ? 'bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden' : 'bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 p-4'}>
+                        {isUnified ? (
+                            <div className="px-3.5 py-2 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                    2. Serviços e custos de instalação
+                                </h3>
+                                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                                    Total do quadro:{' '}
+                                    <strong className="text-slate-900 dark:text-white">
+                                        {formatCurrency(calculated.totalInstalacao || 0)}
+                                    </strong>
+                                </span>
                             </div>
-                            <span className="text-[10px] font-bold text-orange-600 dark:text-orange-400 bg-orange-50 dark:bg-orange-950/30 px-2.5 py-0.5 rounded-lg border border-orange-100 dark:border-orange-850/20 shadow-sm animate-fade-in">
-                                Total do quadro: {formatCurrency(calculated.totalInstalacao || 0)}
-                            </span>
-                        </h3>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5">
+                        ) : (
+                            <h3 className="text-xs font-bold text-gray-800 dark:text-white border-b border-gray-100 dark:border-gray-700/60 pb-2 mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                    <span className="w-1.5 h-3.5 bg-orange-500 rounded-full"></span> 
+                                    Serviços e custos de instalação
+                                </div>
+                                <span className="text-[10px] font-bold text-orange-600 dark:text-orange-400 bg-orange-50 dark:bg-orange-950/30 px-2.5 py-0.5 rounded-lg border border-orange-100 dark:border-orange-850/20 shadow-sm animate-fade-in">
+                                    Total do quadro: {formatCurrency(calculated.totalInstalacao || 0)}
+                                </span>
+                            </h3>
+                        )}
+                        <div className={isUnified ? 'p-3 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5' : 'grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5'}>
                             {[
                                 { label: "Visita técnica", name: "visitaTecnicaCusto" }, 
                                 { label: "Projeto / homologação", name: "projetoHomologacaoCusto" }, 
@@ -1618,28 +1853,28 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                 { label: "Pedágio", name: "pedagio" }, 
                                 { label: "Adequação local", name: "adequacaoLocalCusto" }
                             ].map(field => (
-                                <div key={field.name} className="space-y-1">
-                                    <div className="flex justify-between items-center ml-1">
-                                        <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450">{field.label}</label>
+                                <div key={field.name} className={isUnified ? '' : 'space-y-1'}>
+                                    <div className={`flex justify-between items-center ${isUnified ? 'mb-1' : 'ml-1'}`}>
+                                        <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450'}>{field.label}</label>
                                         {field.name === 'deslocamento' && (
                                             <div className="flex items-center gap-2">
                                                 {!isReadOnly && (
                                                     <button
                                                         type="button"
                                                         onClick={handleOpenDistanceCalculator}
-                                                        className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-0.5 bg-transparent border-none outline-none font-sans"
+                                                        className={isUnified ? 'text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:underline cursor-pointer bg-transparent border-none outline-none' : 'text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-0.5 bg-transparent border-none outline-none font-sans'}
                                                     >
-                                                        <span>🚗</span>
+                                                        {!isUnified && <span>🚗</span>}
                                                         <span>Calcular</span>
                                                     </button>
                                                 )}
                                                 <button
                                                     type="button"
                                                     onClick={handleOpenMemorial}
-                                                    className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1.5 bg-transparent border-none outline-none font-sans"
+                                                    className={isUnified ? 'text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-indigo-700 hover:underline cursor-pointer bg-transparent border-none outline-none' : 'text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1.5 bg-transparent border-none outline-none font-sans'}
                                                     title="Visualizar Memorial"
                                                 >
-                                                    <span>👁️</span>
+                                                    {!isUnified && <span>👁️</span>}
                                                     <span>Memorial</span>
                                                 </button>
                                             </div>
@@ -1651,26 +1886,26 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                                         type="button"
                                                         onClick={handleCalculateTollsInline}
                                                         disabled={isCalculatingTolls}
-                                                        className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-0.5 bg-transparent border-none outline-none font-sans disabled:opacity-50"
+                                                        className={isUnified ? 'text-[11px] font-medium text-indigo-700 dark:text-indigo-400 hover:underline cursor-pointer bg-transparent border-none outline-none disabled:opacity-50' : 'text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-0.5 bg-transparent border-none outline-none font-sans disabled:opacity-50'}
                                                     >
-                                                        <span>🛣️</span>
+                                                        {!isUnified && <span>🛣️</span>}
                                                         <span>{isCalculatingTolls ? 'Calculando...' : 'Calcular'}</span>
                                                     </button>
                                                 )}
                                                 <button
                                                     type="button"
                                                     onClick={handleOpenTollsDetail}
-                                                    className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1.5 bg-transparent border-none outline-none font-sans"
+                                                    className={isUnified ? 'text-[11px] font-medium text-slate-600 dark:text-slate-400 hover:text-indigo-700 hover:underline cursor-pointer bg-transparent border-none outline-none' : 'text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer flex items-center gap-1.5 bg-transparent border-none outline-none font-sans'}
                                                     title="Consultar Detalhes dos Pedágios"
                                                 >
-                                                    <span>👁️</span>
+                                                    {!isUnified && <span>👁️</span>}
                                                     <span>Consultar</span>
                                                 </button>
                                             </div>
                                         )}
                                     </div>
                                     <div className="relative flex items-center">
-                                        <span className="absolute left-3 inset-y-0 flex items-center text-xs font-semibold text-gray-450 pointer-events-none select-none">R$</span>
+                                        <span className={`absolute left-2.5 inset-y-0 flex items-center text-xs pointer-events-none select-none ${isUnified ? 'text-slate-400 font-medium' : 'font-semibold text-gray-450'}`}>R$</span>
                                         <input 
                                             type="text" 
                                             inputMode="decimal" 
@@ -1678,7 +1913,7 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             value={(formState as any)[field.name]} 
                                             onChange={handleInputChange} 
                                             disabled={isReadOnly} 
-                                            className={`w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
+                                            className={isUnified ? unifiedCurrencyFieldCls : `w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
                                                 isReadOnly 
                                                 ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                                 : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1687,15 +1922,15 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                     </div>
                                 </div>
                             ))}
-                            <div className="space-y-1 sm:col-span-2 md:col-span-1">
-                                <div className="flex justify-between items-center ml-1">
-                                    <label className="block text-[11px] font-medium text-gray-500 dark:text-gray-450">Instalação (placas)</label>
-                                    <span className="text-[10px] font-bold text-orange-600 dark:text-orange-400">
-                                        Subtotal: {formatCurrency(parseNumber(formState.terceiroInstalacaoQtd) * parseNumber(formState.terceiroInstalacaoCusto))}
+                            <div className={`${isUnified ? '' : 'space-y-1'} sm:col-span-2 md:col-span-1`}>
+                                <div className={`flex justify-between items-center ${isUnified ? 'mb-1' : 'ml-1'}`}>
+                                    <label className={isUnified ? 'block text-xs font-medium text-slate-700 dark:text-slate-300' : 'block text-[11px] font-medium text-gray-500 dark:text-gray-450'}>Instalação (placas)</label>
+                                    <span className={isUnified ? 'text-[11px] font-semibold text-slate-600 dark:text-slate-300 tabular-nums' : 'text-[10px] font-bold text-orange-600 dark:text-orange-400'}>
+                                        {formatCurrency(parseNumber(formState.terceiroInstalacaoQtd) * parseNumber(formState.terceiroInstalacaoCusto))}
                                     </span>
                                 </div>
                                 <div className="flex items-center gap-1.5">
-                                    <div className="relative w-16">
+                                    <div className="relative w-14">
                                         <input 
                                             type="text" 
                                             inputMode="numeric" 
@@ -1703,7 +1938,7 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             value={formState.terceiroInstalacaoQtd} 
                                             onChange={handleInputChange} 
                                             disabled={isReadOnly} 
-                                            className={`w-full rounded-lg border font-semibold text-gray-900 dark:text-white p-1.5 text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none text-center transition-all ${
+                                            className={isUnified ? `${unifiedFieldCls} text-center px-1.5 tabular-nums font-medium` : `w-full rounded-lg border font-semibold text-gray-900 dark:text-white p-1.5 text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none text-center transition-all ${
                                                 isReadOnly 
                                                 ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                                 : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1711,9 +1946,9 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             placeholder="Qtd" 
                                         />
                                     </div>
-                                    <span className="text-gray-400 font-bold text-[10px]">x</span>
+                                    <span className="text-slate-400 font-semibold text-[11px]">×</span>
                                     <div className="relative flex-1">
-                                        <span className="absolute left-3 inset-y-0 flex items-center text-xs font-semibold text-gray-400 pointer-events-none select-none">R$</span>
+                                        <span className={`absolute left-2.5 inset-y-0 flex items-center text-xs pointer-events-none select-none ${isUnified ? 'text-slate-400 font-medium' : 'font-semibold text-gray-400'}`}>R$</span>
                                         <input 
                                             type="text" 
                                             inputMode="decimal" 
@@ -1721,7 +1956,7 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             value={formState.terceiroInstalacaoCusto} 
                                             onChange={handleInputChange} 
                                             disabled={isReadOnly} 
-                                            className={`w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
+                                            className={isUnified ? unifiedCurrencyFieldCls : `w-full py-1.5 pr-2 pl-8 rounded-lg border font-semibold text-gray-900 dark:text-white text-xs focus:ring-2 focus:ring-indigo-100 dark:focus:ring-indigo-950/15 outline-none transition-all ${
                                                 isReadOnly 
                                                 ? 'bg-gray-50 dark:bg-gray-900 cursor-not-allowed border-gray-200 dark:border-gray-700' 
                                                 : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-200/50 dark:border-amber-900/10 focus:border-amber-400'
@@ -1735,20 +1970,21 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                     </div>
 
                     {/* Panel 3: Componentes e Materiais Adicionais */}
-                    <div className="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 overflow-hidden">
-                        <div className="p-3 border-b border-gray-100 dark:border-gray-700/60 bg-gray-50/80 dark:bg-gray-900/50 flex justify-between items-center flex-wrap gap-2">
-                            <h3 className="text-xs font-bold text-gray-800 dark:text-white flex items-center gap-2">
-                                <CubeIcon className="w-4 h-4 text-indigo-500" /> Materiais e componentes adicionais
+                    <div className={isUnified ? 'bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden' : 'bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 overflow-hidden'}>
+                        <div className={isUnified ? 'px-3.5 py-2 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center flex-wrap gap-2' : 'p-3 border-b border-gray-100 dark:border-gray-700/60 bg-gray-50/80 dark:bg-gray-900/50 flex justify-between items-center flex-wrap gap-2'}>
+                            <h3 className={isUnified ? 'text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2' : 'text-xs font-bold text-gray-800 dark:text-white flex items-center gap-2'}>
+                                {!isUnified && <CubeIcon className="w-4 h-4 text-indigo-500" />}
+                                {isUnified ? '3. Materiais e componentes adicionais' : 'Materiais e componentes adicionais'}
                             </h3>
-                            <div className="flex items-center gap-2">
-                                <span className="text-xs font-bold bg-indigo-50 dark:bg-indigo-950/30 text-indigo-600 dark:text-indigo-400 border border-indigo-100/30 dark:border-indigo-800/30 px-2 py-0.5 rounded-lg">
-                                    Total: {formatCurrency(calculated.totalEstrutura || 0)}
+                            <div className="flex items-center gap-2.5">
+                                <span className={isUnified ? 'text-xs font-semibold text-slate-700 dark:text-slate-200 tabular-nums' : 'text-xs font-bold bg-indigo-50 dark:bg-indigo-950/30 text-indigo-600 dark:text-indigo-400 border border-indigo-100/30 dark:border-indigo-800/30 px-2 py-0.5 rounded-lg'}>
+                                    Total: <strong className={isUnified ? 'text-slate-900 dark:text-white' : ''}>{formatCurrency(calculated.totalEstrutura || 0)}</strong>
                                 </span>
                                 {!isReadOnly && (
                                     <button 
                                         type="button"
                                         onClick={() => setIsAddItemModalOpen(true)}
-                                        className="flex items-center gap-1 text-[10px] font-bold bg-indigo-600 text-white hover:bg-indigo-700 px-2.5 py-1 rounded-lg shadow-sm transition-all"
+                                        className={isUnified ? 'h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 rounded-md transition-colors' : 'flex items-center gap-1 text-[10px] font-bold bg-indigo-600 text-white hover:bg-indigo-700 px-2.5 py-1 rounded-lg shadow-sm transition-all'}
                                     >
                                         <PlusIcon className="w-3 h-3" /> Incluir item
                                     </button>
@@ -1758,16 +1994,16 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                         <div className="overflow-x-auto">
                             <table className="w-full text-left border-collapse">
                                 <thead>
-                                    <tr className="text-[11px] font-medium text-gray-450 bg-gray-50/50 dark:bg-gray-900/20 border-b border-gray-100 dark:border-gray-800">
-                                        <th className="px-4 py-2">Item / descrição</th>
-                                        <th className="px-4 py-2 text-center w-24">Qtd</th>
-                                        <th className="px-4 py-2 text-right w-28">Custo unitário</th>
-                                        <th className="px-4 py-2 text-center w-24">% Acrésc.</th>
-                                        <th className="px-4 py-2 text-right w-32">Total ajustado</th>
-                                        {!isReadOnly && <th className="px-3 w-10 text-center"></th>}
+                                    <tr className={isUnified ? 'text-[11px] font-medium text-slate-600 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800' : 'text-[11px] font-medium text-gray-450 bg-gray-50/50 dark:bg-gray-900/20 border-b border-gray-100 dark:border-gray-800'}>
+                                        <th className={isUnified ? 'px-3.5 py-1.5' : 'px-4 py-2'}>Item / descrição</th>
+                                        <th className={isUnified ? 'px-2.5 py-1.5 text-center w-20' : 'px-4 py-2 text-center w-24'}>Qtd</th>
+                                        <th className={isUnified ? 'px-2.5 py-1.5 text-right w-28' : 'px-4 py-2 text-right w-28'}>Custo unitário</th>
+                                        <th className={isUnified ? 'px-2.5 py-1.5 text-center w-24' : 'px-4 py-2 text-center w-24'}>% Acrésc.</th>
+                                        <th className={isUnified ? 'px-3.5 py-1.5 text-right w-28' : 'px-4 py-2 text-right w-32'}>Total ajustado</th>
+                                        {!isReadOnly && <th className="px-2.5 w-9 text-center"></th>}
                                     </tr>
                                 </thead>
-                                <tbody className="divide-y divide-gray-100 dark:divide-gray-800 text-xs">
+                                <tbody className={isUnified ? 'divide-y divide-slate-200/80 dark:divide-slate-800 text-xs tabular-nums' : 'divide-y divide-gray-100 dark:divide-gray-800 text-xs'}>
                                     {combinedSortedItems.map((item) => {
                                         const itemId = String(item.id);
                                         const isFromStock = item.isFromStock;
@@ -1783,26 +2019,30 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             <tr 
                                                 key={`${isFromStock ? 'stock' : 'off'}-${itemId}`} 
                                                 className={`transition-colors duration-150 ${
-                                                    !isFromStock 
-                                                    ? 'bg-amber-50/20 dark:bg-amber-950/5 border-l-4 border-l-amber-400 hover:bg-amber-50/30' 
-                                                    : 'hover:bg-indigo-50/20 dark:hover:bg-indigo-950/5'
+                                                    isUnified
+                                                        ? !isFromStock
+                                                            ? 'bg-amber-50/30 dark:bg-amber-950/10 hover:bg-amber-50/50'
+                                                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                                                        : !isFromStock 
+                                                            ? 'bg-amber-50/20 dark:bg-amber-950/5 border-l-4 border-l-amber-400 hover:bg-amber-50/30' 
+                                                            : 'hover:bg-indigo-50/20 dark:hover:bg-indigo-950/5'
                                                 }`}
                                             >
-                                                <td className="px-4 py-2">
+                                                <td className={isUnified ? 'px-3.5 py-1.5' : 'px-4 py-2'}>
                                                     <div className="flex items-center gap-1.5">
                                                         {!isFromStock ? (
-                                                            <span className="text-[8px] bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-400 border border-amber-200/50 dark:border-amber-800/10 px-1.5 py-0.5 rounded font-bold">Externo</span>
+                                                            <span className={isUnified ? 'text-[10px] bg-amber-50 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 px-1.5 py-0.2 rounded font-medium' : 'text-[8px] bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-400 border border-amber-200/50 dark:border-amber-800/10 px-1.5 py-0.5 rounded font-bold'}>Externo</span>
                                                         ) : (
                                                             !item.isFixedInBudget && (
-                                                                <span className="text-[8px] bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400 border border-indigo-100/50 dark:border-indigo-800/10 px-1.5 py-0.5 rounded font-bold">Estoque</span>
+                                                                <span className={isUnified ? 'text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 px-1.5 py-0.2 rounded font-medium' : 'text-[8px] bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-400 border border-indigo-100/50 dark:border-indigo-800/10 px-1.5 py-0.5 rounded font-bold'}>Estoque</span>
                                                             )
                                                         )}
-                                                        <span className={`font-semibold ${!isFromStock ? 'text-amber-800 dark:text-amber-200' : 'text-gray-700 dark:text-gray-200'}`}>
+                                                        <span className={isUnified ? 'font-medium text-slate-800 dark:text-slate-200' : `font-semibold ${!isFromStock ? 'text-amber-800 dark:text-amber-200' : 'text-gray-700 dark:text-gray-200'}`}>
                                                             {item.name}
                                                         </span>
                                                     </div>
                                                 </td>
-                                                <td className="px-4 py-2 text-center">
+                                                <td className={isUnified ? 'px-2.5 py-1.5 text-center' : 'px-4 py-2 text-center'}>
                                                     <input 
                                                         type="text" 
                                                         inputMode="decimal"
@@ -1812,33 +2052,33 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                                             : handleOffStockItemChange(itemId, 'qty', e.target.value)
                                                         } 
                                                         disabled={isReadOnly} 
-                                                        className={`w-14 text-center bg-transparent border-b outline-none py-1 text-xs font-semibold ${
+                                                        className={isUnified ? `${unifiedSmallFieldCls} w-14` : `w-14 text-center bg-transparent border-b outline-none py-1 text-xs font-semibold ${
                                                             !isFromStock 
                                                             ? 'border-amber-300 focus:border-amber-600 text-amber-700 dark:text-amber-400' 
                                                             : 'border-gray-200 focus:border-indigo-600 focus:ring-0 text-gray-700 dark:text-gray-200'
                                                         }`} 
                                                     />
                                                 </td>
-                                                <td className="px-4 py-2 text-right">
+                                                <td className={isUnified ? 'px-2.5 py-1.5 text-right' : 'px-4 py-2 text-right'}>
                                                     {!isFromStock ? (
-                                                        <div className="flex items-center justify-end">
-                                                            <span className="text-gray-400 text-xs mr-0.5 font-semibold">R$</span>
+                                                        <div className="flex items-center justify-end gap-1">
+                                                            <span className="text-slate-400 text-xs">R$</span>
                                                             <input 
                                                                 type="text" 
                                                                 inputMode="decimal"
                                                                 value={data.cost} 
                                                                 onChange={(e) => handleOffStockItemChange(itemId, 'cost', e.target.value)} 
                                                                 disabled={isReadOnly} 
-                                                                className="w-16 text-right bg-transparent border-b border-amber-300 focus:border-amber-600 outline-none py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-400" 
+                                                                className={isUnified ? `${unifiedSmallFieldCls} w-20 text-right` : 'w-16 text-right bg-transparent border-b border-amber-300 focus:border-amber-600 outline-none py-0.5 text-xs font-semibold text-amber-700 dark:text-amber-400'} 
                                                             />
                                                         </div>
                                                     ) : (
-                                                        <span className="text-xs font-semibold text-gray-500 dark:text-gray-400">
+                                                        <span className={isUnified ? 'text-xs text-slate-600 dark:text-slate-400' : 'text-xs font-semibold text-gray-500 dark:text-gray-400'}>
                                                             {formatCurrency(n_cost)}
                                                         </span>
                                                     )}
                                                 </td>
-                                                <td className="px-4 py-2 text-center">
+                                                <td className={isUnified ? 'px-2.5 py-1.5 text-center' : 'px-4 py-2 text-center'}>
                                                     <div className="flex items-center justify-center gap-0.5">
                                                         <input 
                                                             type="text" 
@@ -1849,24 +2089,24 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                                                 : handleOffStockItemChange(itemId, 'markup', e.target.value)
                                                             } 
                                                             disabled={isReadOnly} 
-                                                            className={`w-10 text-center bg-transparent border-b outline-none py-1 text-xs font-semibold ${
+                                                            className={isUnified ? `${unifiedSmallFieldCls} w-12` : `w-10 text-center bg-transparent border-b outline-none py-1 text-xs font-semibold ${
                                                                 !isFromStock 
                                                                 ? 'border-amber-300 focus:border-amber-600 text-amber-800 dark:text-amber-400' 
                                                                 : 'border-indigo-200 focus:border-indigo-600 text-indigo-600 dark:text-indigo-400'
                                                             }`} 
                                                         />
-                                                        <span className={`text-[10px] font-bold ${!isFromStock ? 'text-amber-500' : 'text-indigo-400'}`}>%</span>
+                                                        <span className={isUnified ? 'text-[11px] text-slate-400' : `text-[10px] font-bold ${!isFromStock ? 'text-amber-500' : 'text-indigo-400'}`}>%</span>
                                                     </div>
                                                 </td>
-                                                <td className={`px-4 py-2 text-right font-bold text-xs ${!isFromStock ? 'text-amber-700 dark:text-amber-300' : 'text-indigo-600 dark:text-indigo-400'}`}>
+                                                <td className={isUnified ? 'px-3.5 py-1.5 text-right font-semibold text-slate-900 dark:text-slate-100' : `px-4 py-2 text-right font-bold text-xs ${!isFromStock ? 'text-amber-700 dark:text-amber-300' : 'text-indigo-600 dark:text-indigo-400'}`}>
                                                     {formatCurrency(totalItemValue)}
                                                 </td>
                                                 {!isReadOnly && (
-                                                    <td className="px-3 text-center">
+                                                    <td className="px-2.5 text-center">
                                                         <button 
                                                             type="button"
                                                             onClick={() => isFromStock ? removeStockManualItem(itemId) : removeOffStockItem(itemId)}
-                                                            className="p-1 rounded-lg text-red-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 transition-all"
+                                                            className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/25 transition-colors"
                                                             title="Remover componente"
                                                         >
                                                             <TrashIcon className="w-3.5 h-3.5" />
@@ -1879,9 +2119,9 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
 
                                     {combinedSortedItems.length === 0 && (
                                         <tr>
-                                            <td colSpan={6} className="px-4 py-10 text-center text-gray-400 italic text-xs">
-                                                Nenhum item adicional configurado. <br className="mb-1"/>
-                                                Use o botão <strong className="text-indigo-600 dark:text-indigo-400">"Incluir item"</strong> acima para incluir materiais adicionais.
+                                            <td colSpan={6} className={isUnified ? 'px-3.5 py-6 text-center text-slate-500 text-xs' : 'px-4 py-10 text-center text-gray-400 italic text-xs'}>
+                                                Nenhum item adicional configurado.{' '}
+                                                Use o botão <strong className="text-indigo-700 dark:text-indigo-400">"Incluir item"</strong> acima para incluir materiais adicionais.
                                             </td>
                                         </tr>
                                     )}
@@ -1892,34 +2132,34 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                 </div>
 
                 {/* Sticky Side Panel for Financial Breakdown & Saving */}
-                <div className="lg:col-span-4 space-y-4">
-                    <div className="sticky top-4 space-y-4">
-                        <div className="bg-white dark:bg-gray-800 rounded-xl shadow-md border border-gray-100 dark:border-gray-700/50 overflow-hidden text-xs">
-                            <div className="bg-indigo-600 p-3.5 text-white flex items-center gap-2 shadow-sm">
-                                <DollarIcon className="w-4 h-4 text-indigo-200" />
-                                <h3 className="font-bold text-xs">Fechamento do orçamento</h3>
+                <div className={`lg:col-span-4 ${isUnified ? 'space-y-3' : 'space-y-4'}`}>
+                    <div className={isUnified ? 'sticky top-4 space-y-3' : 'sticky top-4 space-y-4'}>
+                        <div className={isUnified ? 'bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden text-xs' : 'bg-white dark:bg-gray-800 rounded-xl shadow-md border border-gray-100 dark:border-gray-700/50 overflow-hidden text-xs'}>
+                            <div className={isUnified ? 'px-3.5 py-2 bg-slate-50/80 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2' : 'bg-indigo-600 p-3.5 text-white flex items-center gap-2 shadow-sm'}>
+                                <DollarIcon className={isUnified ? 'w-4 h-4 text-indigo-600 dark:text-indigo-400' : 'w-4 h-4 text-indigo-200'} />
+                                <h3 className={isUnified ? 'font-semibold text-sm text-slate-900 dark:text-slate-100' : 'font-bold text-xs'}>Fechamento do orçamento</h3>
                             </div>
-                            <div className="p-4 space-y-2.5">
-                                <div className="flex justify-between items-center font-medium">
-                                    <span className="text-gray-500 dark:text-gray-400">Total equipamentos</span>
-                                    <span className="font-bold text-gray-800 dark:text-gray-100">{formatCurrency(calculated.valorVendaSistema)}</span>
+                            <div className={isUnified ? 'p-3 space-y-2 tabular-nums' : 'p-4 space-y-2.5'}>
+                                <div className="flex justify-between items-center">
+                                    <span className={isUnified ? 'text-slate-500 dark:text-slate-400' : 'font-medium text-gray-500 dark:text-gray-400'}>Total equipamentos</span>
+                                    <span className={isUnified ? 'font-semibold text-slate-900 dark:text-slate-100' : 'font-bold text-gray-800 dark:text-gray-100'}>{formatCurrency(calculated.valorVendaSistema)}</span>
                                 </div>
-                                <div className="flex justify-between items-center font-medium">
-                                    <span className="text-gray-500 dark:text-gray-400">Total mão de obra</span>
-                                    <span className="font-bold text-gray-800 dark:text-gray-100">{formatCurrency(calculated.custoMO)}</span>
+                                <div className="flex justify-between items-center">
+                                    <span className={isUnified ? 'text-slate-500 dark:text-slate-400' : 'font-medium text-gray-500 dark:text-gray-400'}>Total mão de obra</span>
+                                    <span className={isUnified ? 'font-semibold text-slate-900 dark:text-slate-100' : 'font-bold text-gray-800 dark:text-gray-100'}>{formatCurrency(calculated.custoMO)}</span>
                                 </div>
-                                <div className="border-t border-gray-100 dark:border-gray-700/60 pt-3 flex justify-between items-center bg-indigo-50/20 dark:bg-indigo-950/10 px-3 py-1.5 rounded-lg border border-indigo-100/10">
-                                    <span className="text-xs font-bold text-indigo-800 dark:text-indigo-300">Preço final</span>
-                                    <span className="text-lg font-bold text-indigo-700 dark:text-indigo-400 tracking-tight">{formatCurrency(calculated.precoVendaFinal)}</span>
+                                <div className={isUnified ? 'mt-1 flex justify-between items-center bg-indigo-50/70 dark:bg-indigo-950/30 px-3 py-2 rounded-md border border-indigo-200/70 dark:border-indigo-900/50' : 'border-t border-gray-100 dark:border-gray-700/60 pt-3 flex justify-between items-center bg-indigo-50/20 dark:bg-indigo-950/10 px-3 py-1.5 rounded-lg border border-indigo-100/10'}>
+                                    <span className={isUnified ? 'text-xs font-semibold text-indigo-900 dark:text-indigo-200' : 'text-xs font-bold text-indigo-800 dark:text-indigo-300'}>Preço final</span>
+                                    <span className={isUnified ? 'text-lg font-bold text-indigo-700 dark:text-indigo-300 tracking-tight tabular-nums' : 'text-lg font-bold text-indigo-700 dark:text-indigo-400 tracking-tight'}>{formatCurrency(calculated.precoVendaFinal)}</span>
                                 </div>
                             </div>
                             
                             {/* Impostos, Comissoes e Outras variaveis */}
-                            <div className="bg-gray-55/40 dark:bg-gray-900/40 p-4 border-t border-gray-100 dark:border-gray-700/60 space-y-3">
-                                <h4 className="text-[11px] font-bold text-gray-500 dark:text-gray-400 mb-2">Deduções, taxas e descontos</h4>
+                            <div className={isUnified ? 'bg-slate-50/60 dark:bg-slate-950/40 p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 tabular-nums' : 'bg-gray-55/40 dark:bg-gray-900/40 p-4 border-t border-gray-100 dark:border-gray-700/60 space-y-3'}>
+                                <h4 className={isUnified ? 'text-xs font-semibold text-slate-700 dark:text-slate-300' : 'text-[11px] font-bold text-gray-500 dark:text-gray-400 mb-2'}>Deduções, taxas e descontos</h4>
                                 
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="font-medium text-gray-500 dark:text-gray-400">Imposto serviço (%)</label>
+                                <div className="flex items-center justify-between gap-2">
+                                    <label className={isUnified ? 'text-slate-600 dark:text-slate-400' : 'font-medium text-gray-500 dark:text-gray-400'}>Imposto serviço (%)</label>
                                     <div className="flex items-center gap-1.5">
                                         <input 
                                             type="text" 
@@ -1928,21 +2168,21 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             value={formState.nfServicoPerc} 
                                             onChange={handleInputChange} 
                                             disabled={isReadOnly} 
-                                            className={`w-12 text-center rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100 text-gray-400' : 'bg-white text-gray-850 dark:bg-gray-800 dark:text-white focus:border-indigo-500 outline-none'}`} 
+                                            className={isUnified ? `${unifiedSmallFieldCls} w-12` : `w-12 text-center rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100 text-gray-400' : 'bg-white text-gray-850 dark:bg-gray-800 dark:text-white focus:border-indigo-500 outline-none'}`} 
                                         />
-                                        <span className="text-xs font-semibold text-gray-500 w-20 text-right">{formatCurrency(calculated.nfServicoValor)}</span>
+                                        <span className={isUnified ? 'text-xs font-medium text-slate-700 dark:text-slate-300 w-20 text-right' : 'text-xs font-semibold text-gray-500 w-20 text-right'}>{formatCurrency(calculated.nfServicoValor)}</span>
                                     </div>
                                 </div>
 
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="font-medium text-gray-500 dark:text-gray-400">Comissão de venda</label>
+                                <div className="flex items-center justify-between gap-2">
+                                    <label className={isUnified ? 'text-slate-600 dark:text-slate-400' : 'font-medium text-gray-500 dark:text-gray-400'}>Comissão de venda</label>
                                     <div className="flex items-center gap-1.5">
                                         <select 
                                             name="comissaoVendasOpcao" 
                                             value={formState.comissaoVendasOpcao} 
                                             onChange={handleInputChange} 
                                             disabled={isReadOnly} 
-                                            className={`rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100' : 'bg-white dark:bg-gray-800'}`}
+                                            className={isUnified ? `${unifiedSmallFieldCls} px-2` : `rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100' : 'bg-white dark:bg-gray-800'}`}
                                         >
                                             <option value="Não">Não</option>
                                             <option value="Sim">Sim</option>
@@ -1955,15 +2195,15 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                                 value={formState.comissaoVendasPerc} 
                                                 onChange={handleInputChange} 
                                                 disabled={isReadOnly} 
-                                                className={`w-8 text-center rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100' : 'bg-white text-gray-850 dark:bg-gray-800 dark:text-white focus:border-indigo-500 outline-none'}`} 
+                                                className={isUnified ? `${unifiedSmallFieldCls} w-10` : `w-8 text-center rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100' : 'bg-white text-gray-850 dark:bg-gray-800 dark:text-white focus:border-indigo-500 outline-none'}`} 
                                             />
                                         )}
-                                        <span className="text-xs font-semibold text-gray-500 w-20 text-right">{formatCurrency(calculated.comissaoVendasValor)}</span>
+                                        <span className={isUnified ? 'text-xs font-medium text-slate-700 dark:text-slate-300 w-20 text-right' : 'text-xs font-semibold text-gray-500 w-20 text-right'}>{formatCurrency(calculated.comissaoVendasValor)}</span>
                                     </div>
                                 </div>
 
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="font-medium text-gray-550 dark:text-gray-400 text-red-500/90">Desconto geral (%)</label>
+                                <div className="flex items-center justify-between gap-2">
+                                    <label className={isUnified ? 'text-red-600 dark:text-red-400 font-medium' : 'font-medium text-gray-550 dark:text-gray-400 text-red-500/90'}>Desconto geral (%)</label>
                                     <div className="flex items-center gap-1.5">
                                         <input 
                                             type="text" 
@@ -1972,21 +2212,21 @@ const NovoOrcamentoPage = ({ setCurrentPage, orcamentoToEdit, clearEditingOrcame
                                             value={formState.descontoAplicadoPerc} 
                                             onChange={handleInputChange} 
                                             disabled={isReadOnly} 
-                                            className={`w-12 text-center rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100' : 'bg-white text-gray-850 dark:bg-gray-800 dark:text-white focus:border-indigo-500 outline-none'}`} 
+                                            className={isUnified ? `${unifiedSmallFieldCls} w-12` : `w-12 text-center rounded-lg border border-gray-200 dark:border-gray-700 p-1 text-xs font-semibold ${isReadOnly ? 'bg-gray-100' : 'bg-white text-gray-850 dark:bg-gray-800 dark:text-white focus:border-indigo-500 outline-none'}`} 
                                         />
-                                        <span className="text-xs font-bold text-red-500 dark:text-red-400 w-20 text-right">-{formatCurrency(calculated.descontoAplicadoValor)}</span>
+                                        <span className="text-xs font-semibold text-red-600 dark:text-red-400 w-20 text-right">-{formatCurrency(calculated.descontoAplicadoValor)}</span>
                                     </div>
                                 </div>
                             </div>
                             
                             {/* Real Liquid Profit display */}
-                            <div className="bg-emerald-500/10 dark:bg-emerald-950/20 p-4 border-t border-emerald-100 dark:border-emerald-900/30 text-center">
-                                <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold mb-0.5">Lucro líquido real estimado</p>
-                                <p className="text-xl font-bold text-emerald-700 dark:text-emerald-300 tracking-tight">{formatCurrency(calculated.lucroLiquido)}</p>
+                            <div className={isUnified ? 'bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2.5 border-t border-emerald-200/70 dark:border-emerald-900/40 flex items-center justify-between gap-2' : 'bg-emerald-500/10 dark:bg-emerald-950/20 p-4 border-t border-emerald-100 dark:border-emerald-900/30 text-center'}>
+                                <p className={isUnified ? 'text-xs text-emerald-800 dark:text-emerald-300 font-medium' : 'text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold mb-0.5'}>Lucro líquido real estimado</p>
+                                <p className={isUnified ? 'text-base font-bold text-emerald-700 dark:text-emerald-300 tracking-tight tabular-nums' : 'text-xl font-bold text-emerald-700 dark:text-emerald-300 tracking-tight'}>{formatCurrency(calculated.lucroLiquido)}</p>
                             </div>
                         </div>
 
-                        {!isReadOnly && (
+                        {!isReadOnly && !isUnified && (
                             <button 
                                 onClick={handleSaveTrigger} 
                                 disabled={isSaving}

@@ -54,6 +54,50 @@
         from { opacity: 0; transform: translateY(5px); }
         to { opacity: 1; transform: translateY(0); }
       }
+      .tabular-nums {
+        font-variant-numeric: tabular-nums;
+      }
+      @media print {
+        @page {
+          size: A4 portrait;
+          margin: 0;
+        }
+        * {
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+        }
+        html.dark,
+        body {
+          background: #ffffff !important;
+          color: #0f172a !important;
+          margin: 0 !important;
+          padding: 0 !important;
+        }
+        main {
+          padding: 0 !important;
+          margin: 0 !important;
+          max-width: none !important;
+        }
+        .no-print {
+          display: none !important;
+        }
+        .proposal-page {
+          width: 210mm !important;
+          min-height: 297mm !important;
+          break-after: page;
+          page-break-after: always;
+          break-inside: avoid;
+          page-break-inside: avoid;
+        }
+        .proposal-page:last-child {
+          break-after: auto;
+          page-break-after: auto;
+        }
+        .print-break-inside-avoid {
+          break-inside: avoid;
+          page-break-inside: avoid;
+        }
+      }
     </style>
     <script type="importmap">
 {

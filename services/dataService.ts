@@ -305,7 +305,51 @@ class SupabaseDataService implements IDataService {
                 tipo_aprovacao: item.tipo_aprovacao || fs.tipo_aprovacao || (fs.naoCadastrarLavagem ? 'sem_cliente' : undefined),
             } as any;
         }
+        if (collection === 'system_users' && item) {
+            return this.mergeUserWhatsapp(item) as any;
+        }
         return item;
+    }
+
+    private getUserWhatsappMap(): Record<string, string> {
+        try {
+            const raw = localStorage.getItem('orner_user_whatsapp_map');
+            return raw ? JSON.parse(raw) : {};
+        } catch {
+            return {};
+        }
+    }
+
+    private saveUserWhatsappMap(user: { id?: string | number; email?: string; whatsapp?: string }) {
+        try {
+            const map = this.getUserWhatsappMap();
+            const idKey = user.id !== undefined && user.id !== null ? String(user.id) : '';
+            const emailKey = (user.email || '').trim().toLowerCase();
+            const value = (user.whatsapp || '').trim();
+            if (value) {
+                if (idKey) map[idKey] = value;
+                if (emailKey) map[emailKey] = value;
+            } else {
+                if (idKey) delete map[idKey];
+                if (emailKey) delete map[emailKey];
+            }
+            localStorage.setItem('orner_user_whatsapp_map', JSON.stringify(map));
+        } catch {
+            // ignore storage errors
+        }
+    }
+
+    public mergeUserWhatsapp<T extends { id?: string | number; email?: string; whatsapp?: string }>(user: T): T {
+        if (!user) return user;
+        const nativeWhatsapp = (user.whatsapp || '').trim();
+        if (nativeWhatsapp) {
+            return { ...user, whatsapp: nativeWhatsapp };
+        }
+        const map = this.getUserWhatsappMap();
+        const idKey = user.id !== undefined && user.id !== null ? String(user.id) : '';
+        const emailKey = (user.email || '').trim().toLowerCase();
+        const saved = (idKey && map[idKey]) || (emailKey && map[emailKey]) || '';
+        return saved ? { ...user, whatsapp: saved } : user;
     }
 
     async getById<T>(collection: string, id: string | number): Promise<T | null> {
@@ -505,6 +549,9 @@ class SupabaseDataService implements IDataService {
     }
 
     async save<T extends { id: string | number }>(collection: string, item: T): Promise<T> {
+        if (collection === 'system_users') {
+            this.saveUserWhatsappMap(item as any);
+        }
         const deserializedItem = this.deserialize<T>(collection, item);
         const localData = this.getLocal<T>(collection);
         const index = localData.findIndex(i => String(i.id) === String(item.id));
@@ -606,6 +653,14 @@ class SupabaseDataService implements IDataService {
                         const retry = await supabase.from(collection).upsert(safeFallbackItem).select().single();
                         if (!retry.error) {
                             return this.deserialize<T>(collection, { ...cleanItem, ...retry.data });
+                        }
+                    }
+                    if (collection === 'system_users' && (error.message?.includes('whatsapp') || error.message?.includes('column') || error.message?.includes('schema cache') || error.code === '42703')) {
+                        console.warn("[SYSTEM_USERS] Coluna whatsapp não encontrada no Supabase. Salvando demais campos no banco e mantendo WhatsApp localmente...");
+                        const { whatsapp, ...safeFallbackItem } = cleanItem;
+                        const retry = await supabase.from(collection).upsert(safeFallbackItem).select().single();
+                        if (!retry.error) {
+                            return this.deserialize<T>(collection, { ...retry.data, whatsapp });
                         }
                     }
                     throw error;

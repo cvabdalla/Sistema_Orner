@@ -32,13 +32,15 @@ export const MENU_ITEMS: MenuItem[] = [
   { id: 'DASHBOARD', label: 'Dashboard', icon: DashboardIcon },
   { 
     id: 'ORCAMENTO_MENU', 
-    label: 'Orçamentos', 
+    label: 'Comercial', 
     icon: OrcamentoIcon,
     children: [
-        { id: 'NOVO_ORCAMENTO', label: 'Novo Orçamento', icon: AddIcon },
+        { id: 'NOVO_ORCAMENTO', label: 'Novo Orçamento', icon: AddIcon, hidden: true },
+        { id: 'ORCAMENTO_SOLAR_V2', label: 'Orçamento Solar', icon: SparklesIcon },
         { id: 'ORCAMENTO', label: 'Lista de Orçamento', icon: OrcamentoIcon },
         { id: 'RESUMO_VENDAS', label: 'Resumo de Vendas', icon: TableIcon }, 
         { id: 'MANUTENCAO', label: 'Manutenção', icon: ClipboardListIcon },
+        { id: 'CATALOGO_SOLAR', label: 'Catálogo Solar', icon: CubeIcon },
     ]
   },
   {
@@ -92,19 +94,23 @@ export const MENU_ITEMS: MenuItem[] = [
     children: [
         { id: 'INSTALACOES_CALENDARIO', label: 'Agenda de Serviços', icon: CalendarIcon },
         { id: 'INSTALACOES_LAVAGEM', label: 'Lavagem de Placas', icon: SparklesIcon },
+        { id: 'CADASTRO_INSTALADOR', label: 'Cadastro de Instalador', icon: UsersIcon },
     ]
   },
   {
     id: 'USUARIOS_MENU',
-    label: 'Configurações',
-    icon: CogIcon,
+    label: 'Usuários & Acessos',
+    icon: UsersIcon,
     children: [
-        { id: 'RELATORIOS_CONFIG', label: 'Configurações Gerais', icon: CogIcon },
         { id: 'USUARIOS_GESTAO', label: 'Cadastro de Usuários', icon: UsersIcon },
-        { id: 'CADASTRO_INSTALADOR', label: 'Cadastro de Instalador', icon: UsersIcon },
         { id: 'USUARIOS_PERFIL', label: 'Perfil de Usuário', icon: LockClosedIcon },
         { id: 'LOGIN_ACESSO', label: 'Logs de Acesso', icon: ClipboardListIcon },
     ]
+  },
+  {
+    id: 'RELATORIOS_CONFIG',
+    label: 'Configurações',
+    icon: CogIcon,
   }
 ];
 
@@ -119,13 +125,13 @@ export const MOCK_PROFILES: UserProfile[] = [
         name: 'Administrador', 
         permissions: [
             'ALL', 'DASHBOARD', 
-            'ORCAMENTO_MENU', 'NOVO_ORCAMENTO', 'ORCAMENTO', 'RESUMO_VENDAS', 'MANUTENCAO',
+            'ORCAMENTO_MENU', 'NOVO_ORCAMENTO', 'ORCAMENTO_SOLAR_V2', 'ORCAMENTO', 'RESUMO_VENDAS', 'MANUTENCAO',
             'FINANCEIRO_MENU', 'FINANCEIRO_VISAO_GERAL', 'FINANCEIRO_DRE', 'FINANCEIRO_CATEGORIAS', 'FINANCEIRO_BANCOS',
             'ESTOQUE_MENU', 'ESTOQUE_VISAO_GERAL', 'ESTOQUE_COMPRAS', 'ESTOQUE_NOVO_PRODUTO',
             'CHECKLIST_MENU', 'CHECKLIST_CHECKIN', 'CHECKLIST_CHECKOUT', 'CHECKLIST_MANUTENCAO', 'CHECKLIST_HOMOLOGACAO',
             'RELATORIOS_MENU', 'RELATORIOS_NOVO', 'RELATORIOS_STATUS', 'RELATORIOS_HISTORICO', 'RELATORIOS_VISAO_GERAL',
             'INSTALACOES_MENU', 'INSTALACOES_CALENDARIO', 'INSTALACOES_CADASTRO', 'INSTALACOES_LAVAGEM',
-            'USUARIOS_MENU', 'RELATORIOS_CONFIG', 'USUARIOS_GESTAO', 'USUARIOS_PERFIL', 'LOGIN_ACESSO', 'CADASTRO_INSTALADOR',
+            'USUARIOS_MENU', 'RELATORIOS_CONFIG', 'CATALOGO_SOLAR', 'USUARIOS_GESTAO', 'USUARIOS_PERFIL', 'LOGIN_ACESSO', 'CADASTRO_INSTALADOR',
             'INSTALACAO_LAVAGEM_SOLIC'
         ] 
     }

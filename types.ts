@@ -5,6 +5,7 @@ export type Page =
   | 'DASHBOARD' 
   | 'ORCAMENTO' 
   | 'NOVO_ORCAMENTO'
+  | 'ORCAMENTO_SOLAR_V2'
   | 'RESUMO_VENDAS'
   | 'MANUTENCAO'
   | 'FINANCEIRO_VISAO_GERAL'
@@ -30,7 +31,8 @@ export type Page =
   | 'USUARIOS_GESTAO'
   | 'USUARIOS_PERFIL'
   | 'LOGIN_ACESSO'
-  | 'CADASTRO_INSTALADOR';
+  | 'CADASTRO_INSTALADOR'
+  | 'CATALOGO_SOLAR';
 
 export interface Instalador {
     id: string;
@@ -53,6 +55,7 @@ export interface User {
     id: string;
     name: string;
     email: string;
+    whatsapp?: string;
     password?: string;
     profileId: string;
     avatar?: string;
@@ -82,6 +85,10 @@ export interface Supplier {
     owner_id: string;
     name: string;
     active: boolean;
+    cnpj?: string;
+    phone?: string;
+    email?: string;
+    lead_time_days?: number;
 }
 
 export interface UserProfile {
@@ -96,6 +103,7 @@ export interface MenuItem {
     label: string;
     icon: React.FC<{ className?: string }>;
     children?: MenuItem[];
+    hidden?: boolean;
 }
 
 export type OrcamentoStatus = 'Em Aberto' | 'Aprovado' | 'Finalizado' | 'Parado' | 'Perdido';
@@ -167,6 +175,14 @@ export interface SavedOrcamento {
     pular_lavagem?: boolean;
     clienteExistenteId?: string;
     tipo_aprovacao?: 'novo_cliente' | 'cliente_existente' | 'sem_cliente';
+    code?: string;
+    version?: number;
+    owner_name?: string;
+    client_id?: string;
+    potencia_kwp?: number;
+    placas_qtd?: number;
+    valor_venda_final?: number;
+    preco_validado?: boolean;
 }
 
 export interface SalesSummaryItem {
@@ -203,10 +219,15 @@ export interface LavagemClient {
     cep: string;
     address: string;
     address_number: string;
+    neighborhood?: string;
     complement: string;
     city: string;
     uf?: string;
     plates_count: number;
+    document?: string;
+    email?: string;
+    consumer_unit?: string;
+    segment?: 'Residencial' | 'Comercial' | 'Industrial' | 'Rural' | string;
     observations?: string;
     installation_end_date?: string;
     package_id?: string;
@@ -511,12 +532,39 @@ export interface RelatoriosPageProps {
     hasGlobalView?: boolean;
 }
 
+export interface UnifiedPricingSnapshot {
+    variants: OrcamentoVariant[];
+    activeVariantId: string;
+    activeFormState: any;
+    activeCalculated: any;
+}
+
+export interface UnifiedPricingControlHandle {
+    selectVariant: (id: string) => void;
+    addVariant: () => string | null;
+    removeVariant: (id: string) => void;
+    setPrincipal: (id: string) => void;
+    startRename: () => void;
+    patchActiveFormState: (partial: Record<string, any>) => void;
+    loadVariants: (variants: OrcamentoVariant[], activeId?: string) => void;
+    resetVariants: () => void;
+    getSnapshot: () => UnifiedPricingSnapshot;
+}
+
+export interface UnifiedPricingBridge {
+    hideVariantBar?: boolean;
+    controlRef?: React.MutableRefObject<UnifiedPricingControlHandle | null>;
+    onStateChange?: (snapshot: UnifiedPricingSnapshot) => void;
+    onCustomSave?: (budget: SavedOrcamento) => Promise<void>;
+}
+
 export interface NovoOrcamentoPageProps {
     setCurrentPage: (page: Page) => void;
     orcamentoToEdit: SavedOrcamento | null;
     clearEditingOrcamento: () => void;
     currentUser: User;
     isReadOnly?: boolean;
+    unifiedBridge?: UnifiedPricingBridge;
 }
 
 export interface EstoquePageProps {
@@ -531,6 +579,9 @@ export interface EstoquePageProps {
 export interface UsuariosPageProps {
     view: 'gestao' | 'perfil';
     currentUser: User;
+    onUserUpdated?: (user: User) => void;
+    autoOpenSelfEdit?: boolean;
+    onConsumeAutoOpenSelfEdit?: () => void;
 }
 
 export interface CheckListPageProps {

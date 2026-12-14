@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import Sidebar from './components/Sidebar';
+import TopNavbar from './components/TopNavbar';
 import Header from './components/Header';
 import DashboardPage from './pages/DashboardPage';
 import WelcomePage from './pages/WelcomePage';
@@ -8,6 +9,7 @@ import OrcamentoPage from './pages/OrcamentoPage';
 import FinanceiroPage from './pages/FinanceiroPage';
 import RelatoriosPage from './pages/RelatoriosPage';
 import NovoOrcamentoPage from './pages/NovoOrcamentoPage';
+import OrcamentoSolarV2Page from './pages/OrcamentoSolarV2Page';
 import ResumoVendasPage from './pages/ResumoVendasPage';
 import ManutencaoPage from './pages/ManutencaoPage';
 import EstoquePage from './pages/EstoquePage';
@@ -21,6 +23,7 @@ import LavagemPage from './pages/LavagemPage';
 import InstalacaoLavagemPage from './pages/InstalacaoLavagemPage';
 import LoginAcessoPage from './pages/LoginAcessoPage';
 import CadastroInstaladorPage from './pages/CadastroInstaladorPage';
+import CatalogoSolarPage from './pages/CatalogoSolarPage';
 import { LockClosedIcon, ExclamationTriangleIcon } from './assets/icons';
 import type { Page, SavedOrcamento, ExpenseReport, User, UserProfile } from './types';
 import { dataService } from './services/dataService';
@@ -28,25 +31,71 @@ import { authService } from './services/authService';
 import { accessLogService } from './services/accessLogService';
 import { testSupabaseConnection } from './supabaseClient';
 import { MOCK_PROFILES } from './constants';
+import Modal from './components/Modal';
+
+const getMissingProfileFields = (user: User | null): { key: 'name' | 'email' | 'whatsapp'; label: string }[] => {
+  if (!user) return [];
+  const missing: { key: 'name' | 'email' | 'whatsapp'; label: string }[] = [];
+  if (!(user.name || '').trim()) {
+    missing.push({ key: 'name', label: 'Nome completo' });
+  }
+  if (!(user.email || '').trim()) {
+    missing.push({ key: 'email', label: 'E-mail de acesso' });
+  }
+  const whatsappDigits = (user.whatsapp || '').replace(/\D/g, '');
+  if (whatsappDigits.length < 10) {
+    missing.push({ key: 'whatsapp', label: 'WhatsApp' });
+  }
+  return missing;
+};
+
+const getProfilePromptDismissKey = (userId: string) =>
+  `orner_profile_prompt_dismissed_${userId}`;
 
 const App: React.FC = () => {
   const [currentPage, setCurrentPage] = useState<Page>('DASHBOARD');
   const [isSidebarOpen, setSidebarOpen] = useState(false);
   const [editingOrcamento, setEditingOrcamento] = useState<SavedOrcamento | null>(null);
   const [isReadOnlyOrcamento, setIsReadOnlyOrcamento] = useState(false);
+  const [solarV2SessionKey, setSolarV2SessionKey] = useState(0);
   const [editingReport, setEditingReport] = useState<ExpenseReport | null>(null);
   
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [userPermissions, setUserPermissions] = useState<string[]>([]);
   const [hasGlobalView, setHasGlobalView] = useState(false);
   const [isUserInitialized, setIsUserInitialized] = useState(false);
+  const [isProfileSynced, setIsProfileSynced] = useState(false);
+  const [showIncompleteProfileModal, setShowIncompleteProfileModal] = useState(false);
+  const [autoOpenSelfEdit, setAutoOpenSelfEdit] = useState(false);
   const [dbError, setDbError] = useState<string | null>(null);
   const [companyLogo, setCompanyLogo] = useState<string | null>(null);
+  const [navLayout, setNavLayout] = useState<'horizontal' | 'sidebar'>(() => {
+    try {
+      const saved = localStorage.getItem('orner_nav_layout');
+      if (saved === 'sidebar' || saved === 'horizontal') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'horizontal';
+  });
+
+  const handleToggleNavLayout = useCallback(() => {
+    setNavLayout((prev) => {
+      const next = prev === 'horizontal' ? 'sidebar' : 'horizontal';
+      try {
+        localStorage.setItem('orner_nav_layout', next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const ADMIN_PROFILE_IDS = ['001', '00000000-0000-0000-0000-000000000001'];
   const IDLE_TIMEOUT = 30 * 60 * 1000; // 30 minutos em milissegundos
   // Fix: use ReturnType<typeof setTimeout> instead of NodeJS.Timeout to avoid namespace error in browser environments
   const idleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mainContentRef = useRef<HTMLElement | null>(null);
 
   const fetchCompanyLogo = async () => {
     try {
@@ -62,10 +111,21 @@ const App: React.FC = () => {
 
   const handleLogout = useCallback(() => {
       if (idleTimerRef.current) clearTimeout(idleTimerRef.current);
+      const activeSession = authService.getSession();
+      if (activeSession?.id) {
+        try {
+          sessionStorage.removeItem(getProfilePromptDismissKey(String(activeSession.id)));
+        } catch {
+          // ignore storage errors
+        }
+      }
       authService.logout();
       setCurrentUser(null);
       setUserPermissions([]);
       setHasGlobalView(false);
+      setIsProfileSynced(false);
+      setShowIncompleteProfileModal(false);
+      setAutoOpenSelfEdit(false);
       setCurrentPage('DASHBOARD');
   }, []);
 
@@ -113,6 +173,21 @@ const App: React.FC = () => {
     }
   }, [currentUser?.darkMode]);
 
+  const handleToggleDarkMode = useCallback(async () => {
+    if (!currentUser) return;
+    const updatedUser: User = {
+      ...currentUser,
+      darkMode: !currentUser.darkMode,
+    };
+    setCurrentUser(updatedUser);
+    authService.saveSession(updatedUser);
+    try {
+      await dataService.save('system_users', updatedUser);
+    } catch (e) {
+      console.warn('Erro ao salvar preferência de modo noturno:', e);
+    }
+  }, [currentUser]);
+
   // Registra as janelas/páginas que o usuário acessa no sistema
   useEffect(() => {
     if (currentUser) {
@@ -121,6 +196,19 @@ const App: React.FC = () => {
       });
     }
   }, [currentPage, currentUser]);
+
+  // Garante que toda tela (incluindo Orçamento Solar V2) abra sempre no topo
+  useEffect(() => {
+    const scrollToTop = () => {
+      if (mainContentRef.current) {
+        mainContentRef.current.scrollTop = 0;
+      }
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    };
+    scrollToTop();
+    const frameId = window.requestAnimationFrame(scrollToTop);
+    return () => window.cancelAnimationFrame(frameId);
+  }, [currentPage]);
 
   const fetchPermissions = async (user: User) => {
     const profileId = user.profileId;
@@ -174,8 +262,21 @@ const App: React.FC = () => {
             console.log("[INIT] Sessão encontrada para:", session.email, "Perfil:", session.profileId);
             setCurrentUser(session);
             await fetchPermissions(session);
+            // Atualiza dados do usuário logado antes de validar campos pendentes
+            try {
+              const freshUser = await dataService.getById<User>('system_users', session.id);
+              if (freshUser) {
+                const merged = { ...session, ...freshUser };
+                authService.saveSession(merged);
+                setCurrentUser(merged);
+              }
+            } catch {
+              // mantém sessão atual se offline
+            }
+            setIsProfileSynced(true);
         } else {
             console.log("[INIT] Nenhuma sessão ativa.");
+            setIsProfileSynced(true);
         }
         
         console.log("[INIT] Carregando logo da empresa...");
@@ -205,31 +306,100 @@ const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [handleLogout]);
 
+  // Verifica se o usuário logado possui informações essenciais pendentes (uma vez por sessão)
+  useEffect(() => {
+    if (!currentUser || !isUserInitialized || !isProfileSynced || !currentUser.active) return;
+    const missing = getMissingProfileFields(currentUser);
+    if (missing.length === 0) {
+      setShowIncompleteProfileModal(false);
+      return;
+    }
+    if (currentPage === 'USUARIOS_GESTAO') return;
+    try {
+      const dismissed = sessionStorage.getItem(getProfilePromptDismissKey(String(currentUser.id)));
+      if (!dismissed) {
+        setShowIncompleteProfileModal(true);
+      }
+    } catch {
+      setShowIncompleteProfileModal(true);
+    }
+  }, [currentUser, isUserInitialized, isProfileSynced, currentPage]);
+
+  const handleDismissProfilePrompt = () => {
+    if (currentUser?.id) {
+      try {
+        sessionStorage.setItem(getProfilePromptDismissKey(String(currentUser.id)), '1');
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setShowIncompleteProfileModal(false);
+  };
+
+  const handleGoUpdateProfile = () => {
+    if (currentUser?.id) {
+      try {
+        sessionStorage.setItem(getProfilePromptDismissKey(String(currentUser.id)), '1');
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setShowIncompleteProfileModal(false);
+    setAutoOpenSelfEdit(true);
+    setCurrentPage('USUARIOS_GESTAO');
+  };
+
   const handleLoginSuccess = (user: User) => {
+      try {
+        sessionStorage.removeItem(getProfilePromptDismissKey(String(user.id)));
+      } catch {
+        // ignore storage errors
+      }
       setCurrentUser(user);
+      setIsProfileSynced(true);
       fetchPermissions(user);
       accessLogService.logLogin(user).catch(err => {
           console.warn("Erro ao registrar log de login:", err);
       });
   };
 
+  const isSolarV2Orcamento = (orcamento: SavedOrcamento): boolean =>
+    Boolean(
+      orcamento.formState?.solarV2 ||
+        orcamento.variants?.some((v) => v.formState?.solarV2FormState),
+    );
+
   const handleSetCurrentPage = (page: Page) => {
+    const resolvedPage: Page = page === 'NOVO_ORCAMENTO' ? 'ORCAMENTO_SOLAR_V2' : page;
     setEditingOrcamento(null);
     setIsReadOnlyOrcamento(false);
     setEditingReport(null);
-    setCurrentPage(page);
+    if (resolvedPage === 'ORCAMENTO_SOLAR_V2') {
+      setSolarV2SessionKey((k) => k + 1);
+    }
+    setCurrentPage(resolvedPage);
   };
 
   const handleEditOrcamento = (orcamento: SavedOrcamento) => {
     setEditingOrcamento(orcamento);
     setIsReadOnlyOrcamento(false);
-    setCurrentPage('NOVO_ORCAMENTO');
+    if (isSolarV2Orcamento(orcamento)) {
+      setSolarV2SessionKey((k) => k + 1);
+      setCurrentPage('ORCAMENTO_SOLAR_V2');
+    } else {
+      setCurrentPage('NOVO_ORCAMENTO');
+    }
   };
 
   const handleConsultOrcamento = (orcamento: SavedOrcamento) => {
     setEditingOrcamento(orcamento);
     setIsReadOnlyOrcamento(true);
-    setCurrentPage('NOVO_ORCAMENTO');
+    if (isSolarV2Orcamento(orcamento)) {
+      setSolarV2SessionKey((k) => k + 1);
+      setCurrentPage('ORCAMENTO_SOLAR_V2');
+    } else {
+      setCurrentPage('NOVO_ORCAMENTO');
+    }
   };
 
   const handleEditReport = (report: ExpenseReport) => {
@@ -247,7 +417,17 @@ const App: React.FC = () => {
   }
 
   const hasPermission = (page: Page) => {
-      if (userPermissions.includes('ALL')) return true; 
+      if (userPermissions.includes('ALL')) return true;
+      // Permite que qualquer usuário acesse seu próprio cadastro (UsuariosPage já restringe a visualização para não-admins)
+      if (page === 'USUARIOS_GESTAO') return true;
+      // Permite abrir/consultar orçamentos legados V1 já salvos na Lista de Orçamentos
+      if (page === 'NOVO_ORCAMENTO' && editingOrcamento) {
+          return (
+              userPermissions.includes('ORCAMENTO') ||
+              userPermissions.includes('ORCAMENTO_SOLAR_V2') ||
+              userPermissions.includes('NOVO_ORCAMENTO')
+          );
+      }
       return userPermissions.includes(page);
   };
 
@@ -284,6 +464,7 @@ const App: React.FC = () => {
       case 'DASHBOARD': return <DashboardPage />;
       case 'ORCAMENTO': return <OrcamentoPage setCurrentPage={handleSetCurrentPage} onEdit={handleEditOrcamento} onConsult={handleConsultOrcamento} currentUser={currentUser} hasGlobalView={hasGlobalView} />;
       case 'NOVO_ORCAMENTO': return <NovoOrcamentoPage setCurrentPage={handleSetCurrentPage} orcamentoToEdit={editingOrcamento} clearEditingOrcamento={() => setEditingOrcamento(null)} currentUser={currentUser} isReadOnly={isReadOnlyOrcamento} />;
+      case 'ORCAMENTO_SOLAR_V2': return <OrcamentoSolarV2Page key={`solar-v2-${solarV2SessionKey}-${editingOrcamento?.id ?? 'new'}`} currentUser={currentUser} setCurrentPage={handleSetCurrentPage} orcamentoToEdit={editingOrcamento} clearEditingOrcamento={() => setEditingOrcamento(null)} isReadOnly={isReadOnlyOrcamento} />;
       case 'RESUMO_VENDAS': return <ResumoVendasPage currentUser={currentUser} />;
       case 'MANUTENCAO': return <ManutencaoPage currentUser={currentUser} hasGlobalView={hasGlobalView} />;
       case 'FINANCEIRO_VISAO_GERAL': return <FinanceiroPage view="dashboard" currentUser={currentUser} hasGlobalView={hasGlobalView} />;
@@ -306,10 +487,11 @@ const App: React.FC = () => {
       case 'INSTALACOES_CALENDARIO': return <InstalacoesPage currentUser={currentUser} hasGlobalView={hasGlobalView} />;
       case 'INSTALACOES_CADASTRO': return <InstalacoesCadastroPage currentUser={currentUser} />;
       case 'INSTALACOES_LAVAGEM': return <LavagemPage currentUser={currentUser} />;
-      case 'USUARIOS_GESTAO': return <UsuariosPage view="gestao" currentUser={currentUser} />;
-      case 'USUARIOS_PERFIL': return <UsuariosPage view="perfil" currentUser={currentUser} />;
+      case 'USUARIOS_GESTAO': return <UsuariosPage view="gestao" currentUser={currentUser} onUserUpdated={setCurrentUser} autoOpenSelfEdit={autoOpenSelfEdit} onConsumeAutoOpenSelfEdit={() => setAutoOpenSelfEdit(false)} />;
+      case 'USUARIOS_PERFIL': return <UsuariosPage view="perfil" currentUser={currentUser} onUserUpdated={setCurrentUser} />;
       case 'LOGIN_ACESSO': return <LoginAcessoPage currentUser={currentUser} />;
       case 'CADASTRO_INSTALADOR': return <CadastroInstaladorPage currentUser={currentUser} />;
+      case 'CATALOGO_SOLAR': return <CatalogoSolarPage currentUser={currentUser} setCurrentPage={handleSetCurrentPage} />;
       default: return <DashboardPage />;
     }
   };
@@ -352,15 +534,114 @@ const App: React.FC = () => {
 
   if (!currentUser) return <LoginPage onLoginSuccess={handleLoginSuccess} companyLogo={companyLogo} />;
 
+  const missingProfileFields = getMissingProfileFields(currentUser);
+
   return (
-    <div className="flex h-screen bg-gray-100 dark:bg-gray-900 text-gray-800 dark:text-gray-200 transition-colors duration-300">
-      <Sidebar currentPage={currentPage} setCurrentPage={handleSetCurrentPage} isSidebarOpen={isSidebarOpen} setSidebarOpen={setSidebarOpen} currentUser={currentUser} userPermissions={userPermissions} onLogout={handleLogout} companyLogo={companyLogo} />
-      <div className="flex-1 flex flex-col overflow-hidden min-w-0 font-sans">
-        <Header title="Sistema Orner" onMenuClick={() => setSidebarOpen(!isSidebarOpen)} />
-        <main className="flex-1 overflow-x-hidden overflow-y-auto p-4 sm:p-6 md:p-8 print:p-0 print:overflow-visible">
-          {renderPage()}
-        </main>
-      </div>
+    <div
+      className={`flex h-screen bg-gray-100 dark:bg-gray-900 text-gray-800 dark:text-gray-200 transition-colors duration-300 ${
+        navLayout === 'horizontal' ? 'flex-col' : ''
+      }`}
+    >
+      {navLayout === 'horizontal' ? (
+        <>
+          <TopNavbar
+            currentPage={currentPage}
+            setCurrentPage={handleSetCurrentPage}
+            currentUser={currentUser}
+            userPermissions={userPermissions}
+            onLogout={handleLogout}
+            onToggleDarkMode={handleToggleDarkMode}
+            onToggleNavLayout={handleToggleNavLayout}
+            companyLogo={companyLogo}
+          />
+          <main
+            ref={mainContentRef}
+            className="flex-1 overflow-x-hidden overflow-y-auto p-4 sm:p-5 md:p-6 print:p-0 print:overflow-visible font-sans"
+          >
+            {renderPage()}
+          </main>
+        </>
+      ) : (
+        <>
+          <Sidebar
+            currentPage={currentPage}
+            setCurrentPage={handleSetCurrentPage}
+            isSidebarOpen={isSidebarOpen}
+            setSidebarOpen={setSidebarOpen}
+            currentUser={currentUser}
+            userPermissions={userPermissions}
+            onLogout={handleLogout}
+            onToggleDarkMode={handleToggleDarkMode}
+            onToggleNavLayout={handleToggleNavLayout}
+            companyLogo={companyLogo}
+          />
+          <div className="flex-1 flex flex-col overflow-hidden min-w-0 font-sans">
+            <Header title="Sistema Orner" onMenuClick={() => setSidebarOpen(!isSidebarOpen)} onToggleNavLayout={handleToggleNavLayout} />
+            <main
+              ref={mainContentRef}
+              className="flex-1 overflow-x-hidden overflow-y-auto p-4 sm:p-6 md:p-8 print:p-0 print:overflow-visible"
+            >
+              {renderPage()}
+            </main>
+          </div>
+        </>
+      )}
+
+      {showIncompleteProfileModal && missingProfileFields.length > 0 && (
+        <Modal
+          title="Atualize seu cadastro"
+          onClose={handleDismissProfilePrompt}
+          maxWidth="max-w-md"
+        >
+          <div className="space-y-4">
+            <div className="flex items-start gap-3 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
+              <ExclamationTriangleIcon className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-amber-900 dark:text-amber-100 leading-relaxed">
+                <p className="font-semibold">
+                  Alguns dados do seu perfil ainda não estão preenchidos.
+                </p>
+                <p className="mt-1 text-amber-800/90 dark:text-amber-200/80">
+                  Essas informações são usadas automaticamente nas propostas comerciais e comunicações do sistema.
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-gray-600 dark:text-gray-300">
+                Campos pendentes no seu usuário:
+              </p>
+              <ul className="space-y-1.5">
+                {missingProfileFields.map((field) => (
+                  <li
+                    key={field.key}
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-xs font-semibold text-gray-800 dark:text-gray-100"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                    {field.label}
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-gray-100 dark:border-gray-700">
+              <button
+                type="button"
+                onClick={handleDismissProfilePrompt}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-gray-600 dark:text-gray-300 bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors"
+              >
+                Lembrar depois
+              </button>
+              <button
+                type="button"
+                onClick={handleGoUpdateProfile}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 shadow-sm transition-colors"
+              >
+                Atualizar cadastro
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 };

@@ -26,8 +26,9 @@ class AuthService {
                         u => u.email.toLowerCase() === email.toLowerCase() && u.password === password
                     );
                     if (mockUser) {
-                        this.saveSession(mockUser);
-                        return mockUser;
+                        const hydrated = dataService.mergeUserWhatsapp(mockUser);
+                        this.saveSession(hydrated);
+                        return hydrated;
                     }
                 }
                 if (error) {
@@ -39,7 +40,7 @@ class AuthService {
                 return null;
             }
 
-            const user = data as User;
+            const user = dataService.mergeUserWhatsapp(data as User);
 
             // Validação simples de senha (melhorar com hash em produção se necessário)
             if (user.password === password || (!user.password && password === '1234')) {
@@ -57,8 +58,9 @@ class AuthService {
                     u => u.email.toLowerCase() === email.toLowerCase() && u.password === password
                 );
                 if (mockUser) {
-                    this.saveSession(mockUser);
-                    return mockUser;
+                    const hydrated = dataService.mergeUserWhatsapp(mockUser);
+                    this.saveSession(hydrated);
+                    return hydrated;
                 }
             }
             throw error;
@@ -73,7 +75,8 @@ class AuthService {
         const session = localStorage.getItem(SESSION_KEY);
         if (!session) return null;
         try {
-            return JSON.parse(session);
+            const parsed = JSON.parse(session) as User;
+            return dataService.mergeUserWhatsapp(parsed);
         } catch (e) {
             return null;
         }

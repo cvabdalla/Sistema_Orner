@@ -14,12 +14,28 @@ import { authService } from '../services/authService';
 
 const cleanText = (s?: string) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
 
-const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
+const formatWhatsapp = (value: string) => {
+    const digits = value.replace(/\D/g, '').slice(0, 11);
+    if (digits.length <= 2) return digits.length ? `(${digits}` : '';
+    if (digits.length <= 6) return `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+    if (digits.length <= 10) return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+};
+
+const UsuariosPage: React.FC<UsuariosPageProps> = ({
+    view,
+    currentUser,
+    onUserUpdated,
+    autoOpenSelfEdit = false,
+    onConsumeAutoOpenSelfEdit,
+}) => {
     const [users, setUsers] = useState<User[]>([]);
+    const [hasLoadedUsers, setHasLoadedUsers] = useState(false);
     const [profiles, setProfiles] = useState<UserProfile[]>([]);
     const [installers, setInstallers] = useState<Instalador[]>([]);
     
     const [isUserModalOpen, setUserModalOpen] = useState(false);
+    const [highlightMissing, setHighlightMissing] = useState(false);
     const [isProfileFormOpen, setProfileFormOpen] = useState(false);
     const [isDeleteProfileModalOpen, setDeleteProfileModalOpen] = useState(false);
     
@@ -28,13 +44,16 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
     const [profileToDelete, setProfileToDelete] = useState<UserProfile | null>(null);
 
     const [userData, setUserData] = useState<Partial<User>>({ 
-        name: '', email: '', password: '', profileId: '', 
+        name: '', email: '', whatsapp: '', password: '', profileId: '', 
         active: true, avatar: '', darkMode: false, biometricsEnabled: false,
         instaladorId: ''
     });
     const [profileData, setProfileData] = useState<Partial<UserProfile>>({ name: '', permissions: [], hasGlobalView: false });
     const [showPassword, setShowPassword] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const nameInputRef = useRef<HTMLInputElement>(null);
+    const emailInputRef = useRef<HTMLInputElement>(null);
+    const whatsappInputRef = useRef<HTMLInputElement>(null);
 
     const isAdmin = useMemo(() => {
         const adminProfileIds = ['001', '00000000-0000-0000-0000-000000000001'];
@@ -77,10 +96,43 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
             setUsers(updatedUsers);
         } catch (error) {
             console.error("Erro ao carregar dados:", error);
+        } finally {
+            setHasLoadedUsers(true);
         }
     };
 
     useEffect(() => { loadData(); }, []);
+
+    // Abre automaticamente a edição do próprio usuário quando acionado pelo aviso de cadastro incompleto
+    useEffect(() => {
+        if (!autoOpenSelfEdit || view !== 'gestao' || !hasLoadedUsers) return;
+        const targetUser = users.find(u => String(u.id) === String(currentUser.id)) || currentUser;
+        setUserToEdit(targetUser);
+        setUserData({
+            ...targetUser,
+            whatsapp: targetUser.whatsapp || '',
+            instaladorId: targetUser.instaladorId || '',
+        });
+        setShowPassword(false);
+        setHighlightMissing(true);
+        setUserModalOpen(true);
+        onConsumeAutoOpenSelfEdit?.();
+    }, [autoOpenSelfEdit, view, hasLoadedUsers, users, currentUser, onConsumeAutoOpenSelfEdit]);
+
+    // Foca automaticamente o primeiro campo pendente quando o modal abre em modo de atualização cadastral
+    useEffect(() => {
+        if (!isUserModalOpen || !highlightMissing) return;
+        const timer = window.setTimeout(() => {
+            if (!(userData.name || '').trim()) {
+                nameInputRef.current?.focus();
+            } else if (!(userData.email || '').trim()) {
+                emailInputRef.current?.focus();
+            } else if ((userData.whatsapp || '').replace(/\D/g, '').length < 10) {
+                whatsappInputRef.current?.focus();
+            }
+        }, 80);
+        return () => window.clearTimeout(timer);
+    }, [isUserModalOpen, highlightMissing]);
 
     const visibleUsers = useMemo(() => {
         if (isAdmin) return users;
@@ -117,6 +169,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
             id: userToEdit ? String(userToEdit.id) : Date.now().toString(),
             name: userData.name!, 
             email: userData.email!, 
+            whatsapp: (userData.whatsapp || '').trim() || undefined,
             password: userData.password,
             profileId: String(userData.profileId!), 
             active: userData.active ?? true,
@@ -125,12 +178,15 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
             biometricsEnabled: !!userData.biometricsEnabled,
             instaladorId: userData.instaladorId || undefined
         };
-        await dataService.save('system_users', newUser);
+        const savedUser = await dataService.save('system_users', newUser);
         if (String(newUser.id) === String(currentUser.id)) {
-            authService.saveSession(newUser);
+            const mergedCurrent = { ...savedUser, whatsapp: newUser.whatsapp };
+            authService.saveSession(mergedCurrent);
+            onUserUpdated?.(mergedCurrent);
         }
         await loadData();
         setUserModalOpen(false);
+        setHighlightMissing(false);
         setShowPassword(false);
     };
 
@@ -188,7 +244,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
         const isCurrentlyChecked = perms.includes(id);
         const menuItem = MENU_ITEMS.find(m => m.id === id);
         if (menuItem && menuItem.children) {
-            const childIds = menuItem.children.map(c => c.id as string);
+            const childIds = menuItem.children.filter(c => !c.hidden).map(c => c.id as string);
             if (isCurrentlyChecked) perms = perms.filter(p => p !== id && !childIds.includes(p));
             else perms = Array.from(new Set([...perms, id, ...childIds]));
         } else {
@@ -214,14 +270,14 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                         </div>
                     </div>
                     {isAdmin && (
-                        <button onClick={() => { setUserToEdit(null); setUserData({name:'', email:'', password: '', profileId:'', active:true, avatar: '', darkMode: false, biometricsEnabled: false, instaladorId: ''}); setShowPassword(false); setUserModalOpen(true); }} className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-xl font-bold text-xs hover:bg-indigo-700 transition-all shadow-lg active:scale-95"><AddIcon className="w-5 h-5" /> <span className="hidden sm:inline">Novo usuário</span></button>
+                        <button onClick={() => { setUserToEdit(null); setUserData({name:'', email:'', whatsapp: '', password: '', profileId:'', active:true, avatar: '', darkMode: false, biometricsEnabled: false, instaladorId: ''}); setShowPassword(false); setUserModalOpen(true); }} className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-xl font-bold text-xs hover:bg-indigo-700 transition-all shadow-lg active:scale-95"><AddIcon className="w-5 h-5" /> <span className="hidden sm:inline">Novo usuário</span></button>
                     )}
                 </div>
 
                 <div className="hidden md:block bg-white dark:bg-gray-800 rounded-2xl shadow-xl overflow-hidden border border-gray-100 dark:border-gray-700">
                     <table className="min-w-full text-left text-sm">
                         <thead className="bg-gray-50 dark:bg-gray-700/50 text-[10px] text-gray-400 font-black tracking-tight">
-                            <tr><th className="px-6 py-4">Usuário</th><th className="px-6 py-4">E-mail</th><th className="px-6 py-4">Perfil</th><th className="px-6 py-4">Instalador Vinculado</th><th className="px-6 py-4">Acesso</th><th className="px-6 py-4 text-right">Ações</th></tr>
+                            <tr><th className="px-6 py-4">Usuário</th><th className="px-6 py-4">E-mail / WhatsApp</th><th className="px-6 py-4">Perfil</th><th className="px-6 py-4">Instalador Vinculado</th><th className="px-6 py-4">Acesso</th><th className="px-6 py-4 text-right">Ações</th></tr>
                         </thead>
                         <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
                             {visibleUsers.map(user => {
@@ -240,7 +296,14 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                                             </div>
                                         </div>
                                     </td>
-                                    <td className="px-6 py-4 text-gray-500 dark:text-gray-400 font-medium text-[12px]">{user.email}</td>
+                                    <td className="px-6 py-4 text-gray-500 dark:text-gray-400 font-medium text-[12px]">
+                                        <div>{user.email}</div>
+                                        {user.whatsapp && (
+                                            <div className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold tabular-nums mt-0.5">
+                                                {user.whatsapp}
+                                            </div>
+                                        )}
+                                    </td>
                                     <td className="px-6 py-4"><span className="px-2 py-1 bg-indigo-50 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 rounded-lg text-[10px] font-bold border border-indigo-100 dark:border-indigo-800">{profiles.find(p => String(p.id) === String(user.profileId))?.name || 'N/A'}</span></td>
                                     <td className="px-6 py-4">
                                         {linkedInst ? (
@@ -252,7 +315,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                                         )}
                                     </td>
                                     <td className="px-6 py-4">{isAdmin ? (<select value={user.active ? 'liberado' : 'bloqueado'} onChange={(e) => handleStatusToggle(user, e.target.value === 'liberado')} className={`text-[10px] font-bold rounded-lg border-transparent px-3 py-1.5 focus:ring-0 outline-none transition-all cursor-pointer shadow-sm ${user.active ? 'bg-green-100 text-green-700 border-green-200' : 'bg-red-100 text-red-700 border-red-200'}`}><option value="liberado" className="bg-white text-gray-800">Liberado</option><option value="bloqueado" className="bg-white text-gray-800">Bloqueado</option></select>) : (<span className={`px-3 py-1.5 rounded-lg text-[10px] font-bold ${user.active ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{user.active ? 'Ativo' : 'Suspenso'}</span>)}</td>
-                                    <td className="px-6 py-4 text-right"><button onClick={() => { setUserToEdit(user); setUserData({ ...user, instaladorId: user.instaladorId || '' }); setShowPassword(false); setUserModalOpen(true); }} className="p-2 text-gray-400 hover:text-indigo-600 transition-colors" title="Editar usuário"><EditIcon className="w-5 h-5" /></button></td>
+                                    <td className="px-6 py-4 text-right"><button onClick={() => { setUserToEdit(user); setUserData({ ...user, whatsapp: user.whatsapp || '', instaladorId: user.instaladorId || '' }); setShowPassword(false); setUserModalOpen(true); }} className="p-2 text-gray-400 hover:text-indigo-600 transition-colors" title="Editar usuário"><EditIcon className="w-5 h-5" /></button></td>
                                 </tr>
                             );
                             })}
@@ -278,6 +341,9 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                                     <div className="flex-1 min-w-0">
                                         <h3 className="text-lg font-black text-gray-900 dark:text-white truncate">{user.name}</h3>
                                         <p className="text-xs text-gray-500 font-bold truncate">{user.email}</p>
+                                        {user.whatsapp && (
+                                            <p className="text-xs text-emerald-600 dark:text-emerald-400 font-bold tabular-nums truncate mt-0.5">{user.whatsapp}</p>
+                                        )}
                                     </div>
                                 </div>
                                 <div className="grid grid-cols-2 gap-3 pt-4 border-t dark:border-gray-700">
@@ -301,7 +367,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                                     </div>
                                 )}
                                 <button 
-                                    onClick={() => { setUserToEdit(user); setUserData({ ...user, instaladorId: user.instaladorId || '' }); setShowPassword(false); setUserModalOpen(true); }} 
+                                    onClick={() => { setUserToEdit(user); setUserData({ ...user, whatsapp: user.whatsapp || '', instaladorId: user.instaladorId || '' }); setShowPassword(false); setUserModalOpen(true); }} 
                                     className="w-full py-3.5 bg-gray-50 dark:bg-gray-700 text-indigo-600 dark:text-indigo-400 rounded-2xl font-black text-xs tracking-tight flex items-center justify-center gap-2 hover:bg-indigo-50 transition-all border border-gray-100 dark:border-gray-600"
                                 >
                                     <EditIcon className="w-4 h-4" /> Editar usuário
@@ -311,9 +377,24 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                     })}
                 </div>
 
-                {isUserModalOpen && (
-                    <Modal title={userToEdit ? 'Editar usuário' : 'Novo usuário'} onClose={() => setUserModalOpen(false)}>
+                {isUserModalOpen && (() => {
+                    const isNameMissing = highlightMissing && !(userData.name || '').trim();
+                    const isEmailMissing = highlightMissing && !(userData.email || '').trim();
+                    const isWhatsappMissing = highlightMissing && (userData.whatsapp || '').replace(/\D/g, '').length < 10;
+                    const hasAnyMissing = isNameMissing || isEmailMissing || isWhatsappMissing;
+
+                    return (
+                    <Modal title={userToEdit ? 'Editar usuário' : 'Novo usuário'} onClose={() => { setUserModalOpen(false); setHighlightMissing(false); }}>
                         <form onSubmit={handleSaveUser} className="space-y-4 pt-2">
+                            {hasAnyMissing && (
+                                <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-100">
+                                    <ExclamationTriangleIcon className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                                    <p className="leading-snug font-medium">
+                                        Complete os campos destacados abaixo e clique em <span className="font-bold">Salvar alterações</span> para atualizar seu cadastro.
+                                    </p>
+                                </div>
+                            )}
+
                             <div className="flex flex-col items-center gap-4 py-4 border-b dark:border-gray-700 mb-4">
                                 <div className="relative group">
                                     <div className="w-24 h-24 rounded-full border-4 border-white dark:border-gray-800 shadow-xl overflow-hidden bg-gray-100">
@@ -325,12 +406,62 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                             </div>
 
                             <div>
-                                <label className="block text-xs font-bold text-gray-500 mb-1">Nome completo</label>
-                                <input required type="text" value={userData.name} onChange={e => setUserData({...userData, name:e.target.value})} className="w-full rounded-xl border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 p-3 text-sm font-bold text-gray-900 dark:text-white outline-none focus:ring-4 focus:ring-indigo-500/10 transition-all" placeholder="Ex: Maria Oliveira" />
+                                <div className="flex items-center justify-between mb-1">
+                                    <label className="block text-xs font-bold text-gray-500">Nome completo</label>
+                                    {isNameMissing && <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Pendente</span>}
+                                </div>
+                                <input
+                                    ref={nameInputRef}
+                                    required
+                                    type="text"
+                                    value={userData.name}
+                                    onChange={e => setUserData({...userData, name:e.target.value})}
+                                    className={`w-full rounded-xl p-3 text-sm font-bold text-gray-900 dark:text-white outline-none transition-all ${
+                                        isNameMissing
+                                            ? 'border-2 border-amber-400 bg-amber-50/50 dark:bg-amber-950/20 ring-4 ring-amber-400/15'
+                                            : 'border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900 focus:ring-4 focus:ring-indigo-500/10'
+                                    }`}
+                                    placeholder="Ex: Maria Oliveira"
+                                />
                             </div>
-                            <div>
-                                <label className="block text-xs font-bold text-gray-500 mb-1">E-mail de acesso</label>
-                                <input required type="email" value={userData.email} onChange={e => setUserData({...userData, email:e.target.value})} className="w-full rounded-xl border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 border border-gray-200 dark:border-gray-700 rounded-xl px-4 py-3 text-sm font-semibold text-gray-700 dark:text-white outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all placeholder:text-gray-300" placeholder="usuario@orner.com.br" />
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                    <div className="flex items-center justify-between mb-1">
+                                        <label className="block text-xs font-bold text-gray-500">E-mail de acesso</label>
+                                        {isEmailMissing && <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Pendente</span>}
+                                    </div>
+                                    <input
+                                        ref={emailInputRef}
+                                        required
+                                        type="email"
+                                        value={userData.email}
+                                        onChange={e => setUserData({...userData, email:e.target.value})}
+                                        className={`w-full rounded-xl px-3.5 py-3 text-sm font-semibold text-gray-700 dark:text-white outline-none transition-all placeholder:text-gray-300 ${
+                                            isEmailMissing
+                                                ? 'border-2 border-amber-400 bg-amber-50/50 dark:bg-amber-950/20 ring-4 ring-amber-400/15'
+                                                : 'border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500'
+                                        }`}
+                                        placeholder="usuario@orner.com.br"
+                                    />
+                                </div>
+                                <div>
+                                    <div className="flex items-center justify-between mb-1">
+                                        <label className="block text-xs font-bold text-gray-500">WhatsApp</label>
+                                        {isWhatsappMissing && <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">Pendente</span>}
+                                    </div>
+                                    <input
+                                        ref={whatsappInputRef}
+                                        type="tel"
+                                        value={userData.whatsapp || ''}
+                                        onChange={e => setUserData({...userData, whatsapp: formatWhatsapp(e.target.value)})}
+                                        className={`w-full rounded-xl px-3.5 py-3 text-sm font-semibold tabular-nums text-gray-700 dark:text-white outline-none transition-all placeholder:text-gray-300 ${
+                                            isWhatsappMissing
+                                                ? 'border-2 border-amber-400 bg-amber-50/50 dark:bg-amber-950/20 ring-4 ring-amber-400/15'
+                                                : 'border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800/50 focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500'
+                                        }`}
+                                        placeholder="(19) 99999-9999"
+                                    />
+                                </div>
                             </div>
                             <div>
                                 <label className="block text-xs font-bold text-gray-500 mb-1">Senha</label>
@@ -399,12 +530,13 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                             </div>
 
                             <div className="flex flex-col sm:flex-row gap-3 pt-6 border-t dark:border-gray-700">
-                                <button type="button" onClick={() => setUserModalOpen(false)} className="flex-1 py-4 bg-gray-100 dark:bg-gray-700 rounded-2xl font-black text-xs text-gray-500 dark:text-gray-300 hover:bg-gray-200 transition-all">Cancelar</button>
+                                <button type="button" onClick={() => { setUserModalOpen(false); setHighlightMissing(false); }} className="flex-1 py-4 bg-gray-100 dark:bg-gray-700 rounded-2xl font-black text-xs text-gray-500 dark:text-gray-300 hover:bg-gray-200 transition-all">Cancelar</button>
                                 <button type="submit" className="flex-[2] py-4 bg-indigo-600 text-white rounded-2xl font-black text-xs shadow-xl shadow-indigo-600/20 hover:bg-indigo-700 transition-all active:scale-95">Salvar alterações</button>
                             </div>
                         </form>
                     </Modal>
-                )}
+                    );
+                })()}
             </div>
         );
     }
@@ -455,7 +587,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                         </div>
                     </label>
                     <div className="h-px bg-gray-200 dark:bg-gray-700 my-1 mx-1" />
-                    {MENU_ITEMS.map(item => (
+                    {MENU_ITEMS.filter(item => !item.hidden).map(item => (
                         <div key={item.id} className="space-y-2">
                             <label className="flex items-center gap-3 p-2.5 hover:bg-white dark:hover:bg-gray-800 rounded-xl cursor-pointer group transition-all">
                                 <input type="checkbox" checked={profileData.permissions?.includes(item.id)} onChange={() => togglePermission(item.id)} className="w-4 h-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
@@ -479,7 +611,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({ view, currentUser }) => {
                                 </label>
                             )}
 
-                            {item.children?.map(child => (
+                            {item.children?.filter(child => !child.hidden).map(child => (
                                 <label key={child.id} className="flex items-center gap-3 p-2 ml-10 bg-white/50 dark:bg-gray-800/50 rounded-lg cursor-pointer border border-transparent hover:border-indigo-100 group transition-all">
                                     <input type="checkbox" checked={profileData.permissions?.includes(child.id as string)} onChange={() => togglePermission(child.id as string)} className="w-3.5 h-3.5 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
                                     <span className="text-[11px] font-bold text-gray-600 dark:text-gray-400">{child.label}</span>
