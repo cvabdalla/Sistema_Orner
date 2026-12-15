@@ -23,6 +23,8 @@ export interface PendingModuleDatasheet {
   dataUrl?: string;
 }
 
+export type DatasheetEquipmentType = 'modulo' | 'string' | 'micro' | 'hibrido';
+
 export interface ExtractedDatasheetModel {
   key: string;
   model: string;
@@ -35,6 +37,14 @@ export interface ExtractedDatasheetModel {
   weight_kg: number;
   warranty_product_years: number;
   warranty_performance_years: number;
+  // Campos técnicos quando o datasheet for de inversor (string, microinversor ou híbrido)
+  nominal_power_kw?: number;
+  max_dc_power_kw?: number;
+  mppt_count?: number;
+  inverter_efficiency_pct?: number;
+  voltage?: '127V' | '220V' | '380V';
+  phase?: 'monofasico' | 'trifasico';
+  warranty_years?: number;
   notes?: string;
   selected: boolean;
   alreadyExists: boolean;
@@ -224,6 +234,38 @@ export function findExistingDuplicateModule(
       exModel === targetModel ||
       exModel.includes(targetModel) ||
       targetModel.includes(exModel)
+    );
+  });
+}
+
+export function findExistingDuplicateInverter(
+  brand: string,
+  model: string,
+  nominalPowerKw: number,
+  existingInverters: OrnerStockItem[],
+): OrnerStockItem | undefined {
+  const normBrand = normalizeTextBasic(brand);
+  const coreBrand = extractCoreEntityKey(brand);
+  const normModel = normalizeTextBasic(model);
+  if (!normBrand || !normModel || nominalPowerKw <= 0) return undefined;
+
+  return existingInverters.find((existing) => {
+    const exPower = Number(existing.nominal_power_kw ?? 0);
+    if (Math.abs(exPower - nominalPowerKw) > 0.15) return false;
+
+    const exBrand = normalizeTextBasic(existing.brand);
+    const exCoreBrand = extractCoreEntityKey(existing.brand);
+    const brandMatches =
+      exBrand === normBrand ||
+      (coreBrand.length >= 3 && exCoreBrand.length >= 3 && exCoreBrand === coreBrand);
+    if (!brandMatches) return false;
+
+    const exModel = normalizeTextBasic(existing.model);
+    if (!exModel) return false;
+    return (
+      exModel === normModel ||
+      exModel.includes(normModel) ||
+      normModel.includes(exModel)
     );
   });
 }
@@ -515,4 +557,288 @@ export function resolveModuleDatasheetUrl(
       other.datasheet_name === mod.datasheet_name &&
       other.datasheet_size_bytes === mod.datasheet_size_bytes,
   )?.datasheet_data_url;
+}
+
+export interface ParsedEquipmentDatasheetResult extends ParsedDatasheetImportResult {
+  equipmentType: DatasheetEquipmentType;
+}
+
+function applyModelHintSelection(
+  variants: ExtractedDatasheetModel[],
+  modelHint?: string,
+): ExtractedDatasheetModel[] {
+  const cleanHint = normalizeTextBasic(modelHint ?? '');
+  if (!cleanHint || variants.length <= 1) return variants;
+  const tokens = cleanHint.split(' ').filter((t) => t.length >= 2);
+  if (tokens.length === 0) return variants;
+
+  const matchedKeys = new Set<string>();
+  for (const v of variants) {
+    if (v.alreadyExists) continue;
+    const hay = normalizeTextBasic(
+      `${v.model} ${v.power_wp || ''}w ${v.nominal_power_kw || ''}kw`,
+    );
+    if (tokens.every((t) => hay.includes(t)) || hay.includes(cleanHint)) {
+      matchedKeys.add(v.key);
+    }
+  }
+
+  if (matchedKeys.size === 0) return variants;
+  return variants.map((v) => ({
+    ...v,
+    selected: !v.alreadyExists && matchedKeys.has(v.key),
+  }));
+}
+
+export function parseEquipmentDatasheetPayload(
+  payload: Record<string, unknown>,
+  registeredBrands: string[],
+  suppliers: OrnerSupplier[],
+  existingDistributors: string[],
+  existingModules: OrnerStockItem[],
+  existingInverters: OrnerStockItem[],
+  modelHint?: string,
+): ParsedEquipmentDatasheetResult {
+  const rawType = String(payload.equipmentType ?? 'modulo').toLowerCase();
+  const equipmentType: DatasheetEquipmentType =
+    rawType === 'string' || rawType === 'micro' || rawType === 'hibrido'
+      ? rawType
+      : 'modulo';
+
+  if (equipmentType === 'modulo') {
+    const parsedMod = parseDatasheetPayload(
+      payload,
+      registeredBrands,
+      suppliers,
+      existingDistributors,
+      existingModules,
+    );
+    return {
+      ...parsedMod,
+      equipmentType: 'modulo',
+      models: applyModelHintSelection(parsedMod.models, modelHint),
+    };
+  }
+
+  const rawBrandStr = typeof payload.brand === 'string' ? payload.brand.trim() : '';
+  const rawDistStr =
+    typeof payload.distributor === 'string' ? payload.distributor.trim() : '';
+
+  const brandMatch = matchRegisteredBrand(rawBrandStr, registeredBrands);
+  const supplierMatch = matchRegisteredSupplier(
+    rawDistStr || undefined,
+    rawBrandStr || undefined,
+    suppliers,
+    existingDistributors,
+  );
+
+  const rawInverters = Array.isArray(payload.inverterModels)
+    ? (payload.inverterModels as Array<Record<string, unknown>>)
+    : [];
+
+  const parsedVariants: ExtractedDatasheetModel[] = rawInverters
+    .map((inv, idx) => {
+      const modelName = String(inv.model ?? '').trim();
+      const nominalKw = Number(inv.nominal_power_kw) || 0;
+      if (!modelName || nominalKw < 0.2) return null;
+
+      const maxDcKw =
+        Number(inv.max_dc_power_kw) > 0
+          ? Number(Number(inv.max_dc_power_kw).toFixed(2))
+          : Number((nominalKw * (equipmentType === 'micro' ? 1.3 : 1.4)).toFixed(2));
+      const mpptCount =
+        Number(inv.mppt_count) >= 1
+          ? Math.round(Number(inv.mppt_count))
+          : equipmentType === 'micro'
+            ? 4
+            : 2;
+      const effPct =
+        Number(inv.inverter_efficiency_pct) >= 90
+          ? Number(Number(inv.inverter_efficiency_pct).toFixed(1))
+          : equipmentType === 'micro'
+            ? 96.7
+            : 98.0;
+      const rawV = String(inv.voltage ?? '220V').toUpperCase();
+      const voltage: '127V' | '220V' | '380V' = rawV.includes('380')
+        ? '380V'
+        : rawV.includes('127')
+          ? '127V'
+          : '220V';
+      const rawPhase = String(inv.phase ?? '').toLowerCase();
+      const phase: 'monofasico' | 'trifasico' = rawPhase.includes('tri')
+        ? 'trifasico'
+        : 'monofasico';
+      const warrantyYears =
+        Number(inv.warranty_years) >= 2
+          ? Math.round(Number(inv.warranty_years))
+          : equipmentType === 'micro'
+            ? 12
+            : 10;
+
+      const alreadyExists = Boolean(
+        findExistingDuplicateInverter(
+          brandMatch.value,
+          modelName,
+          nominalKw,
+          existingInverters,
+        ),
+      );
+
+      return {
+        key: `ds-inv-${idx}-${nominalKw}`,
+        model: modelName,
+        power_wp: 0,
+        technology: '',
+        efficiency: effPct,
+        temp_coeff_pmax: 0,
+        degradation_annual_pct: 0,
+        area_m2: 0,
+        weight_kg: 0,
+        warranty_product_years: warrantyYears,
+        warranty_performance_years: warrantyYears,
+        nominal_power_kw: Number(nominalKw.toFixed(2)),
+        max_dc_power_kw: maxDcKw,
+        mppt_count: mpptCount,
+        inverter_efficiency_pct: effPct,
+        voltage,
+        phase,
+        warranty_years: warrantyYears,
+        notes: typeof inv.notes === 'string' && inv.notes.trim() ? inv.notes.trim() : undefined,
+        selected: !alreadyExists,
+        alreadyExists,
+      } as ExtractedDatasheetModel;
+    })
+    .filter((item): item is ExtractedDatasheetModel => item !== null);
+
+  if (parsedVariants.length === 0) {
+    const fallbackKw = equipmentType === 'micro' ? 2.0 : 5.0;
+    parsedVariants.push({
+      key: `ds-inv-0-${fallbackKw}`,
+      model: modelHint?.trim() || '',
+      power_wp: 0,
+      technology: '',
+      efficiency: equipmentType === 'micro' ? 96.7 : 98.0,
+      temp_coeff_pmax: 0,
+      degradation_annual_pct: 0,
+      area_m2: 0,
+      weight_kg: 0,
+      warranty_product_years: equipmentType === 'micro' ? 12 : 10,
+      warranty_performance_years: equipmentType === 'micro' ? 12 : 10,
+      nominal_power_kw: fallbackKw,
+      max_dc_power_kw: Number((fallbackKw * (equipmentType === 'micro' ? 1.3 : 1.4)).toFixed(2)),
+      mppt_count: equipmentType === 'micro' ? 4 : 2,
+      inverter_efficiency_pct: equipmentType === 'micro' ? 96.7 : 98.0,
+      voltage: '220V',
+      phase: 'monofasico',
+      warranty_years: equipmentType === 'micro' ? 12 : 10,
+      selected: true,
+      alreadyExists: false,
+    });
+  }
+
+  return {
+    equipmentType,
+    brand: brandMatch.value,
+    brandMatched: brandMatch.matched,
+    distributor: supplierMatch.name,
+    supplierId: supplierMatch.supplierId,
+    supplierMatched: supplierMatch.matched,
+    models: applyModelHintSelection(parsedVariants, modelHint),
+  };
+}
+
+export function buildStockItemsFromEquipmentDatasheet(params: {
+  equipmentType: DatasheetEquipmentType;
+  selectedModels: ExtractedDatasheetModel[];
+  brandInput: string;
+  distributorInput: string;
+  supplierId?: string;
+  registeredBrands: string[];
+  suppliers: OrnerSupplier[];
+  existingDistributors: string[];
+  datasheet: PendingModuleDatasheet | null;
+}): OrnerStockItem[] {
+  if (params.equipmentType === 'modulo') {
+    return buildStockItemsFromDatasheetModels(params);
+  }
+
+  const {
+    equipmentType,
+    selectedModels,
+    brandInput,
+    distributorInput,
+    supplierId,
+    registeredBrands,
+    suppliers,
+    existingDistributors,
+    datasheet,
+  } = params;
+
+  const brandMatch = matchRegisteredBrand(brandInput, registeredBrands);
+  const finalBrand = brandMatch.value || brandInput.trim();
+  const rawDist = distributorInput.trim();
+  const supplierMatch = rawDist
+    ? matchRegisteredSupplier(rawDist, undefined, suppliers, existingDistributors)
+    : { name: '', supplierId, matched: false };
+  const finalDistributor = supplierMatch.name || rawDist;
+  const finalSupplierId = supplierMatch.supplierId ?? supplierId;
+
+  const inverterTypeLabel: 'String' | 'Microinversor' | 'Híbrido' =
+    equipmentType === 'micro'
+      ? 'Microinversor'
+      : equipmentType === 'hibrido'
+        ? 'Híbrido'
+        : 'String';
+
+  const baseTs = Date.now();
+  const canEmbedOnAll =
+    Boolean(datasheet?.dataUrl) &&
+    (datasheet?.sizeBytes ?? 0) * selectedModels.length <= MAX_DATASHEET_EMBED_BYTES;
+
+  return selectedModels.map((variant, idx) => {
+    const nominalKw = Math.max(0.2, Number(variant.nominal_power_kw ?? 5));
+    const maxDcKw = Math.max(
+      nominalKw,
+      Number(variant.max_dc_power_kw ?? nominalKw * 1.35),
+    );
+    const shouldAttachDataUrl =
+      Boolean(datasheet?.dataUrl) && (canEmbedOnAll || idx === 0);
+    const estimatedUnitCost =
+      equipmentType === 'micro'
+        ? Math.round(nominalKw * 720)
+        : equipmentType === 'hibrido'
+          ? Math.round(nominalKw * 1350)
+          : Math.round(nominalKw * 640);
+
+    return {
+      id: `inv-custom-${baseTs}-${idx}`,
+      category: 'inversor',
+      brand: finalBrand,
+      model: variant.model.trim() || `${inverterTypeLabel} ${nominalKw}kW`,
+      sku: `CUSTOM-${equipmentType.toUpperCase()}-${String(nominalKw).replace('.', 'K')}`,
+      ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+      quantity: 20,
+      unit_cost: Math.max(500, estimatedUnitCost),
+      inverter_type: inverterTypeLabel,
+      nominal_power_kw: Number(nominalKw.toFixed(2)),
+      max_dc_power_kw: Number(maxDcKw.toFixed(2)),
+      mppt_count: Math.max(1, Math.round(variant.mppt_count ?? (equipmentType === 'micro' ? 4 : 2))),
+      inverter_efficiency_pct: Number(
+        (variant.inverter_efficiency_pct ?? (equipmentType === 'micro' ? 96.7 : 98.0)).toFixed(1),
+      ),
+      voltage: variant.voltage ?? '220V',
+      phase: variant.phase ?? (nominalKw >= 12 ? 'trifasico' : 'monofasico'),
+      warranty_years: Math.max(2, Math.round(variant.warranty_years ?? (equipmentType === 'micro' ? 12 : 10))),
+      distributors: finalDistributor ? [finalDistributor] : ['Cadastro manual'],
+      catalog_source: 'custom',
+      ...(datasheet
+        ? {
+            datasheet_name: datasheet.name,
+            datasheet_mime: datasheet.mimeType,
+            datasheet_size_bytes: datasheet.sizeBytes,
+            ...(shouldAttachDataUrl ? { datasheet_data_url: datasheet.dataUrl } : {}),
+          }
+        : {}),
+    };
+  });
 }

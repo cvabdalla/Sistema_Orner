@@ -2037,16 +2037,480 @@ Instruções:
   }
 }
 
+interface EquipmentDatasheetAnalyzePayload {
+  fileName?: string;
+  mimeType?: string;
+  base64Data?: string;
+  categoryHint?: 'auto' | 'modulo' | 'string' | 'micro' | 'hibrido';
+  modelHint?: string;
+}
+
+type EquipmentDatasheetCategory = 'modulo' | 'string' | 'micro' | 'hibrido';
+
+interface NormalizedInverterDatasheetVariant {
+  brand: string;
+  model: string;
+  inverter_type: 'String' | 'Microinversor' | 'Híbrido';
+  nominal_power_kw: number;
+  max_dc_power_kw: number;
+  mppt_count: number;
+  inverter_efficiency_pct: number;
+  voltage: '127V' | '220V' | '380V';
+  phase: 'monofasico' | 'bifasico' | 'trifasico';
+  warranty_years: number;
+  notes?: string;
+}
+
+function normalizeEquipmentCategory(
+  raw: unknown,
+  hint?: string,
+): EquipmentDatasheetCategory {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (s.includes('micro') || s.includes('mlpe')) return 'micro';
+  if (s.includes('hibrid') || s.includes('híbrid') || s.includes('hybrid')) return 'hibrido';
+  if (s.includes('string') || s.includes('inversor') || s.includes('inverter')) return 'string';
+  if (s.includes('modul') || s.includes('módul') || s.includes('placa') || s.includes('panel')) {
+    return 'modulo';
+  }
+  if (hint === 'modulo' || hint === 'string' || hint === 'micro' || hint === 'hibrido') {
+    return hint;
+  }
+  return 'modulo';
+}
+
+function normalizeDatasheetVoltage(raw: unknown): '127V' | '220V' | '380V' {
+  const s = String(raw ?? '').trim().toUpperCase();
+  if (s.includes('380') || s.includes('400')) return '380V';
+  if (s.includes('127') || s.includes('110') || s.includes('120')) return '127V';
+  return '220V';
+}
+
+function normalizeDatasheetPhase(
+  raw: unknown,
+  nominalPowerKw: number,
+  voltage: '127V' | '220V' | '380V',
+): 'monofasico' | 'bifasico' | 'trifasico' {
+  const s = String(raw ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase();
+  if (s.includes('tri') || s.includes('3f') || s.includes('three')) return 'trifasico';
+  if (s.includes('bi') || s.includes('2f') || s.includes('split')) return 'bifasico';
+  if (s.includes('mono') || s.includes('1f') || s.includes('single')) return 'monofasico';
+  if (voltage === '380V' || nominalPowerKw >= 12) return 'trifasico';
+  return 'monofasico';
+}
+
+async function handleEquipmentDatasheetAnalyze(
+  req: express.Request,
+  res: express.Response,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as EquipmentDatasheetAnalyzePayload;
+    const fileName = String(body.fileName ?? 'datasheet-equipamento').trim().slice(0, 140);
+    const rawMime = String(body.mimeType ?? '').trim().toLowerCase();
+    const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+    const categoryHint = body.categoryHint ?? 'auto';
+    const modelHint = String(body.modelHint ?? '').trim().slice(0, 120);
+
+    if (!ALLOWED_BILL_MIME_TYPES.has(mimeType)) {
+      res.status(400).json({
+        error:
+          'Formato de arquivo não suportado. Envie o datasheet em PDF, JPG, PNG ou WEBP.',
+      });
+      return;
+    }
+
+    const rawBase64 = String(body.base64Data ?? '').trim();
+    const cleanBase64 = rawBase64.includes(',')
+      ? rawBase64.slice(rawBase64.indexOf(',') + 1)
+      : rawBase64;
+
+    if (!cleanBase64) {
+      res.status(400).json({ error: 'Conteúdo do arquivo vazio.' });
+      return;
+    }
+
+    const approxBytes = Math.floor((cleanBase64.length * 3) / 4);
+    if (approxBytes > 10 * 1024 * 1024) {
+      res.status(400).json({
+        error: 'Arquivo excede o limite de 10 MB para leitura do datasheet.',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+
+    const hintBlock = [
+      categoryHint !== 'auto'
+        ? `Dica de categoria informada pelo usuário: "${categoryHint}" (use como referência, mas corrija se o documento claramente for outra categoria).`
+        : '',
+      modelHint
+        ? `O usuário mencionou o modelo/termo "${modelHint}", mas você DEVE extrair TODOS os modelos/colunas presentes na tabela técnica do datasheet para que ele possa selecionar quais deseja importar.`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const prompt = `Você é um engenheiro fotovoltaico especialista em leitura de datasheets técnicos de equipamentos solares:
+- Módulos fotovoltaicos (placas solares) → equipmentType = "modulo"
+- Inversores string on-grid → equipmentType = "string"
+- Microinversores (MLPE) → equipmentType = "micro"
+- Inversores híbridos (com suporte a bateria) → equipmentType = "hibrido"
+
+${hintBlock}
+
+Analise o documento enviado (PDF ou imagem de datasheet) e extraia com máxima precisão TODOS os modelos/variações presentes na tabela técnica.
+
+MUITO IMPORTANTE:
+- Datasheets de módulos costumam trazer várias potências em colunas (ex.: 575W, 580W, 585W, 590W ou 640W, 645W, 650W). Liste CADA potência/modelo individualmente no array "module_models".
+- Datasheets de inversores/microinversores costumam trazer vários modelos em colunas (ex.: MIN 3000TL-X, MIN 4000TL-X, MIN 5000TL-X, MIN 6000TL-X ou SUN-M160G4, SUN-M180G4, SUN-M200G4, SUN-M225G4). Liste CADA modelo individualmente no array "inverter_models".
+
+Regras de preenchimento:
+1. "isSolarEquipmentDatasheet": true somente se o documento for de fato uma ficha técnica / datasheet / etiqueta de módulo solar, inversor string, microinversor ou inversor híbrido; caso contrário false.
+2. "equipmentType": exatamente um entre "modulo", "string", "micro" ou "hibrido".
+3. "brand": nome limpo do fabricante (ex.: "Jinko Solar", "LONGi", "Canadian Solar", "Trina Solar", "Growatt", "Deye", "Sungrow", "Hoymiles", "GoodWe", "Solis", "WEG", "Fronius", "APsystems").
+4. "distributor": se mencionar distribuidor brasileiro (ex.: "Aldo Solar", "BelEnergy", "WEG Solar", "Edeltec", "Fotus", "Fortlev Solar", "Solfácil"), informe; senão "".
+5. Se equipmentType == "modulo", preencha "module_models" (ordenado por power_wp crescente) com TODOS os modelos encontrados:
+   - model (ex.: "Hi-MO X6 650W (LR7-72HVH-650M)"), power_wp (número em Wp), efficiency (% STC), technology ("N-Type TOPCon" | "N-Type Bifacial" | "Monocristalino PERC" | "HJT Bifacial"), temp_coeff_pmax (sempre negativo, ex.: -0.29), degradation_annual_pct (ex.: 0.40), length_mm, width_mm, area_m2, weight_kg, warranty_product_years, warranty_performance_years, notes (resumo curto em português).
+6. Se equipmentType for "string", "micro" ou "hibrido", preencha "inverter_models" (ordenado por nominal_power_kw crescente) com TODOS os modelos encontrados:
+   - model (código comercial exato da coluna, ex.: "SUN-M225G4-EU-Q0" ou "MIN 6000TL-X"),
+   - nominal_power_kw (potência nominal CA de saída em kW — ATENÇÃO: se no datasheet estiver em Watts como 2250 W ou 6000 W, converta para kW: 2.25 ou 6.0!),
+   - max_dc_power_kw (potência máxima recomendada de entrada CC/FV em kW — se estiver em W, converta para kW; em microinversores de 4 entradas de 650W, some as entradas: ex. 2.60 kW),
+   - mppt_count (número de MPPTs; em microinversores, número de canais/entradas independentes de módulos, ex.: 2 ou 4),
+   - inverter_efficiency_pct (eficiência máxima % do inversor, ex.: 98.4 ou 96.5),
+   - voltage ("127V", "220V" ou "380V"),
+   - phase ("monofasico", "bifasico" ou "trifasico"),
+   - warranty_years (anos de garantia, ex.: 10, 12 ou 15),
+   - notes (resumo curto em português, ex.: "4 MPPTs · 220V · IP67").
+7. Use 0 para números ausentes e "" para textos ausentes.`;
+
+    const jsonSchema = {
+      type: 'object',
+      properties: {
+        isSolarEquipmentDatasheet: { type: 'boolean' },
+        equipmentType: {
+          type: 'string',
+          enum: ['modulo', 'string', 'micro', 'hibrido'],
+        },
+        brand: { type: 'string' },
+        distributor: { type: 'string' },
+        module_models: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              model: { type: 'string' },
+              power_wp: { type: 'number' },
+              efficiency: { type: 'number' },
+              technology: { type: 'string' },
+              temp_coeff_pmax: { type: 'number' },
+              degradation_annual_pct: { type: 'number' },
+              length_mm: { type: 'number' },
+              width_mm: { type: 'number' },
+              area_m2: { type: 'number' },
+              weight_kg: { type: 'number' },
+              warranty_product_years: { type: 'number' },
+              warranty_performance_years: { type: 'number' },
+              notes: { type: 'string' },
+            },
+            required: ['model', 'power_wp'],
+          },
+        },
+        inverter_models: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              model: { type: 'string' },
+              nominal_power_kw: { type: 'number' },
+              max_dc_power_kw: { type: 'number' },
+              mppt_count: { type: 'number' },
+              inverter_efficiency_pct: { type: 'number' },
+              voltage: { type: 'string' },
+              phase: { type: 'string' },
+              warranty_years: { type: 'number' },
+              notes: { type: 'string' },
+            },
+            required: ['model', 'nominal_power_kw'],
+          },
+        },
+      },
+      required: ['isSolarEquipmentDatasheet', 'equipmentType', 'brand'],
+    };
+
+    const mediaBlock =
+      mimeType === 'application/pdf'
+        ? { type: 'document' as const, mime_type: mimeType, data: cleanBase64 }
+        : { type: 'image' as const, mime_type: mimeType, data: cleanBase64 };
+
+    const candidateModels: Array<{ model: string; thinking?: 'low' }> = [
+      { model: 'gemini-4-hydrogen', thinking: 'low' },
+      { model: 'gemini-3.5-flash-lite' },
+    ];
+
+    let outputText = '';
+    let lastErr: unknown = null;
+    for (let i = 0; i < candidateModels.length; i++) {
+      const candidate = candidateModels[i];
+      try {
+        const interaction = await ai.interactions.create({
+          model: candidate.model,
+          input: [mediaBlock, { type: 'text', text: prompt }],
+          store: false,
+          ...(candidate.thinking
+            ? { generation_config: { thinking_level: candidate.thinking } }
+            : {}),
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: jsonSchema,
+          },
+        });
+        outputText = interaction.output_text ?? '';
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msgUpper = err instanceof Error ? err.message.toUpperCase() : '';
+        const isRetryable =
+          msgUpper.includes('RESOURCE_EXHAUSTED') ||
+          msgUpper.includes('429') ||
+          msgUpper.includes('QUOTA') ||
+          msgUpper.includes('503') ||
+          msgUpper.includes('UNAVAILABLE') ||
+          msgUpper.includes('OVERLOADED') ||
+          msgUpper.includes('HIGH DEMAND') ||
+          msgUpper.includes('404') ||
+          msgUpper.includes('NOT_FOUND');
+        if (!isRetryable || i === candidateModels.length - 1) {
+          throw err;
+        }
+      }
+    }
+
+    if (!outputText) {
+      throw lastErr ?? new Error('Nenhuma resposta obtida na leitura do datasheet.');
+    }
+
+    const extracted = extractJsonObject(outputText) as Record<string, unknown>;
+    const brand = String(extracted.brand ?? '').trim().slice(0, 80);
+    const distributor = String(extracted.distributor ?? '').trim().slice(0, 80) || undefined;
+    const rawModuleModels = Array.isArray(extracted.module_models)
+      ? (extracted.module_models as Array<RawModuleVariantInput>)
+      : [];
+    const rawInverterModels = Array.isArray(extracted.inverter_models)
+      ? (extracted.inverter_models as Array<Record<string, unknown>>)
+      : [];
+
+    let equipmentType = normalizeEquipmentCategory(extracted.equipmentType, categoryHint);
+    if (equipmentType === 'modulo' && rawModuleModels.length === 0 && rawInverterModels.length > 0) {
+      equipmentType = categoryHint !== 'auto' && categoryHint !== 'modulo' ? categoryHint : 'string';
+    } else if (
+      equipmentType !== 'modulo' &&
+      rawInverterModels.length === 0 &&
+      rawModuleModels.length > 0
+    ) {
+      equipmentType = 'modulo';
+    }
+
+    if (
+      extracted.isSolarEquipmentDatasheet === false &&
+      !brand &&
+      rawModuleModels.length === 0 &&
+      rawInverterModels.length === 0
+    ) {
+      res.status(422).json({
+        error:
+          'O arquivo enviado não foi reconhecido como datasheet de equipamento fotovoltaico (módulo ou inversor).',
+      });
+      return;
+    }
+
+    if (equipmentType === 'modulo') {
+      const variantsMap = new Map<string, NormalizedModuleVariant>();
+      const defaults = {
+        brand,
+        modelBase: '',
+        technology: 'N-Type TOPCon',
+      };
+      for (const rawItem of rawModuleModels) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const normalized = computeNormalizedVariant(rawItem, defaults);
+        if (!normalized) continue;
+        const key = `${normalized.model.toLowerCase()}__${normalized.power_wp}`;
+        if (!variantsMap.has(key)) {
+          variantsMap.set(key, normalized);
+        }
+      }
+
+      const models = Array.from(variantsMap.values()).sort((a, b) => a.power_wp - b.power_wp);
+      res.json({
+        fileName,
+        equipmentType: 'modulo',
+        brand: brand || undefined,
+        distributor,
+        models,
+      });
+      return;
+    }
+
+    const inverterTypeLabel: 'String' | 'Microinversor' | 'Híbrido' =
+      equipmentType === 'micro'
+        ? 'Microinversor'
+        : equipmentType === 'hibrido'
+          ? 'Híbrido'
+          : 'String';
+
+    const invMap = new Map<string, NormalizedInverterDatasheetVariant>();
+    for (const rawItem of rawInverterModels) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const modelName = String(rawItem.model ?? '').trim().slice(0, 120);
+      let nominalKw = toSafePositive(rawItem.nominal_power_kw);
+      // Corrige caso o modelo tenha retornado potência em Watts em vez de kW (ex.: 2250 -> 2.25)
+      if (nominalKw > 250) {
+        nominalKw = Number((nominalKw / 1000).toFixed(2));
+      } else {
+        nominalKw = Number(nominalKw.toFixed(2));
+      }
+      if (!modelName || nominalKw < 0.2 || nominalKw > 250) continue;
+
+      let maxDcKw = toSafePositive(rawItem.max_dc_power_kw);
+      if (maxDcKw > 400) {
+        maxDcKw = Number((maxDcKw / 1000).toFixed(2));
+      } else {
+        maxDcKw = Number(maxDcKw.toFixed(2));
+      }
+      if (maxDcKw < nominalKw * 0.8 || maxDcKw > nominalKw * 2.5) {
+        maxDcKw = Number((nominalKw * (equipmentType === 'micro' ? 1.3 : 1.4)).toFixed(2));
+      }
+
+      const rawMppt = Math.round(toSafePositive(rawItem.mppt_count));
+      const mpptCount =
+        rawMppt >= 1 && rawMppt <= 24
+          ? rawMppt
+          : equipmentType === 'micro'
+            ? nominalKw >= 1.6
+              ? 4
+              : 2
+            : nominalKw >= 15
+              ? 3
+              : 2;
+
+      const rawEff = toSafePositive(rawItem.inverter_efficiency_pct);
+      const effPct =
+        rawEff >= 90 && rawEff <= 99.8
+          ? Number(rawEff.toFixed(1))
+          : equipmentType === 'micro'
+            ? 96.7
+            : 98.0;
+
+      const voltage = normalizeDatasheetVoltage(rawItem.voltage);
+      const phase = normalizeDatasheetPhase(rawItem.phase, nominalKw, voltage);
+      const rawWarr = Math.round(toSafePositive(rawItem.warranty_years));
+      const warrantyYears =
+        rawWarr >= 2 && rawWarr <= 25
+          ? rawWarr
+          : equipmentType === 'micro'
+            ? 12
+            : 10;
+      const notes = String(rawItem.notes ?? '').trim().slice(0, 140) || undefined;
+
+      const key = `${modelName.toLowerCase()}__${nominalKw}`;
+      if (!invMap.has(key)) {
+        invMap.set(key, {
+          brand,
+          model: modelName,
+          inverter_type: inverterTypeLabel,
+          nominal_power_kw: nominalKw,
+          max_dc_power_kw: maxDcKw,
+          mppt_count: mpptCount,
+          inverter_efficiency_pct: effPct,
+          voltage,
+          phase,
+          warranty_years: warrantyYears,
+          notes,
+        });
+      }
+    }
+
+    const inverterModels = Array.from(invMap.values()).sort(
+      (a, b) => a.nominal_power_kw - b.nominal_power_kw,
+    );
+
+    res.json({
+      fileName,
+      equipmentType,
+      brand: brand || undefined,
+      distributor,
+      inverterModels,
+    });
+  } catch (err) {
+    const rawMsg =
+      err instanceof Error
+        ? err.message
+        : 'Erro inesperado ao ler o datasheet do equipamento.';
+    const upper = rawMsg.toUpperCase();
+    if (upper.includes('GEMINI_API_KEY')) {
+      console.warn('[solar-equipment/analyze-datasheet] GEMINI_API_KEY não configurada.');
+      res.status(500).json({
+        error:
+          'A chave GEMINI_API_KEY não está configurada no servidor. Verifique em Settings > Secrets.',
+      });
+      return;
+    }
+    if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('429') || upper.includes('QUOTA')) {
+      res.status(429).json({
+        error:
+          'Limite de cota da API atingido no momento (429). Tente novamente em instantes ou preencha manualmente.',
+      });
+      return;
+    }
+    if (
+      upper.includes('503') ||
+      upper.includes('UNAVAILABLE') ||
+      upper.includes('OVERLOADED') ||
+      upper.includes('HIGH DEMAND')
+    ) {
+      res.status(429).json({
+        error:
+          'Serviço de leitura automática com alta demanda temporária. Tente novamente em instantes.',
+      });
+      return;
+    }
+    if (
+      upper.includes('PERMISSION_DENIED') ||
+      upper.includes('API_KEY_INVALID') ||
+      upper.includes('403')
+    ) {
+      res.status(403).json({
+        error:
+          'Chave de API sem permissão ou inválida. Verifique a configuração em Settings > Secrets.',
+      });
+      return;
+    }
+    console.error('[solar-equipment/analyze-datasheet]', rawMsg);
+    res.status(500).json({
+      error: `Não foi possível extrair os dados automaticamente agora (${rawMsg.slice(0, 140)}).`,
+    });
+  }
+}
+
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use('/api/solar-bill/analyze', express.json({ limit: '20mb' }));
   app.use('/api/solar-module/analyze-datasheet', express.json({ limit: '20mb' }));
+  app.use('/api/solar-equipment/analyze-datasheet', express.json({ limit: '20mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   app.post('/api/solar-catalog/sync', handleCatalogSync);
   app.post('/api/solar-bill/analyze', handleBillAnalyze);
   app.post('/api/solar-module/analyze-datasheet', handleModuleDatasheetAnalyze);
+  app.post('/api/solar-equipment/analyze-datasheet', handleEquipmentDatasheetAnalyze);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, geminiConfigured: Boolean(getGeminiApiKey()) });

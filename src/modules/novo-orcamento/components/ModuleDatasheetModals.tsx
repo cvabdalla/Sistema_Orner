@@ -10,10 +10,12 @@ import {
 } from 'lucide-react';
 import { OrnerStockItem } from '../types';
 import {
+  DatasheetEquipmentType,
   DatasheetPreviewItem,
   ExtractedDatasheetModel,
   MODULE_TECHNOLOGIES,
   PendingModuleDatasheet,
+  findExistingDuplicateInverter,
   findExistingDuplicateModule,
   formatFileSize,
 } from '../utils/moduleDatasheet';
@@ -22,6 +24,8 @@ import { formatNumber } from '../utils/solarEngine';
 interface DatasheetModelsSelectModalProps {
   open: boolean;
   datasheet: PendingModuleDatasheet | null;
+  equipmentType?: DatasheetEquipmentType;
+  onChangeEquipmentType?: (val: DatasheetEquipmentType) => void;
   brand: string;
   brandMatched: boolean;
   distributor: string;
@@ -29,6 +33,7 @@ interface DatasheetModelsSelectModalProps {
   registeredBrands: string[];
   existingDistributors: string[];
   existingModules: OrnerStockItem[];
+  existingInverters?: OrnerStockItem[];
   models: ExtractedDatasheetModel[];
   warningMessage?: string | null;
   saving: boolean;
@@ -42,9 +47,29 @@ interface DatasheetModelsSelectModalProps {
   onClose: () => void;
 }
 
+const EQUIPMENT_TYPE_LABELS: Record<
+  DatasheetEquipmentType,
+  { singular: string; plural: string; badge: string }
+> = {
+  modulo: { singular: 'placa', plural: 'placas', badge: 'Placa fotovoltaica' },
+  string: { singular: 'inversor', plural: 'inversores', badge: 'Inversor string' },
+  micro: {
+    singular: 'microinversor',
+    plural: 'microinversores',
+    badge: 'Microinversor (MLPE)',
+  },
+  hibrido: {
+    singular: 'inversor híbrido',
+    plural: 'inversores híbridos',
+    badge: 'Inversor híbrido',
+  },
+};
+
 export function DatasheetModelsSelectModal({
   open,
   datasheet,
+  equipmentType = 'modulo',
+  onChangeEquipmentType,
   brand,
   brandMatched,
   distributor,
@@ -52,6 +77,7 @@ export function DatasheetModelsSelectModal({
   registeredBrands,
   existingDistributors,
   existingModules,
+  existingInverters = [],
   models,
   warningMessage,
   saving,
@@ -64,11 +90,21 @@ export function DatasheetModelsSelectModal({
 }: DatasheetModelsSelectModalProps) {
   if (!open || models.length === 0) return null;
 
+  const isModule = equipmentType === 'modulo';
+  const labels = EQUIPMENT_TYPE_LABELS[equipmentType];
+
   const duplicateByKey = new Map<string, OrnerStockItem | undefined>();
   for (const variant of models) {
     duplicateByKey.set(
       variant.key,
-      findExistingDuplicateModule(brand, variant.model, variant.power_wp, existingModules),
+      isModule
+        ? findExistingDuplicateModule(brand, variant.model, variant.power_wp, existingModules)
+        : findExistingDuplicateInverter(
+            brand,
+            variant.model,
+            variant.nominal_power_kw ?? 0,
+            existingInverters,
+          ),
     );
   }
 
@@ -86,7 +122,7 @@ export function DatasheetModelsSelectModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Importar modelos de placa do datasheet"
+      aria-label={`Importar modelos de ${labels.singular} do datasheet`}
       onClick={() => !saving && onClose()}
       className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[1px] flex items-center justify-center p-4"
     >
@@ -98,8 +134,8 @@ export function DatasheetModelsSelectModal({
           <div className="min-w-0">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               {models.length > 1
-                ? 'Selecionar modelos de placa do datasheet'
-                : 'Confirmar cadastro da placa do datasheet'}
+                ? `Selecionar modelos (${labels.badge}) do datasheet`
+                : `Confirmar cadastro (${labels.badge}) do datasheet`}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
               {datasheet && (
@@ -113,7 +149,7 @@ export function DatasheetModelsSelectModal({
                   type="button"
                   onClick={() =>
                     onPreviewDatasheet({
-                      title: brand.trim() || 'Datasheet do módulo',
+                      title: brand.trim() || `Datasheet (${labels.badge})`,
                       fileName: datasheet.name,
                       mimeType: datasheet.mimeType,
                       dataUrl: datasheet.dataUrl!,
@@ -129,8 +165,8 @@ export function DatasheetModelsSelectModal({
               <span>·</span>
               <span>
                 {models.length === 1
-                  ? '1 modelo identificado'
-                  : `${models.length} modelos encontrados`}
+                  ? '1 opção identificada'
+                  : `${models.length} opções encontradas no datasheet`}
               </span>
             </p>
           </div>
@@ -157,13 +193,37 @@ export function DatasheetModelsSelectModal({
             <Ban className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
             <span>
               {models.length === 1
-                ? 'Esta placa já está cadastrada no banco de dados. A importação está bloqueada para evitar duplicação.'
-                : 'Todas as placas encontradas neste datasheet já estão cadastradas no banco de dados. A importação está bloqueada para evitar duplicação.'}
+                ? 'Este equipamento já está cadastrado no banco de dados. A importação está bloqueada para evitar duplicação.'
+                : 'Todos os modelos encontrados neste datasheet já estão cadastrados no banco de dados. A importação está bloqueada para evitar duplicação.'}
             </span>
           </div>
         )}
 
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div
+          className={`px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 grid grid-cols-1 gap-3 ${
+            onChangeEquipmentType ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+          }`}
+        >
+          {onChangeEquipmentType && (
+            <div>
+              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                Tipo de equipamento
+              </label>
+              <select
+                value={equipmentType}
+                onChange={(e) =>
+                  onChangeEquipmentType(e.target.value as DatasheetEquipmentType)
+                }
+                className={inputBase}
+              >
+                <option value="modulo">Placa fotovoltaica (módulo)</option>
+                <option value="string">Inversor string</option>
+                <option value="micro">Microinversor (MLPE)</option>
+                <option value="hibrido">Inversor híbrido</option>
+              </select>
+            </div>
+          )}
+
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
               <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
@@ -180,7 +240,11 @@ export function DatasheetModelsSelectModal({
               list="catalog-registered-brands-list"
               value={brand}
               onChange={(e) => onChangeBrand(e.target.value)}
-              placeholder="Ex.: Jinko Solar, Canadian Solar, Astronergy"
+              placeholder={
+                isModule
+                  ? 'Ex.: Jinko Solar, Canadian Solar, LONGi'
+                  : 'Ex.: Growatt, Deye, Hoymiles, Sungrow'
+              }
               className={inputBase}
             />
             <datalist id="catalog-registered-brands-list">
@@ -221,13 +285,18 @@ export function DatasheetModelsSelectModal({
           <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-slate-600 dark:text-slate-400 tabular-nums">
               <strong className="text-slate-900 dark:text-slate-100">{selectedCount}</strong>{' '}
-              de {availableCount} {availableCount === 1 ? 'placa nova selecionada' : 'placas novas selecionadas'}
+              de {availableCount}{' '}
+              {availableCount === 1
+                ? `${labels.singular} disponível selecionado`
+                : `${labels.plural} disponíveis selecionados`}
               {duplicateCount > 0 && (
                 <>
                   {' · '}
                   <span className="text-amber-700 dark:text-amber-400 font-medium">
                     {duplicateCount}{' '}
-                    {duplicateCount === 1 ? 'já cadastrada (bloqueada)' : 'já cadastradas (bloqueadas)'}
+                    {duplicateCount === 1
+                      ? 'já cadastrado (bloqueado)'
+                      : 'já cadastrados (bloqueados)'}
                   </span>
                 </>
               )}
@@ -246,7 +315,7 @@ export function DatasheetModelsSelectModal({
                 }
                 className="font-medium text-orange-700 dark:text-orange-400 hover:underline disabled:opacity-40 disabled:no-underline"
               >
-                {duplicateCount > 0 ? 'Selecionar novas' : 'Selecionar todos'}
+                {duplicateCount > 0 ? 'Selecionar novos' : 'Selecionar todos'}
               </button>
               <button
                 type="button"
@@ -263,172 +332,405 @@ export function DatasheetModelsSelectModal({
         )}
 
         <div className="flex-1 overflow-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
-              <tr>
-                <th className="py-2.5 px-4 w-10 text-center">Importar</th>
-                <th className="py-2.5 px-3">Modelo da placa</th>
-                <th className="py-2.5 px-3 text-center whitespace-nowrap">Potência (Wp)</th>
-                <th className="py-2.5 px-3 text-center whitespace-nowrap">Eficiência (%)</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Tecnologia</th>
-                <th className="py-2.5 px-3 text-center whitespace-nowrap">
-                  Coef. / Área / Peso
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
-              {models.map((variant) => {
-                const duplicateMatch = duplicateByKey.get(variant.key);
-                const isDuplicate = Boolean(duplicateMatch);
-                const isChecked = variant.selected && !isDuplicate;
+          {isModule ? (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                <tr>
+                  <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                  <th className="py-2.5 px-3">Modelo da placa</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap">Potência (Wp)</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap">Eficiência (%)</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Tecnologia</th>
+                  <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                    Coef. / Área / Peso
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                {models.map((variant) => {
+                  const duplicateMatch = duplicateByKey.get(variant.key);
+                  const isDuplicate = Boolean(duplicateMatch);
+                  const isChecked = variant.selected && !isDuplicate;
 
-                return (
-                  <tr
-                    key={variant.key}
-                    onClick={() => {
-                      if (isDuplicate) return;
-                      onChangeModels((prev) =>
-                        prev.map((m) =>
-                          m.key === variant.key ? { ...m, selected: !m.selected } : m,
-                        ),
-                      );
-                    }}
-                    className={`transition-colors ${
-                      isDuplicate
-                        ? 'bg-slate-50/90 dark:bg-slate-950/60 cursor-not-allowed'
-                        : isChecked
-                          ? 'bg-orange-50/50 dark:bg-orange-950/20 cursor-pointer'
-                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer'
-                    }`}
-                  >
-                    <td
-                      className="py-3 px-4 text-center"
-                      onClick={(e) => e.stopPropagation()}
+                  return (
+                    <tr
+                      key={variant.key}
+                      onClick={() => {
+                        if (isDuplicate) return;
+                        onChangeModels((prev) =>
+                          prev.map((m) =>
+                            m.key === variant.key ? { ...m, selected: !m.selected } : m,
+                          ),
+                        );
+                      }}
+                      className={`transition-colors ${
+                        isDuplicate
+                          ? 'bg-slate-50/90 dark:bg-slate-950/60 cursor-not-allowed'
+                          : isChecked
+                            ? 'bg-orange-50/50 dark:bg-orange-950/20 cursor-pointer'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer'
+                      }`}
                     >
-                      <input
-                        type="checkbox"
-                        checked={isChecked}
-                        disabled={isDuplicate}
-                        onChange={(e) => {
-                          if (isDuplicate) return;
-                          onChangeModels((prev) =>
-                            prev.map((m) =>
-                              m.key === variant.key
-                                ? { ...m, selected: e.target.checked }
-                                : m,
-                            ),
-                          );
-                        }}
-                        aria-label={
-                          isDuplicate
-                            ? `${variant.model} já cadastrada no banco`
-                            : `Selecionar ${variant.model}`
-                        }
-                        title={
-                          isDuplicate
-                            ? 'Placa já cadastrada no banco de dados'
-                            : 'Selecionar para importar'
-                        }
-                        className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
-                      />
-                    </td>
-                    <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
-                      <input
-                        type="text"
-                        value={variant.model}
-                        onChange={(e) =>
-                          onChangeModels((prev) =>
-                            prev.map((m) =>
-                              m.key === variant.key ? { ...m, model: e.target.value } : m,
-                            ),
-                          )
-                        }
-                        className={`w-full h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded focus:outline-none focus:border-orange-600 ${
-                          isDuplicate
-                            ? 'border-amber-300 dark:border-amber-800 text-slate-600 dark:text-slate-400'
-                            : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
-                        }`}
-                      />
-                      {isDuplicate && duplicateMatch && (
-                        <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
-                          <Ban className="w-3 h-3 shrink-0" />
-                          Já cadastrada ({duplicateMatch.brand} {duplicateMatch.model}) — importação bloqueada
-                        </span>
-                      )}
-                    </td>
-                    <td
-                      className="py-2.5 px-3 text-center"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <input
-                        type="number"
-                        min={100}
-                        max={1000}
-                        step={5}
-                        value={variant.power_wp}
-                        onChange={(e) => {
-                          const val = Math.max(100, Math.round(Number(e.target.value) || 0));
-                          onChangeModels((prev) =>
-                            prev.map((m) =>
-                              m.key === variant.key ? { ...m, power_wp: val } : m,
-                            ),
-                          );
-                        }}
-                        className="w-20 h-8 px-2 text-center text-xs font-semibold tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
-                      />
-                    </td>
-                    <td
-                      className="py-2.5 px-3 text-center"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <input
-                        type="number"
-                        min={14}
-                        max={29}
-                        step={0.1}
-                        value={variant.efficiency}
-                        onChange={(e) => {
-                          const val = Number(e.target.value) || 22.5;
-                          onChangeModels((prev) =>
-                            prev.map((m) =>
-                              m.key === variant.key ? { ...m, efficiency: val } : m,
-                            ),
-                          );
-                        }}
-                        className="w-20 h-8 px-2 text-center text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
-                      />
-                    </td>
-                    <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
-                      <select
-                        value={variant.technology}
-                        onChange={(e) =>
-                          onChangeModels((prev) =>
-                            prev.map((m) =>
-                              m.key === variant.key
-                                ? { ...m, technology: e.target.value }
-                                : m,
-                            ),
-                          )
-                        }
-                        className="h-8 px-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                      <td
+                        className="py-3 px-4 text-center"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        {MODULE_TECHNOLOGIES.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td className="py-3 px-3 text-center text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                      {formatNumber(variant.temp_coeff_pmax, 2)}%/°C ·{' '}
-                      {formatNumber(variant.area_m2, 2)} m² ·{' '}
-                      {formatNumber(variant.weight_kg, 1)} kg
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          disabled={isDuplicate}
+                          onChange={(e) => {
+                            if (isDuplicate) return;
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key
+                                  ? { ...m, selected: e.target.checked }
+                                  : m,
+                              ),
+                            );
+                          }}
+                          aria-label={
+                            isDuplicate
+                              ? `${variant.model} já cadastrada no banco`
+                              : `Selecionar ${variant.model}`
+                          }
+                          title={
+                            isDuplicate
+                              ? 'Placa já cadastrada no banco de dados'
+                              : 'Selecionar para importar'
+                          }
+                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="text"
+                          value={variant.model}
+                          onChange={(e) =>
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, model: e.target.value } : m,
+                              ),
+                            )
+                          }
+                          className={`w-full h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded focus:outline-none focus:border-orange-600 ${
+                            isDuplicate
+                              ? 'border-amber-300 dark:border-amber-800 text-slate-600 dark:text-slate-400'
+                              : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                          }`}
+                        />
+                        {isDuplicate && duplicateMatch && (
+                          <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                            <Ban className="w-3 h-3 shrink-0" />
+                            Já cadastrada ({duplicateMatch.brand} {duplicateMatch.model}) —
+                            importação bloqueada
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className="py-2.5 px-3 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="number"
+                          min={100}
+                          max={1000}
+                          step={5}
+                          value={variant.power_wp}
+                          onChange={(e) => {
+                            const val = Math.max(100, Math.round(Number(e.target.value) || 0));
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, power_wp: val } : m,
+                              ),
+                            );
+                          }}
+                          className="w-20 h-8 px-2 text-center text-xs font-semibold tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        />
+                      </td>
+                      <td
+                        className="py-2.5 px-3 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="number"
+                          min={14}
+                          max={29}
+                          step={0.1}
+                          value={variant.efficiency}
+                          onChange={(e) => {
+                            const val = Number(e.target.value) || 22.5;
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, efficiency: val } : m,
+                              ),
+                            );
+                          }}
+                          className="w-20 h-8 px-2 text-center text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
+                        <select
+                          value={variant.technology}
+                          onChange={(e) =>
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key
+                                  ? { ...m, technology: e.target.value }
+                                  : m,
+                              ),
+                            )
+                          }
+                          className="h-8 px-2 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        >
+                          {MODULE_TECHNOLOGIES.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-3 px-3 text-center text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                        {formatNumber(variant.temp_coeff_pmax, 2)}%/°C ·{' '}
+                        {formatNumber(variant.area_m2, 2)} m² ·{' '}
+                        {formatNumber(variant.weight_kg, 1)} kg
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                <tr>
+                  <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                  <th className="py-2.5 px-3">Modelo</th>
+                  <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Pot. CA (kW)</th>
+                  <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Máx. CC (kW)</th>
+                  <th className="py-2.5 px-2.5 text-center whitespace-nowrap">
+                    {equipmentType === 'micro' ? 'Entradas' : 'MPPTs'}
+                  </th>
+                  <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Eficiência (%)</th>
+                  <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Tensão / Fase</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                {models.map((variant) => {
+                  const duplicateMatch = duplicateByKey.get(variant.key);
+                  const isDuplicate = Boolean(duplicateMatch);
+                  const isChecked = variant.selected && !isDuplicate;
+
+                  return (
+                    <tr
+                      key={variant.key}
+                      onClick={() => {
+                        if (isDuplicate) return;
+                        onChangeModels((prev) =>
+                          prev.map((m) =>
+                            m.key === variant.key ? { ...m, selected: !m.selected } : m,
+                          ),
+                        );
+                      }}
+                      className={`transition-colors ${
+                        isDuplicate
+                          ? 'bg-slate-50/90 dark:bg-slate-950/60 cursor-not-allowed'
+                          : isChecked
+                            ? 'bg-orange-50/50 dark:bg-orange-950/20 cursor-pointer'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer'
+                      }`}
+                    >
+                      <td
+                        className="py-3 px-4 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          disabled={isDuplicate}
+                          onChange={(e) => {
+                            if (isDuplicate) return;
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key
+                                  ? { ...m, selected: e.target.checked }
+                                  : m,
+                              ),
+                            );
+                          }}
+                          aria-label={
+                            isDuplicate
+                              ? `${variant.model} já cadastrado no banco`
+                              : `Selecionar ${variant.model}`
+                          }
+                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="text"
+                          value={variant.model}
+                          onChange={(e) =>
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, model: e.target.value } : m,
+                              ),
+                            )
+                          }
+                          className={`w-full min-w-[160px] h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded focus:outline-none focus:border-orange-600 ${
+                            isDuplicate
+                              ? 'border-amber-300 dark:border-amber-800 text-slate-600 dark:text-slate-400'
+                              : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                          }`}
+                        />
+                        {isDuplicate && duplicateMatch && (
+                          <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                            <Ban className="w-3 h-3 shrink-0" />
+                            Já cadastrado ({duplicateMatch.brand} {duplicateMatch.model}) —
+                            importação bloqueada
+                          </span>
+                        )}
+                      </td>
+                      <td
+                        className="py-2.5 px-2.5 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="number"
+                          min={0.2}
+                          max={250}
+                          step={0.05}
+                          value={variant.nominal_power_kw ?? 5}
+                          onChange={(e) => {
+                            const val = Math.max(0.2, Number(e.target.value) || 0.2);
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, nominal_power_kw: val } : m,
+                              ),
+                            );
+                          }}
+                          className="w-20 h-8 px-2 text-center text-xs font-semibold tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        />
+                      </td>
+                      <td
+                        className="py-2.5 px-2.5 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="number"
+                          min={0.2}
+                          max={400}
+                          step={0.05}
+                          value={variant.max_dc_power_kw ?? 6.5}
+                          onChange={(e) => {
+                            const val = Math.max(0.2, Number(e.target.value) || 0.2);
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, max_dc_power_kw: val } : m,
+                              ),
+                            );
+                          }}
+                          className="w-20 h-8 px-2 text-center text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        />
+                      </td>
+                      <td
+                        className="py-2.5 px-2.5 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="number"
+                          min={1}
+                          max={24}
+                          step={1}
+                          value={variant.mppt_count ?? 2}
+                          onChange={(e) => {
+                            const val = Math.max(1, Math.round(Number(e.target.value) || 1));
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key ? { ...m, mppt_count: val } : m,
+                              ),
+                            );
+                          }}
+                          className="w-14 h-8 px-2 text-center text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        />
+                      </td>
+                      <td
+                        className="py-2.5 px-2.5 text-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="number"
+                          min={90}
+                          max={99.8}
+                          step={0.1}
+                          value={variant.inverter_efficiency_pct ?? 98}
+                          onChange={(e) => {
+                            const val = Number(e.target.value) || 98;
+                            onChangeModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key
+                                  ? { ...m, inverter_efficiency_pct: val }
+                                  : m,
+                              ),
+                            );
+                          }}
+                          className="w-16 h-8 px-2 text-center text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                        />
+                      </td>
+                      <td
+                        className="py-2.5 px-2.5 whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-center justify-center gap-1.5">
+                          <select
+                            value={variant.voltage ?? '220V'}
+                            onChange={(e) =>
+                              onChangeModels((prev) =>
+                                prev.map((m) =>
+                                  m.key === variant.key
+                                    ? {
+                                        ...m,
+                                        voltage: e.target.value as '127V' | '220V' | '380V',
+                                      }
+                                    : m,
+                                ),
+                              )
+                            }
+                            className="h-8 px-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                          >
+                            <option value="127V">127V</option>
+                            <option value="220V">220V</option>
+                            <option value="380V">380V</option>
+                          </select>
+                          <select
+                            value={variant.phase ?? 'monofasico'}
+                            onChange={(e) =>
+                              onChangeModels((prev) =>
+                                prev.map((m) =>
+                                  m.key === variant.key
+                                    ? {
+                                        ...m,
+                                        phase: e.target.value as
+                                          | 'monofasico'
+                                          | 'trifasico',
+                                      }
+                                    : m,
+                                ),
+                              )
+                            }
+                            className="h-8 px-1.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded focus:outline-none focus:border-orange-600"
+                          >
+                            <option value="monofasico">Mono</option>
+                            <option value="trifasico">Tri</option>
+                          </select>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
 
         <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
@@ -458,11 +760,11 @@ export function DatasheetModelsSelectModal({
               ? 'Salvando no banco...'
               : allAlreadyRegistered
                 ? models.length === 1
-                  ? 'Placa já cadastrada'
-                  : 'Todas as placas já cadastradas'
+                  ? 'Equipamento já cadastrado'
+                  : 'Todos os modelos já cadastrados'
                 : selectedCount === 1
-                  ? 'Cadastrar 1 placa no banco'
-                  : `Cadastrar ${selectedCount} placas no banco`}
+                  ? `Cadastrar 1 ${labels.singular} no banco`
+                  : `Cadastrar ${selectedCount} ${labels.plural} no banco`}
           </button>
         </div>
       </div>

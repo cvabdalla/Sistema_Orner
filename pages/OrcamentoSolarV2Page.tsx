@@ -577,9 +577,10 @@ const OrcamentoSolarV2Page: React.FC<OrcamentoSolarV2PageProps> = ({
       persistedOrcamentoIdRef.current = numericId;
 
       const rawClientId = currentSolar.client.clientId;
+      const trimmedClientId = rawClientId ? String(rawClientId).trim() : '';
       const linkedClientId =
-        rawClientId && String(rawClientId).trim()
-          ? String(rawClientId).trim()
+        trimmedClientId && !trimmedClientId.startsWith('orc-client-')
+          ? trimmedClientId
           : undefined;
 
       const principalCalc = principalVariant.calculated || {};

@@ -299,7 +299,7 @@ export function calculateSolarQuote(
     Number.isFinite(formState.oversizeTargetPct) &&
     formState.oversizeTargetPct >= 50
       ? formState.oversizeTargetPct
-      : 130;
+      : 100;
   const oversizeFactor = Math.max(0.5, safeOversizePct / 100);
 
   // 4. Potência Necessária (kWp) e Módulos

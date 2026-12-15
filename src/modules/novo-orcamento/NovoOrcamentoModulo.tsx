@@ -726,6 +726,53 @@ export function NovoOrcamentoModulo({
         await onSaved(persisted);
       }
 
+      // Mantém o cliente recém-orçado imediatamente pesquisável na sessão atual
+      const normalizedSavedName = resolvedClientName
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      setClients((prev) => {
+        const alreadyListed = prev.some(
+          (c) =>
+            (normalizedFormState.client.clientId &&
+              String(c.id) === String(normalizedFormState.client.clientId)) ||
+            c.name
+              .trim()
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .replace(/\s+/g, ' ') === normalizedSavedName,
+        );
+        if (alreadyListed) return prev;
+        const cityRef =
+          BRAZIL_CITIES.find((c) => c.id === normalizedFormState.cityId) ??
+          BRAZIL_CITIES[0];
+        const quoteClient: OrnerClient = {
+          id: `orc-client-${String(persisted.id)}`,
+          name: resolvedClientName,
+          phone: normalizedFormState.client.phone || '',
+          cep: normalizedFormState.client.cep || '',
+          address: normalizedFormState.client.address || '',
+          address_number: normalizedFormState.client.addressNumber || '',
+          neighborhood: normalizedFormState.client.neighborhood || '',
+          complement: normalizedFormState.client.complement || '',
+          city: (normalizedFormState.client.city || '').trim() || cityRef.city,
+          uf:
+            (normalizedFormState.client.uf || '').trim().toUpperCase() ||
+            cityRef.state,
+          plates_count: result.moduleCount,
+          document: normalizedFormState.client.document || '',
+          email: normalizedFormState.client.email || '',
+          consumer_unit: normalizedFormState.client.consumerUnit || '',
+          segment: normalizedFormState.client.segment,
+        };
+        return [...prev, quoteClient].sort((a, b) =>
+          a.name.localeCompare(b.name, 'pt-BR'),
+        );
+      });
+
       triggerFeedback('Orçamento salvo');
     } catch (err) {
       const msg =
@@ -800,10 +847,15 @@ export function NovoOrcamentoModulo({
     const resolvedCity = (formState.client.city ?? '').trim() || cityRef.city;
     const resolvedUf = (formState.client.uf ?? '').trim().toUpperCase() || cityRef.state;
 
-    if (formState.client.clientId) {
+    const existingClientId = formState.client.clientId;
+    const isQuoteOnlyClient =
+      typeof existingClientId === 'string' &&
+      existingClientId.startsWith('orc-client-');
+
+    if (existingClientId && !isQuoteOnlyClient) {
       const updated = await dataProvider.update<OrnerClient>(
         'lavagem_clients',
-        formState.client.clientId,
+        existingClientId,
         {
           name: formState.client.name.trim(),
           phone: formState.client.phone,
@@ -847,7 +899,11 @@ export function NovoOrcamentoModulo({
     };
 
     const created = await dataProvider.save<OrnerClient>('lavagem_clients', newClient);
-    setClients((prev) => [created, ...prev]);
+    setClients((prev) =>
+      [created, ...prev.filter((c) => String(c.id) !== String(existingClientId ?? ''))].sort(
+        (a, b) => a.name.localeCompare(b.name, 'pt-BR'),
+      ),
+    );
     setFormState((prev) => ({
       ...prev,
       client: {

@@ -24,6 +24,7 @@ import InstalacaoLavagemPage from './pages/InstalacaoLavagemPage';
 import LoginAcessoPage from './pages/LoginAcessoPage';
 import CadastroInstaladorPage from './pages/CadastroInstaladorPage';
 import CatalogoSolarPage from './pages/CatalogoSolarPage';
+import ClientesPage from './pages/ClientesPage';
 import { LockClosedIcon, ExclamationTriangleIcon } from './assets/icons';
 import type { Page, SavedOrcamento, ExpenseReport, User, UserProfile } from './types';
 import { dataService } from './services/dataService';
@@ -465,6 +466,7 @@ const App: React.FC = () => {
       case 'ORCAMENTO': return <OrcamentoPage setCurrentPage={handleSetCurrentPage} onEdit={handleEditOrcamento} onConsult={handleConsultOrcamento} currentUser={currentUser} hasGlobalView={hasGlobalView} />;
       case 'NOVO_ORCAMENTO': return <NovoOrcamentoPage setCurrentPage={handleSetCurrentPage} orcamentoToEdit={editingOrcamento} clearEditingOrcamento={() => setEditingOrcamento(null)} currentUser={currentUser} isReadOnly={isReadOnlyOrcamento} />;
       case 'ORCAMENTO_SOLAR_V2': return <OrcamentoSolarV2Page key={`solar-v2-${solarV2SessionKey}-${editingOrcamento?.id ?? 'new'}`} currentUser={currentUser} setCurrentPage={handleSetCurrentPage} orcamentoToEdit={editingOrcamento} clearEditingOrcamento={() => setEditingOrcamento(null)} isReadOnly={isReadOnlyOrcamento} />;
+      case 'CLIENTES': return <ClientesPage currentUser={currentUser} setCurrentPage={handleSetCurrentPage} onEditOrcamento={handleEditOrcamento} onConsultOrcamento={handleConsultOrcamento} hasGlobalView={hasGlobalView} />;
       case 'RESUMO_VENDAS': return <ResumoVendasPage currentUser={currentUser} />;
       case 'MANUTENCAO': return <ManutencaoPage currentUser={currentUser} hasGlobalView={hasGlobalView} />;
       case 'FINANCEIRO_VISAO_GERAL': return <FinanceiroPage view="dashboard" currentUser={currentUser} hasGlobalView={hasGlobalView} />;

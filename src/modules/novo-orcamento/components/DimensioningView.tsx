@@ -1364,6 +1364,14 @@ export function DimensioningView({
                                             </span>
                                           </>
                                         )}
+                                        {String(c.id).startsWith('orc-client-') && (
+                                          <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="text-indigo-600 dark:text-indigo-400 font-medium">
+                                              Orçamento
+                                            </span>
+                                          </>
+                                        )}
                                       </div>
                                     </div>
                                     {isCurrent && (
@@ -2168,9 +2176,12 @@ export function DimensioningView({
 
               <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
                 <span className="text-xs text-slate-500 dark:text-slate-400">
-                  {formState.client.clientId
+                  {formState.client.clientId &&
+                  !String(formState.client.clientId).startsWith('orc-client-')
                     ? 'Cliente vinculado ao cadastro (lavagem_clients).'
-                    : 'Preencha nome e endereço para salvar este cliente no cadastro.'}
+                    : formState.client.clientId
+                      ? 'Dados carregados de orçamento anterior.'
+                      : 'Preencha nome e endereço para salvar este cliente no cadastro.'}
                 </span>
                 <button
                   type="button"
@@ -2181,7 +2192,8 @@ export function DimensioningView({
                   <UserPlus className="w-3.5 h-3.5" />
                   {savingClient
                     ? 'Salvando cliente...'
-                    : formState.client.clientId
+                    : formState.client.clientId &&
+                        !String(formState.client.clientId).startsWith('orc-client-')
                       ? 'Atualizar cadastro do cliente'
                       : 'Cadastrar cliente no sistema'}
                 </button>
@@ -2585,16 +2597,16 @@ export function DimensioningView({
                       />
                       <div className="relative h-4 text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 tabular-nums select-none">
                         <span className="absolute left-0">80%</span>
-                        <span className="absolute left-[28.6%] -translate-x-1/2">100%</span>
                         <span
-                          className={`absolute left-[71.4%] -translate-x-1/2 whitespace-nowrap ${
-                            formState.oversizeTargetPct === 130
+                          className={`absolute left-[28.6%] -translate-x-1/2 whitespace-nowrap ${
+                            formState.oversizeTargetPct === 100
                               ? 'font-semibold text-orange-700 dark:text-orange-400'
                               : ''
                           }`}
                         >
-                          130% (padrão)
+                          100% (padrão)
                         </span>
+                        <span className="absolute left-[71.4%] -translate-x-1/2">130%</span>
                         <span className="absolute right-0">150%</span>
                       </div>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
@@ -2744,16 +2756,16 @@ export function DimensioningView({
                   />
                   <div className="relative h-4 text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 tabular-nums select-none">
                     <span className="absolute left-0">80%</span>
-                    <span className="absolute left-[28.6%] -translate-x-1/2">100%</span>
                     <span
-                      className={`absolute left-[71.4%] -translate-x-1/2 whitespace-nowrap ${
-                        formState.oversizeTargetPct === 130
+                      className={`absolute left-[28.6%] -translate-x-1/2 whitespace-nowrap ${
+                        formState.oversizeTargetPct === 100
                           ? 'font-semibold text-orange-700 dark:text-orange-400'
                           : ''
                       }`}
                     >
-                      130% (padrão)
+                      100% (padrão)
                     </span>
+                    <span className="absolute left-[71.4%] -translate-x-1/2">130%</span>
                     <span className="absolute right-0">150%</span>
                   </div>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
@@ -3194,7 +3206,13 @@ export function DimensioningView({
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Potência estimada do sistema</span>
+              <span className="text-slate-500 dark:text-slate-400">Potência ideal calculada</span>
+              <span className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
+                {formatNumber(result.requiredPowerKwp, 2)} kWp
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500 dark:text-slate-400">Potência do kit ({result.moduleCount} módulos)</span>
               <span className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                 {formatNumber(result.installedPowerKwp, 2)} kWp
               </span>
@@ -3212,9 +3230,9 @@ export function DimensioningView({
               </span>
             </div>
             <div className="flex justify-between pt-2.5 border-t border-slate-100 dark:border-slate-800 text-xs">
-              <span className="text-slate-500 dark:text-slate-400">Produtividade específica</span>
+              <span className="text-slate-500 dark:text-slate-400">Fator de geração (produtividade)</span>
               <span className="text-slate-700 dark:text-slate-300 tabular-nums">
-                {formatNumber(result.specificYieldAnnual, 0)} kWh/kWp/ano
+                {formatNumber(result.specificYieldMonthly, 2)} kWh/kWp/mês ({formatNumber(result.specificYieldAnnual, 0)}/ano)
               </span>
             </div>
           </div>

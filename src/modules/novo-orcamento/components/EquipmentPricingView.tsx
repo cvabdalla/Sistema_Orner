@@ -2593,7 +2593,7 @@ export function EquipmentPricingView({
                               {inv.brand} {inv.model}
                             </h3>
                             <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
-                              {formatNumber(nomKw, 1)} kW CA
+                              {formatNumber(nomKw, 2)} kW CA
                             </span>
                           </div>
 
@@ -2727,7 +2727,7 @@ export function EquipmentPricingView({
                               Potência CA total
                             </div>
                             <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {formatNumber(rowAcKw, 1)} kW CA
+                              {formatNumber(rowAcKw, 2)} kW CA
                             </div>
                           </div>
                           <div>
@@ -3250,7 +3250,7 @@ export function EquipmentPricingView({
                       {result.inverterQty}× {selectedInverter.brand} {selectedInverter.model}
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
-                      {formatNumber(result.inverterTotalAcKw, 1)} kW CA ·{' '}
+                      {formatNumber(result.inverterTotalAcKw, 2)} kW CA ·{' '}
                       {selectedInverter.voltage ?? '220V'}
                     </div>
                   </div>
@@ -3466,7 +3466,7 @@ export function EquipmentPricingView({
                     <span className={`font-semibold tabular-nums ${fdiStyles.text}`}>
                       {formatNumber(result.fdiRatioPct, 1)}% (
                       {formatNumber(result.installedPowerKwp, 2)} /{' '}
-                      {formatNumber(result.inverterTotalAcKw, 1)} kW)
+                      {formatNumber(result.inverterTotalAcKw, 2)} kW)
                     </span>
                   </div>
                   <div className="h-2 w-full bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
@@ -3553,7 +3553,7 @@ export function EquipmentPricingView({
                         </div>
                       </td>
                       <td className="py-2 px-2.5 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-                        {formatNumber(selectedInverter.nominal_power_kw ?? 5, 1)} kW/un ·{' '}
+                        {formatNumber(selectedInverter.nominal_power_kw ?? 5, 2)} kW/un ·{' '}
                         {isMicro
                           ? `${result.moduleCount}/${microTotalInputs} entradas${microFreeInputs > 0 ? ` (${microFreeInputs} livre)` : ''}`
                           : `${selectedInverter.mppt_count ?? 2} MPPTs`}
@@ -3774,7 +3774,7 @@ export function EquipmentPricingView({
                           : 'Inversores'}
                     </span>
                     <span className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                      {result.inverterQty} un ({formatNumber(result.inverterTotalAcKw, 1)} kW CA)
+                      {result.inverterQty} un ({formatNumber(result.inverterTotalAcKw, 2)} kW CA)
                     </span>
                   </div>
                   {isHybrid && selectedBattery && (

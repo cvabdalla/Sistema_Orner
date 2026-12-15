@@ -98,6 +98,126 @@ function mapOrnerClientPartialToDb(partial: Partial<OrnerClient>): Partial<Lavag
   return mapped;
 }
 
+const QUOTE_CLIENT_ID_PREFIX = 'orc-client-';
+
+function normalizeClientLookupName(name?: string): string {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function cleanDocumentDigits(doc?: string): string {
+  return String(doc || '').replace(/\D/g, '');
+}
+
+function extractClientFromOrcamento(orc: SavedOrcamento): {
+  linkedIds: string[];
+  client: OrnerClient;
+} | null {
+  const fs = (orc?.formState || {}) as Record<string, any>;
+  const variants = Array.isArray(orc?.variants) ? orc.variants : [];
+  const principalVariant =
+    variants.find((v) => v?.isPrincipal) || variants[0] || undefined;
+  const vfs = (principalVariant?.formState || {}) as Record<string, any>;
+  const solarClient =
+    (fs.solarV2FormState?.client as Record<string, any> | undefined) ||
+    (vfs.solarV2FormState?.client as Record<string, any> | undefined) ||
+    {};
+
+  const name = String(
+    solarClient.name || fs.nomeCliente || vfs.nomeCliente || '',
+  ).trim();
+  if (!name) return null;
+
+  const rawSegment = solarClient.segment || fs.segmento;
+  const seg =
+    typeof rawSegment === 'string' && VALID_CLIENT_SEGMENTS.has(rawSegment)
+      ? (rawSegment as OrnerClient['segment'])
+      : undefined;
+
+  const linkedIds = [
+    orc.client_id,
+    orc.clienteExistenteId,
+    fs.clienteExistenteId,
+    solarClient.clientId,
+  ]
+    .map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
+    .filter((v) => v.length > 0 && !v.startsWith(QUOTE_CLIENT_ID_PREFIX));
+
+  const platesCount =
+    Number(orc.placas_qtd || 0) ||
+    Number(orc.calculated?.placasQtd || 0) ||
+    Number(principalVariant?.calculated?.placasQtd || 0) ||
+    Number(fs.terceiroInstalacaoQtd || 0) ||
+    Number(vfs.terceiroInstalacaoQtd || 0) ||
+    0;
+
+  return {
+    linkedIds,
+    client: {
+      id: `${QUOTE_CLIENT_ID_PREFIX}${String(orc.id)}`,
+      name,
+      phone: String(
+        solarClient.phone || fs.telefoneTitular || vfs.telefoneTitular || '',
+      ).trim(),
+      cep: String(solarClient.cep || fs.cep || vfs.cep || '').trim(),
+      address: String(
+        solarClient.address || fs.enderecoCompleto || vfs.enderecoCompleto || '',
+      ).trim(),
+      address_number: String(
+        solarClient.addressNumber || fs.numero || vfs.numero || '',
+      ).trim(),
+      neighborhood: String(
+        solarClient.neighborhood || fs.bairro || vfs.bairro || '',
+      ).trim(),
+      complement: String(
+        solarClient.complement || fs.complemento || vfs.complemento || '',
+      ).trim(),
+      city: String(solarClient.city || fs.cidade || vfs.cidade || '').trim(),
+      uf: String(solarClient.uf || fs.uf || vfs.uf || '')
+        .trim()
+        .toUpperCase(),
+      plates_count: platesCount,
+      document: String(
+        solarClient.document || fs.cpfCnpj || vfs.cpfCnpj || '',
+      ).trim(),
+      email: String(solarClient.email || fs.email || vfs.email || '').trim(),
+      consumer_unit: String(
+        solarClient.consumerUnit ||
+          fs.unidadeConsumidora ||
+          vfs.unidadeConsumidora ||
+          '',
+      ).trim(),
+      segment: seg,
+    },
+  };
+}
+
+function mergeMissingClientFields(
+  target: OrnerClient,
+  source: OrnerClient,
+): OrnerClient {
+  return {
+    ...target,
+    phone: target.phone || source.phone,
+    cep: target.cep || source.cep,
+    address: target.address || source.address,
+    address_number: target.address_number || source.address_number,
+    neighborhood: target.neighborhood || source.neighborhood,
+    complement: target.complement || source.complement,
+    city: target.city || source.city,
+    uf: target.uf || source.uf,
+    plates_count: target.plates_count || source.plates_count,
+    document: target.document || source.document,
+    email: target.email || source.email,
+    consumer_unit: target.consumer_unit || source.consumer_unit,
+    segment: target.segment || source.segment,
+  };
+}
+
 function mapRealInstalador(i: Instalador): OrnerInstalador {
   return {
     id: String(i.id),
@@ -305,16 +425,87 @@ export function createSolarV2SupabaseProvider(userId: string): OrnerDataProvider
   };
 
   const getClients = async (): Promise<OrnerClient[]> => {
-    try {
-      const raw = await dataService.getAll<LavagemClient>('lavagem_clients', userId, true);
-      return (raw || [])
-        .filter((c) => !c.is_archived && c.name)
-        .map(mapRealClientToOrnerClient)
-        .sort((a, b) => a.name.localeCompare(b.name));
-    } catch (e) {
-      console.warn('[Orçamento Solar V2] Erro ao ler lavagem_clients:', e);
-      return [];
-    }
+    const [rawClients, rawQuotes] = await Promise.all([
+      dataService
+        .getAll<LavagemClient>('lavagem_clients', userId, true)
+        .catch((e) => {
+          console.warn('[Orçamento Solar V2] Erro ao ler lavagem_clients:', e);
+          return [] as LavagemClient[];
+        }),
+      dataService
+        .getAll<SavedOrcamento>('orcamentos', userId, true)
+        .catch((e) => {
+          console.warn('[Orçamento Solar V2] Erro ao ler orcamentos para base de clientes:', e);
+          return [] as SavedOrcamento[];
+        }),
+    ]);
+
+    const unified: OrnerClient[] = [];
+    const indexById = new Map<string, number>();
+    const indexByDoc = new Map<string, number>();
+    const indexByName = new Map<string, number>();
+
+    const registerClient = (c: OrnerClient) => {
+      const idx = unified.length;
+      unified.push(c);
+      indexById.set(String(c.id), idx);
+      const docDigits = cleanDocumentDigits(c.document);
+      if (docDigits.length === 11 || docDigits.length === 14) {
+        indexByDoc.set(docDigits, idx);
+      }
+      const normName = normalizeClientLookupName(c.name);
+      if (normName && !indexByName.has(normName)) {
+        indexByName.set(normName, idx);
+      }
+    };
+
+    (rawClients || [])
+      .filter((c) => !c.is_archived && c.name)
+      .map(mapRealClientToOrnerClient)
+      .forEach(registerClient);
+
+    const sortedQuotes = [...(rawQuotes || [])].sort((a, b) => {
+      const timeA = a?.savedAt ? new Date(a.savedAt).getTime() : Number(a?.id || 0);
+      const timeB = b?.savedAt ? new Date(b.savedAt).getTime() : Number(b?.id || 0);
+      return timeB - timeA;
+    });
+
+    sortedQuotes.forEach((orc) => {
+      const extracted = extractClientFromOrcamento(orc);
+      if (!extracted) return;
+
+      const { linkedIds, client } = extracted;
+      let existingIdx: number | undefined;
+
+      for (const lid of linkedIds) {
+        if (indexById.has(lid)) {
+          existingIdx = indexById.get(lid);
+          break;
+        }
+      }
+
+      if (existingIdx === undefined) {
+        const docDigits = cleanDocumentDigits(client.document);
+        if ((docDigits.length === 11 || docDigits.length === 14) && indexByDoc.has(docDigits)) {
+          existingIdx = indexByDoc.get(docDigits);
+        }
+      }
+
+      if (existingIdx === undefined) {
+        const normName = normalizeClientLookupName(client.name);
+        if (normName && indexByName.has(normName)) {
+          existingIdx = indexByName.get(normName);
+        }
+      }
+
+      if (existingIdx !== undefined) {
+        unified[existingIdx] = mergeMissingClientFields(unified[existingIdx], client);
+      } else {
+        registerClient(client);
+      }
+    });
+
+    return unified.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   };
 
   const getSuppliers = async (): Promise<OrnerSupplier[]> => {
@@ -498,6 +689,27 @@ export function createSolarV2SupabaseProvider(userId: string): OrnerDataProvider
             : ({ ...(partial as any), id } as T);
         }
         case 'lavagem_clients': {
+          if (String(id).startsWith(QUOTE_CLIENT_ID_PREFIX)) {
+            const clientPartial = partial as unknown as Partial<OrnerClient>;
+            const createdRecord: OrnerClient = {
+              id: `cli-${Date.now()}`,
+              name: (clientPartial.name || '').trim(),
+              phone: clientPartial.phone || '',
+              cep: clientPartial.cep || '',
+              address: clientPartial.address || '',
+              address_number: clientPartial.address_number || '',
+              neighborhood: clientPartial.neighborhood || '',
+              complement: clientPartial.complement || '',
+              city: clientPartial.city || '',
+              uf: clientPartial.uf || '',
+              plates_count: Number(clientPartial.plates_count || 0),
+              document: clientPartial.document || '',
+              email: clientPartial.email || '',
+              consumer_unit: clientPartial.consumer_unit || '',
+              segment: clientPartial.segment || 'Residencial',
+            };
+            return (await this.save<OrnerClient>('lavagem_clients', createdRecord)) as unknown as T;
+          }
           const mappedPartial = mapOrnerClientPartialToDb(
             partial as unknown as Partial<OrnerClient>,
           );

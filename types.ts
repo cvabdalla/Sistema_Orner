@@ -6,6 +6,7 @@ export type Page =
   | 'ORCAMENTO' 
   | 'NOVO_ORCAMENTO'
   | 'ORCAMENTO_SOLAR_V2'
+  | 'CLIENTES'
   | 'RESUMO_VENDAS'
   | 'MANUTENCAO'
   | 'FINANCEIRO_VISAO_GERAL'

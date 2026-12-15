@@ -27,19 +27,23 @@ import {
   CatalogSyncHistoryEntry,
   CatalogSyncRequestOptions,
   CatalogSyncSource,
+  CatalogSyncSpecificCategory,
   OrnerStockItem,
   OrnerSupplier,
 } from '../types';
 import {
   ACCEPTED_DATASHEET_MIME_TYPES,
+  DatasheetEquipmentType,
   DatasheetPreviewItem,
   ExtractedDatasheetModel,
   MAX_DATASHEET_EMBED_BYTES,
   MAX_DATASHEET_READ_BYTES,
   PendingModuleDatasheet,
-  buildStockItemsFromDatasheetModels,
+  buildStockItemsFromEquipmentDatasheet,
+  findExistingDuplicateInverter,
   findExistingDuplicateModule,
   parseDatasheetPayload,
+  parseEquipmentDatasheetPayload,
   readFileAsDataUrl,
   resolveModuleDatasheetUrl,
 } from '../utils/moduleDatasheet';
@@ -267,12 +271,15 @@ export function BrandCatalogView({
     catalogSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  // Importação de placas por datasheet direto no catálogo
+  // Importação de equipamentos por datasheet direto no catálogo ou busca específica
   const datasheetInputRef = useRef<HTMLInputElement>(null);
   const [readingDatasheet, setReadingDatasheet] = useState(false);
   const [datasheetError, setDatasheetError] = useState<string | null>(null);
+  const [scopeDatasheetError, setScopeDatasheetError] = useState<string | null>(null);
   const [pendingDatasheet, setPendingDatasheet] =
     useState<PendingModuleDatasheet | null>(null);
+  const [importEquipmentType, setImportEquipmentType] =
+    useState<DatasheetEquipmentType>('modulo');
   const [importBrand, setImportBrand] = useState('');
   const [importBrandMatched, setImportBrandMatched] = useState(false);
   const [importDistributor, setImportDistributor] = useState('');
@@ -402,13 +409,43 @@ export function BrandCatalogView({
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [modulesCatalog, draft.moduleBrands]);
 
+  const registeredInverterBrands = useMemo(() => {
+    const set = new Set<string>();
+    for (const inv of invertersCatalog) {
+      if (inv.brand?.trim()) set.add(inv.brand.trim());
+    }
+    for (const b of [
+      ...draft.stringInverterBrands,
+      ...draft.microInverterBrands,
+      ...draft.hybridInverterBrands,
+      ...BR_STRING_INVERTER_BRANDS,
+      ...BR_MICRO_INVERTER_BRANDS,
+    ]) {
+      if (b?.trim()) set.add(b.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [
+    invertersCatalog,
+    draft.stringInverterBrands,
+    draft.microInverterBrands,
+    draft.hybridInverterBrands,
+  ]);
+
+  const registeredEquipmentBrands = useMemo(
+    () =>
+      importEquipmentType === 'modulo'
+        ? registeredModuleBrands
+        : registeredInverterBrands,
+    [importEquipmentType, registeredModuleBrands, registeredInverterBrands],
+  );
+
   const existingDistributorNames = useMemo(() => {
     const set = new Set<string>();
     for (const sup of suppliers) {
       if (sup.name?.trim()) set.add(sup.name.trim());
     }
-    for (const mod of modulesCatalog) {
-      for (const dist of mod.distributors ?? []) {
+    for (const item of [...modulesCatalog, ...invertersCatalog]) {
+      for (const dist of item.distributors ?? []) {
         if (dist?.trim() && dist !== 'Cadastro manual') set.add(dist.trim());
       }
     }
@@ -416,7 +453,7 @@ export function BrandCatalogView({
       if (d?.trim()) set.add(d.trim());
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  }, [suppliers, modulesCatalog]);
+  }, [suppliers, modulesCatalog, invertersCatalog]);
 
   const updateDraft = (patch: Partial<BrandCatalogPreferences>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -460,6 +497,7 @@ export function BrandCatalogView({
 
   const resetDatasheetImport = () => {
     setPendingDatasheet(null);
+    setImportEquipmentType('modulo');
     setImportBrand('');
     setImportBrandMatched(false);
     setImportDistributor('');
@@ -496,6 +534,7 @@ export function BrandCatalogView({
 
     setDatasheetError(null);
     setReadingDatasheet(true);
+    setImportEquipmentType('modulo');
     setImportWarning(null);
 
     try {
@@ -534,6 +573,7 @@ export function BrandCatalogView({
           typeof payload?.error === 'string' && payload.error.trim().length > 0
             ? payload.error
             : 'Datasheet anexado, mas não foi possível extrair os dados automaticamente. Preencha os dados abaixo para cadastrar.';
+        setImportEquipmentType('modulo');
         setImportBrand('');
         setImportBrandMatched(false);
         setImportDistributor('');
@@ -569,6 +609,7 @@ export function BrandCatalogView({
         modulesCatalog,
       );
 
+      setImportEquipmentType('modulo');
       setImportBrand(parsed.brand);
       setImportBrandMatched(parsed.brandMatched);
       setImportDistributor(parsed.distributor);
@@ -590,31 +631,161 @@ export function BrandCatalogView({
     }
   };
 
+  const handleAnalyzeEquipmentDatasheetFromModal = async ({
+    file,
+    category,
+    modelHint,
+  }: {
+    file: File;
+    category: CatalogSyncSpecificCategory;
+    modelHint: string;
+  }) => {
+    const rawMime = (file.type || '').toLowerCase();
+    const inferredMime =
+      rawMime === 'image/jpg'
+        ? 'image/jpeg'
+        : rawMime ||
+          (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '');
+
+    if (!ACCEPTED_DATASHEET_MIME_TYPES.has(inferredMime)) {
+      setScopeDatasheetError(
+        'Formato não suportado. Envie o datasheet em PDF, JPG, PNG ou WEBP.',
+      );
+      return;
+    }
+
+    if (file.size > MAX_DATASHEET_READ_BYTES) {
+      setScopeDatasheetError(
+        'Arquivo excede o limite de 10 MB para leitura automática do datasheet.',
+      );
+      return;
+    }
+
+    setScopeDatasheetError(null);
+    setDatasheetError(null);
+    setReadingDatasheet(true);
+    setImportWarning(null);
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const canEmbed = file.size <= MAX_DATASHEET_EMBED_BYTES;
+      const attached: PendingModuleDatasheet = {
+        name: file.name,
+        mimeType: inferredMime,
+        sizeBytes: file.size,
+        dataUrl: canEmbed ? dataUrl : undefined,
+      };
+      setPendingDatasheet(attached);
+
+      const response = await fetch('/api/solar-equipment/analyze-datasheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: inferredMime,
+          base64Data: dataUrl,
+          categoryHint: category,
+          modelHint,
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') ?? '';
+      let payload: Record<string, unknown> | null = null;
+      if (contentType.includes('application/json')) {
+        try {
+          payload = (await response.json()) as Record<string, unknown>;
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!response.ok || !payload) {
+        const errMsg =
+          typeof payload?.error === 'string' && payload.error.trim().length > 0
+            ? payload.error
+            : 'Não foi possível extrair os modelos deste datasheet. Verifique o arquivo ou tente novamente.';
+        setScopeDatasheetError(errMsg);
+        return;
+      }
+
+      const rawDetected = String(payload.equipmentType ?? '').toLowerCase();
+      const detectedType: DatasheetEquipmentType =
+        rawDetected === 'string' || rawDetected === 'micro' || rawDetected === 'hibrido'
+          ? rawDetected
+          : category !== 'auto'
+            ? category
+            : 'modulo';
+
+      const brandsForType =
+        detectedType === 'modulo' ? registeredModuleBrands : registeredInverterBrands;
+
+      const parsed = parseEquipmentDatasheetPayload(
+        { ...payload, equipmentType: detectedType },
+        brandsForType,
+        suppliers,
+        existingDistributorNames,
+        modulesCatalog,
+        invertersCatalog,
+        modelHint,
+      );
+
+      setImportEquipmentType(parsed.equipmentType);
+      setImportBrand(parsed.brand);
+      setImportBrandMatched(parsed.brandMatched);
+      setImportDistributor(parsed.distributor);
+      setImportSupplierId(parsed.supplierId);
+      setImportSupplierMatched(parsed.supplierMatched);
+      setImportModels(parsed.models);
+      setImportWarning(
+        canEmbed
+          ? null
+          : 'Arquivo acima de 2,2 MB: os dados técnicos serão salvos no banco com a referência do datasheet.',
+      );
+      setShowSyncScopeModal(false);
+      setShowImportModal(true);
+    } catch {
+      setScopeDatasheetError(
+        'Não foi possível ler o datasheet selecionado agora. Tente novamente em instantes.',
+      );
+    } finally {
+      setReadingDatasheet(false);
+    }
+  };
+
   const handleSaveImportedModels = async () => {
     if (!onAddEquipments) return;
     if (!importBrand.trim()) return;
-    const selectedModels = importModels.filter(
-      (m) =>
-        m.selected &&
-        !findExistingDuplicateModule(importBrand, m.model, m.power_wp, modulesCatalog),
+    const isModule = importEquipmentType === 'modulo';
+    const selectedModels = importModels.filter((m) =>
+      isModule
+        ? m.selected &&
+          !findExistingDuplicateModule(importBrand, m.model, m.power_wp, modulesCatalog)
+        : m.selected &&
+          !findExistingDuplicateInverter(
+            importBrand,
+            m.model,
+            m.nominal_power_kw ?? 0,
+            invertersCatalog,
+          ),
     );
     if (selectedModels.length === 0) return;
 
     setSavingImportedModels(true);
     try {
-      const items = buildStockItemsFromDatasheetModels({
+      const items = buildStockItemsFromEquipmentDatasheet({
+        equipmentType: importEquipmentType,
         selectedModels,
         brandInput: importBrand,
         distributorInput: importDistributor,
         supplierId: importSupplierId,
-        registeredBrands: registeredModuleBrands,
+        registeredBrands: registeredEquipmentBrands,
         suppliers,
         existingDistributors: existingDistributorNames,
         datasheet: pendingDatasheet,
       });
 
       await onAddEquipments(items);
-      setCatalogTab('modulos');
+      setCatalogTab(isModule ? 'modulos' : importEquipmentType);
       resetDatasheetImport();
     } finally {
       setSavingImportedModels(false);
@@ -684,7 +855,10 @@ export function BrandCatalogView({
             <button
               type="button"
               disabled={syncing}
-              onClick={() => setShowSyncScopeModal(true)}
+              onClick={() => {
+                setScopeDatasheetError(null);
+                setShowSyncScopeModal(true);
+              }}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
             >
               {syncing ? (
@@ -1210,9 +1384,56 @@ export function BrandCatalogView({
                         <div className="font-medium text-slate-900 dark:text-slate-100">
                           {inv.brand} {inv.model}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          Máx. CC {formatNumber(inv.max_dc_power_kw ?? (inv.nominal_power_kw ?? 5) * 1.4, 2)} kW ·
-                          Garantia {inv.warranty_years ?? (catalogTab === 'hibrido' ? 5 : 10)} anos
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>
+                            Máx. CC{' '}
+                            {formatNumber(
+                              inv.max_dc_power_kw ?? (inv.nominal_power_kw ?? 5) * 1.4,
+                              2,
+                            )}{' '}
+                            kW · Garantia {inv.warranty_years ?? (catalogTab === 'hibrido' ? 5 : 10)}{' '}
+                            anos
+                          </span>
+                          {inv.datasheet_name &&
+                            (() => {
+                              const resolvedUrl = resolveModuleDatasheetUrl(
+                                inv,
+                                invertersCatalog,
+                              );
+                              return resolvedUrl ? (
+                                <>
+                                  <span>·</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPreviewDatasheet({
+                                        title: `${inv.brand} ${inv.model}`,
+                                        fileName: inv.datasheet_name ?? 'datasheet.pdf',
+                                        mimeType: inv.datasheet_mime ?? 'application/pdf',
+                                        dataUrl: resolvedUrl,
+                                        sizeBytes: inv.datasheet_size_bytes,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 font-medium underline underline-offset-2"
+                                    title={`Abrir datasheet: ${inv.datasheet_name}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    Datasheet
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <span>·</span>
+                                  <span
+                                    className="inline-flex items-center gap-1"
+                                    title={`Datasheet registrado: ${inv.datasheet_name}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    {inv.datasheet_name}
+                                  </span>
+                                </>
+                              );
+                            })()}
                         </div>
                       </td>
                       <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
@@ -1416,13 +1637,16 @@ export function BrandCatalogView({
       <DatasheetModelsSelectModal
         open={showImportModal}
         datasheet={pendingDatasheet}
+        equipmentType={importEquipmentType}
+        onChangeEquipmentType={setImportEquipmentType}
         brand={importBrand}
         brandMatched={importBrandMatched}
         distributor={importDistributor}
         supplierMatched={importSupplierMatched}
-        registeredBrands={registeredModuleBrands}
+        registeredBrands={registeredEquipmentBrands}
         existingDistributors={existingDistributorNames}
         existingModules={modulesCatalog}
+        existingInverters={invertersCatalog}
         models={importModels}
         warningMessage={importWarning}
         saving={savingImportedModels}
@@ -1478,8 +1702,16 @@ export function BrandCatalogView({
         dirty={dirty}
         selectedCounts={selectedScopeCounts}
         allCounts={allScopeCounts}
+        analyzingDatasheet={readingDatasheet}
+        datasheetError={scopeDatasheetError}
         onConfirm={(options) => void handleConfirmSyncWithScope(options)}
-        onClose={() => setShowSyncScopeModal(false)}
+        onConfirmDatasheet={
+          onAddEquipments ? handleAnalyzeEquipmentDatasheetFromModal : undefined
+        }
+        onClose={() => {
+          setScopeDatasheetError(null);
+          setShowSyncScopeModal(false);
+        }}
       />
 
       <CatalogSyncDetailsModal
