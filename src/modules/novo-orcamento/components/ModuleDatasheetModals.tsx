@@ -6,6 +6,7 @@ import {
   Eye,
   Loader2,
   Paperclip,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import { OrnerStockItem } from '../types';
@@ -26,6 +27,7 @@ interface DatasheetModelsSelectModalProps {
   datasheet: PendingModuleDatasheet | null;
   equipmentType?: DatasheetEquipmentType;
   onChangeEquipmentType?: (val: DatasheetEquipmentType) => void;
+  updatingTarget?: OrnerStockItem | null;
   brand: string;
   brandMatched: boolean;
   distributor: string;
@@ -70,6 +72,7 @@ export function DatasheetModelsSelectModal({
   datasheet,
   equipmentType = 'modulo',
   onChangeEquipmentType,
+  updatingTarget = null,
   brand,
   brandMatched,
   distributor,
@@ -90,30 +93,53 @@ export function DatasheetModelsSelectModal({
 }: DatasheetModelsSelectModalProps) {
   if (!open || models.length === 0) return null;
 
+  const isUpdateMode = Boolean(updatingTarget);
   const isModule = equipmentType === 'modulo';
   const labels = EQUIPMENT_TYPE_LABELS[equipmentType];
 
   const duplicateByKey = new Map<string, OrnerStockItem | undefined>();
-  for (const variant of models) {
-    duplicateByKey.set(
-      variant.key,
-      isModule
-        ? findExistingDuplicateModule(brand, variant.model, variant.power_wp, existingModules)
-        : findExistingDuplicateInverter(
-            brand,
-            variant.model,
-            variant.nominal_power_kw ?? 0,
-            existingInverters,
-          ),
-    );
+  if (!isUpdateMode) {
+    for (const variant of models) {
+      duplicateByKey.set(
+        variant.key,
+        isModule
+          ? findExistingDuplicateModule(brand, variant.model, variant.power_wp, existingModules)
+          : findExistingDuplicateInverter(
+              brand,
+              variant.model,
+              variant.nominal_power_kw ?? 0,
+              existingInverters,
+            ),
+      );
+    }
   }
 
-  const duplicateCount = models.filter((m) => Boolean(duplicateByKey.get(m.key))).length;
+  const duplicateCount = isUpdateMode
+    ? 0
+    : models.filter((m) => Boolean(duplicateByKey.get(m.key))).length;
   const availableCount = models.length - duplicateCount;
-  const selectedCount = models.filter(
-    (m) => m.selected && !duplicateByKey.get(m.key),
-  ).length;
-  const allAlreadyRegistered = availableCount === 0;
+  const selectedCount = isUpdateMode
+    ? models.some((m) => m.selected)
+      ? 1
+      : 0
+    : models.filter((m) => m.selected && !duplicateByKey.get(m.key)).length;
+  const allAlreadyRegistered = !isUpdateMode && availableCount === 0;
+
+  const toggleVariantSelection = (variantKey: string, checked?: boolean) => {
+    if (isUpdateMode) {
+      onChangeModels((prev) =>
+        prev.map((m) => ({ ...m, selected: m.key === variantKey })),
+      );
+      return;
+    }
+    onChangeModels((prev) =>
+      prev.map((m) =>
+        m.key === variantKey
+          ? { ...m, selected: checked !== undefined ? checked : !m.selected }
+          : m,
+      ),
+    );
+  };
 
   const inputBase =
     'w-full h-9 px-3 text-sm bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md focus:outline-none focus:border-orange-600';
@@ -133,9 +159,11 @@ export function DatasheetModelsSelectModal({
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {models.length > 1
-                ? `Selecionar modelos (${labels.badge}) do datasheet`
-                : `Confirmar cadastro (${labels.badge}) do datasheet`}
+              {isUpdateMode && updatingTarget
+                ? `Atualizar "${updatingTarget.brand} ${updatingTarget.model}" com datasheet`
+                : models.length > 1
+                  ? `Selecionar modelos (${labels.badge}) do datasheet`
+                  : `Confirmar cadastro (${labels.badge}) do datasheet`}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
               {datasheet && (
@@ -181,6 +209,24 @@ export function DatasheetModelsSelectModal({
           </button>
         </div>
 
+        {isUpdateMode && updatingTarget && (
+          <div className="mx-5 mt-3 px-3 py-2.5 rounded-md border border-orange-200 dark:border-orange-900/60 bg-orange-50/75 dark:bg-orange-950/30 text-xs text-orange-950 dark:text-orange-200 flex items-start gap-2">
+            <RefreshCw className="w-4 h-4 shrink-0 mt-0.5 text-orange-700 dark:text-orange-400" />
+            <span>
+              Atualizando o registro existente{' '}
+              <strong>
+                {updatingTarget.brand} {updatingTarget.model}
+              </strong>{' '}
+              (
+              {isModule
+                ? `${updatingTarget.power_wp ?? 0} Wp`
+                : `${formatNumber(updatingTarget.nominal_power_kw ?? 0, 2)} kW CA`}
+              ). Selecione qual opção do datasheet aplicar — o cadastro atual será atualizado sem
+              criar duplicidade.
+            </span>
+          </div>
+        )}
+
         {warningMessage && (
           <div className="mx-5 mt-3 px-3 py-2.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
@@ -201,10 +247,10 @@ export function DatasheetModelsSelectModal({
 
         <div
           className={`px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 grid grid-cols-1 gap-3 ${
-            onChangeEquipmentType ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
+            onChangeEquipmentType && !isUpdateMode ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
           }`}
         >
-          {onChangeEquipmentType && (
+          {onChangeEquipmentType && !isUpdateMode && (
             <div>
               <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
                 Tipo de equipamento
@@ -281,7 +327,7 @@ export function DatasheetModelsSelectModal({
           </div>
         </div>
 
-        {models.length > 1 && (
+        {models.length > 1 && !isUpdateMode && (
           <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-slate-600 dark:text-slate-400 tabular-nums">
               <strong className="text-slate-900 dark:text-slate-100">{selectedCount}</strong>{' '}
@@ -336,7 +382,9 @@ export function DatasheetModelsSelectModal({
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
-                  <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                  <th className="py-2.5 px-4 w-10 text-center">
+                    {isUpdateMode ? 'Usar' : 'Importar'}
+                  </th>
                   <th className="py-2.5 px-3">Modelo da placa</th>
                   <th className="py-2.5 px-3 text-center whitespace-nowrap">Potência (Wp)</th>
                   <th className="py-2.5 px-3 text-center whitespace-nowrap">Eficiência (%)</th>
@@ -357,11 +405,7 @@ export function DatasheetModelsSelectModal({
                       key={variant.key}
                       onClick={() => {
                         if (isDuplicate) return;
-                        onChangeModels((prev) =>
-                          prev.map((m) =>
-                            m.key === variant.key ? { ...m, selected: !m.selected } : m,
-                          ),
-                        );
+                        toggleVariantSelection(variant.key);
                       }}
                       className={`transition-colors ${
                         isDuplicate
@@ -376,18 +420,13 @@ export function DatasheetModelsSelectModal({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <input
-                          type="checkbox"
+                          type={isUpdateMode ? 'radio' : 'checkbox'}
+                          name={isUpdateMode ? 'datasheet-update-variant' : undefined}
                           checked={isChecked}
                           disabled={isDuplicate}
                           onChange={(e) => {
                             if (isDuplicate) return;
-                            onChangeModels((prev) =>
-                              prev.map((m) =>
-                                m.key === variant.key
-                                  ? { ...m, selected: e.target.checked }
-                                  : m,
-                              ),
-                            );
+                            toggleVariantSelection(variant.key, e.target.checked);
                           }}
                           aria-label={
                             isDuplicate
@@ -397,9 +436,11 @@ export function DatasheetModelsSelectModal({
                           title={
                             isDuplicate
                               ? 'Placa já cadastrada no banco de dados'
-                              : 'Selecionar para importar'
+                              : isUpdateMode
+                                ? 'Usar esta opção para atualizar a linha'
+                                : 'Selecionar para importar'
                           }
-                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                          className={`w-4 h-4 ${isUpdateMode ? 'rounded-full' : 'rounded'} border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45`}
                         />
                       </td>
                       <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
@@ -504,7 +545,9 @@ export function DatasheetModelsSelectModal({
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
-                  <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                  <th className="py-2.5 px-4 w-10 text-center">
+                    {isUpdateMode ? 'Usar' : 'Importar'}
+                  </th>
                   <th className="py-2.5 px-3">Modelo</th>
                   <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Pot. CA (kW)</th>
                   <th className="py-2.5 px-2.5 text-center whitespace-nowrap">Máx. CC (kW)</th>
@@ -526,11 +569,7 @@ export function DatasheetModelsSelectModal({
                       key={variant.key}
                       onClick={() => {
                         if (isDuplicate) return;
-                        onChangeModels((prev) =>
-                          prev.map((m) =>
-                            m.key === variant.key ? { ...m, selected: !m.selected } : m,
-                          ),
-                        );
+                        toggleVariantSelection(variant.key);
                       }}
                       className={`transition-colors ${
                         isDuplicate
@@ -545,25 +584,20 @@ export function DatasheetModelsSelectModal({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <input
-                          type="checkbox"
+                          type={isUpdateMode ? 'radio' : 'checkbox'}
+                          name={isUpdateMode ? 'datasheet-update-variant' : undefined}
                           checked={isChecked}
                           disabled={isDuplicate}
                           onChange={(e) => {
                             if (isDuplicate) return;
-                            onChangeModels((prev) =>
-                              prev.map((m) =>
-                                m.key === variant.key
-                                  ? { ...m, selected: e.target.checked }
-                                  : m,
-                              ),
-                            );
+                            toggleVariantSelection(variant.key, e.target.checked);
                           }}
                           aria-label={
                             isDuplicate
                               ? `${variant.model} já cadastrado no banco`
                               : `Selecionar ${variant.model}`
                           }
-                          className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                          className={`w-4 h-4 ${isUpdateMode ? 'rounded-full' : 'rounded'} border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45`}
                         />
                       </td>
                       <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
@@ -753,18 +787,24 @@ export function DatasheetModelsSelectModal({
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : allAlreadyRegistered ? (
               <Ban className="w-3.5 h-3.5" />
+            ) : isUpdateMode ? (
+              <RefreshCw className="w-3.5 h-3.5" />
             ) : (
               <Check className="w-3.5 h-3.5" />
             )}
             {saving
-              ? 'Salvando no banco...'
+              ? isUpdateMode
+                ? 'Atualizando no banco...'
+                : 'Salvando no banco...'
               : allAlreadyRegistered
                 ? models.length === 1
                   ? 'Equipamento já cadastrado'
                   : 'Todos os modelos já cadastrados'
-                : selectedCount === 1
-                  ? `Cadastrar 1 ${labels.singular} no banco`
-                  : `Cadastrar ${selectedCount} ${labels.plural} no banco`}
+                : isUpdateMode
+                  ? `Atualizar ${labels.singular} no banco`
+                  : selectedCount === 1
+                    ? `Cadastrar 1 ${labels.singular} no banco`
+                    : `Cadastrar ${selectedCount} ${labels.plural} no banco`}
           </button>
         </div>
       </div>

@@ -186,6 +186,13 @@ export function NovoOrcamentoModulo({
   const [formState, setFormState] = useState<QuoteFormState>(() =>
     createInitialFormState(currentUser),
   );
+  const handleFormStateChange = useCallback(
+    (updater: QuoteFormState | ((prev: QuoteFormState) => QuoteFormState)) => {
+      if (isReadOnly) return;
+      setFormState(updater);
+    },
+    [isReadOnly],
+  );
   const [activeTab, setActiveTab] = useState<ActiveTab>(defaultWorkflowTab);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -537,6 +544,7 @@ export function NovoOrcamentoModulo({
   };
 
   const handleAddCustomEquipment = async (item: OrnerStockItem) => {
+    if (isReadOnly) return;
     const saved = await dataProvider.save<OrnerStockItem>('stock_items', item);
     setStockItems((prev) => [saved, ...prev.filter((x) => x.id !== saved.id)]);
 
@@ -585,7 +593,31 @@ export function NovoOrcamentoModulo({
     }
   };
 
+  const handleUpdateCatalogEquipment = async (item: OrnerStockItem) => {
+    if (isReadOnly) return;
+    const saved = await dataProvider.save<OrnerStockItem>('stock_items', item);
+    setStockItems((prev) =>
+      prev.some((x) => x.id === saved.id)
+        ? prev.map((x) => (x.id === saved.id ? saved : x))
+        : [saved, ...prev],
+    );
+    if (saved.category === 'modulo' && formState.moduleId === saved.id) {
+      setFormState((prev) => ({
+        ...prev,
+        financial: {
+          ...prev.financial,
+          annualDegradationPct:
+            typeof saved.degradation_annual_pct === 'number'
+              ? saved.degradation_annual_pct
+              : prev.financial.annualDegradationPct,
+        },
+      }));
+    }
+    triggerFeedback('Equipamento atualizado com o datasheet');
+  };
+
   const handleAddCustomEquipments = async (items: OrnerStockItem[]) => {
+    if (isReadOnly) return;
     if (!items || items.length === 0) return;
     if (items.length === 1) {
       await handleAddCustomEquipment(items[0]);
@@ -842,6 +874,7 @@ export function NovoOrcamentoModulo({
   }, [formState, result, activeTab, loading]);
 
   const handleSaveClient = async () => {
+    if (isReadOnly) return;
     if (!formState.client.name.trim()) return;
     const cityRef = BRAZIL_CITIES.find((c) => c.id === formState.cityId) ?? BRAZIL_CITIES[0];
     const resolvedCity = (formState.client.city ?? '').trim() || cityRef.city;
@@ -1044,7 +1077,7 @@ export function NovoOrcamentoModulo({
     }
   };
 
-  const isPricingGateActive = Boolean(renderPricingTab) && !pricingValidated;
+  const isPricingGateActive = !isReadOnly && Boolean(renderPricingTab) && !pricingValidated;
 
   useEffect(() => {
     if (isPricingGateActive && (activeTab === 'financeiro' || activeTab === 'proposta')) {
@@ -1284,6 +1317,32 @@ export function NovoOrcamentoModulo({
           showProposalPreview && activeTab !== 'proposta' ? 'print:hidden' : ''
         }`}
       >
+        {isReadOnly && (
+          <div
+            role="status"
+            className="no-print rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Eye className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span>
+                Você está no <strong>Modo Consulta (Apenas Leitura)</strong>
+                {formState.client.name?.trim() ? ` · ${formState.client.name.trim()}` : ''}
+                {activeVariantName ? ` (${activeVariantName})` : ''}. Navegue pelas abas e opções para ver tudo o que o cliente escolheu — nenhuma alteração pode ser feita.
+              </span>
+            </div>
+            {(onCancel || onOpenSavedList) && (
+              <button
+                type="button"
+                onClick={() => (onCancel ?? onOpenSavedList)?.()}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-amber-900 dark:text-amber-200 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 hover:bg-amber-100/70 dark:hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Sair da consulta
+              </button>
+            )}
+          </div>
+        )}
+
         {saveError && (
           <div
             role="alert"
@@ -1328,7 +1387,8 @@ export function NovoOrcamentoModulo({
             result={result}
             clients={clients}
             billImportEndpoint={billImportEndpoint}
-            onChange={setFormState}
+            readOnly={isReadOnly}
+            onChange={handleFormStateChange}
             onSaveClient={handleSaveClient}
             onNavigateTab={(tab) => setActiveTab(tab)}
           />
@@ -1346,11 +1406,14 @@ export function NovoOrcamentoModulo({
               typeof externalFinalPrice === 'number' && externalFinalPrice > 0
             }
             datasheetAnalyzeEndpoint={datasheetAnalyzeEndpoint}
-            onChange={setFormState}
+            readOnly={isReadOnly}
+            onChange={handleFormStateChange}
             onAddEquipment={handleAddCustomEquipment}
             onAddEquipments={handleAddCustomEquipments}
             onNavigateFinancial={() =>
-              setActiveTab(renderPricingTab ? 'formacao' : 'financeiro')
+              setActiveTab(
+                isReadOnly ? 'financeiro' : renderPricingTab ? 'formacao' : 'financeiro',
+              )
             }
           />
         )}
@@ -1372,6 +1435,7 @@ export function NovoOrcamentoModulo({
             onChangePreferences={handleSaveBrandPreferences}
             onSyncNow={handleSyncCatalogNow}
             onAddEquipments={handleAddCustomEquipments}
+            onUpdateEquipment={handleUpdateCatalogEquipment}
             onNavigateDimensioning={() => setActiveTab('equipamentos')}
           />
         )}
@@ -1380,7 +1444,8 @@ export function NovoOrcamentoModulo({
           <FinancialAnalysisView
             formState={formState}
             result={result}
-            onChange={setFormState}
+            readOnly={isReadOnly}
+            onChange={handleFormStateChange}
           />
         )}
 
@@ -1389,9 +1454,10 @@ export function NovoOrcamentoModulo({
             formState={formState}
             result={result}
             clients={clients}
-            onChange={setFormState}
+            readOnly={isReadOnly}
+            onChange={handleFormStateChange}
             onOpenPreview={() => setShowProposalPreview(true)}
-            onNavigateClient={() => setActiveTab('dimensionamento')}
+            onNavigateClient={isReadOnly ? undefined : () => setActiveTab('dimensionamento')}
           />
         )}
 
@@ -1454,15 +1520,17 @@ export function NovoOrcamentoModulo({
             </div>
 
             <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleSaveQuote}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {saving ? 'Salvando...' : 'Salvar orçamento'}
-              </button>
+              {!isReadOnly && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSaveQuote}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {saving ? 'Salvando...' : 'Salvar orçamento'}
+                </button>
+              )}
 
               {nextStep ? (
                 <button
@@ -1512,7 +1580,7 @@ export function NovoOrcamentoModulo({
         clients={clients}
         onClose={() => setShowProposalPreview(false)}
         onEditInTab={
-          activeTab !== 'proposta'
+          !isReadOnly && activeTab !== 'proposta'
             ? () => {
                 setShowProposalPreview(false);
                 setActiveTab('proposta');

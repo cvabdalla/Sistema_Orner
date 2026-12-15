@@ -18,6 +18,36 @@ interface SidebarProps {
   companyLogo?: string | null;
 }
 
+const filterMenuTree = (
+  items: MenuItem[],
+  userPermissions: string[],
+  isAdmin: boolean,
+): MenuItem[] => {
+  return items
+    .filter((item) => !item.hidden)
+    .map((item) => {
+      if (item.children) {
+        const allowedChildren = filterMenuTree(item.children, userPermissions, isAdmin);
+        if (allowedChildren.length > 0) {
+          return { ...item, children: allowedChildren };
+        }
+        return null;
+      }
+      return isAdmin || userPermissions.includes(item.id as string) || item.id === 'DASHBOARD'
+        ? item
+        : null;
+    })
+    .filter((item): item is MenuItem => item !== null);
+};
+
+const containsPage = (item: MenuItem, page: Page): boolean => {
+  if (item.id === page) return true;
+  if (item.children) {
+    return item.children.some((child) => containsPage(child, page));
+  }
+  return false;
+};
+
 const Sidebar: React.FC<SidebarProps> = ({ 
   currentPage, 
   setCurrentPage, 
@@ -31,33 +61,24 @@ const Sidebar: React.FC<SidebarProps> = ({
   companyLogo
 }) => {
   const [openSubMenu, setOpenSubMenu] = useState<string | null>(null);
+  const [openNestedSubMenu, setOpenNestedSubMenu] = useState<string | null>(null);
 
-  // Filtra itens de menu permitidos (ocultando itens marcados como hidden)
+  // Filtra itens de menu permitidos recursivamente (ocultando itens marcados como hidden)
   const filteredMenuItems = React.useMemo(() => {
     const isAdmin = userPermissions.includes('ALL');
-
-    return MENU_ITEMS.filter(item => !item.hidden).map(item => {
-      if (item.children) {
-        const visibleChildren = item.children.filter(child => !child.hidden);
-        const allowedChildren = isAdmin
-          ? visibleChildren
-          : visibleChildren.filter(child =>
-              userPermissions.includes(child.id as string)
-            );
-        
-        if (allowedChildren.length > 0) {
-          return { ...item, children: allowedChildren };
-        }
-        
-        return null;
-      }
-      return isAdmin || userPermissions.includes(item.id as string) || item.id === 'DASHBOARD' ? item : null;
-    }).filter(item => item !== null) as MenuItem[];
+    return filterMenuTree(MENU_ITEMS, userPermissions, isAdmin);
   }, [userPermissions]);
 
   useEffect(() => {
-    const parent = filteredMenuItems.find(item => item.children?.some(child => child.id === currentPage));
+    const parent = filteredMenuItems.find(
+      (item) => item.children && containsPage(item, currentPage),
+    );
     setOpenSubMenu(parent ? parent.id : null);
+
+    const nestedParent = parent?.children?.find(
+      (child) => child.children && containsPage(child, currentPage),
+    );
+    setOpenNestedSubMenu(nestedParent ? nestedParent.id : null);
   }, [currentPage, filteredMenuItems]);
 
   useEffect(() => {
@@ -83,9 +104,13 @@ const Sidebar: React.FC<SidebarProps> = ({
     setOpenSubMenu(openSubMenu === id ? null : id);
   };
 
+  const toggleNestedSubMenu = (id: string) => {
+    setOpenNestedSubMenu(openNestedSubMenu === id ? null : id);
+  };
+
   const isSubMenuActive = (item: MenuItem) => {
-      return item.children?.some(child => child.id === currentPage) ?? false;
-  }
+    return item.children ? containsPage(item, currentPage) : false;
+  };
 
   return (
     <>
@@ -121,21 +146,66 @@ const Sidebar: React.FC<SidebarProps> = ({
                 </button>
                 {openSubMenu === item.id && (
                   <div className="pl-7 mt-0.5 space-y-0.5">
-                    {item.children.map(child => (
-                      <a
-                        key={child.id}
-                        href="#"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          handleNavigation(child.id as Page);
-                        }}
-                        className={`block py-1 px-2.5 rounded-md transition duration-200 hover:text-white text-[11px] font-medium truncate ${
-                          currentPage === child.id ? 'text-indigo-400' : 'text-gray-500'
-                        }`}
-                      >
-                        {child.label}
-                      </a>
-                    ))}
+                    {item.children.map(child => {
+                      const hasNestedChildren = !!(child.children && child.children.length > 0);
+                      if (hasNestedChildren) {
+                        const nestedActive = containsPage(child, currentPage);
+                        const isNestedOpen = openNestedSubMenu === child.id;
+                        return (
+                          <div key={child.id} className="pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => toggleNestedSubMenu(child.id)}
+                              className={`w-full flex items-center justify-between gap-1.5 py-1 px-2.5 rounded-md transition duration-200 hover:bg-gray-800/70 hover:text-white text-[11px] font-medium ${
+                                nestedActive ? 'text-white bg-gray-800/60' : 'text-gray-400'
+                              }`}
+                            >
+                              <span className="truncate">{child.label}</span>
+                              <ChevronDownIcon
+                                className={`w-2.5 h-2.5 shrink-0 transition-transform duration-200 ${
+                                  isNestedOpen ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </button>
+                            {isNestedOpen && (
+                              <div className="ml-2.5 pl-2.5 mt-0.5 space-y-0.5 border-l border-gray-800">
+                                {child.children!.map(grandChild => (
+                                  <a
+                                    key={grandChild.id}
+                                    href="#"
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      handleNavigation(grandChild.id as Page);
+                                    }}
+                                    className={`block py-1 px-2 rounded-md transition duration-200 hover:text-white text-[11px] font-medium truncate ${
+                                      currentPage === grandChild.id ? 'text-indigo-400' : 'text-gray-500'
+                                    }`}
+                                  >
+                                    {grandChild.label}
+                                  </a>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <a
+                          key={child.id}
+                          href="#"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            handleNavigation(child.id as Page);
+                          }}
+                          className={`block py-1 px-2.5 rounded-md transition duration-200 hover:text-white text-[11px] font-medium truncate ${
+                            currentPage === child.id ? 'text-indigo-400' : 'text-gray-500'
+                          }`}
+                        >
+                          {child.label}
+                        </a>
+                      );
+                    })}
                   </div>
                 )}
               </div>

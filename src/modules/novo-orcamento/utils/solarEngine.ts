@@ -13,6 +13,7 @@ import {
   calculateTiltYieldFactor,
   getDefaultGridVoltageForPhase,
   getIdealRoofTiltDeg,
+  resolveCitySolarData,
 } from '../data/solarReference';
 import {
   CashflowYearPoint,
@@ -86,6 +87,23 @@ export function getInvertersByTopology(
       );
 }
 
+/**
+ * Retorna a quantidade efetiva de entradas de módulos (placas) de um microinversor.
+ * Microinversores com potência nominal >= 1,5 kW CA (ex.: 1600W a 2500W, como Deye SUN-S225G4 / M200 / M225)
+ * operam com 4 entradas de placas, mesmo quando cadastrados com 2 MPPTs.
+ */
+export function getEffectiveMicroInputs(inv: OrnerStockItem): number {
+  const raw = Math.max(1, Math.round(inv.mppt_count ?? 4));
+  if (
+    inv.inverter_type === 'Microinversor' &&
+    (inv.nominal_power_kw ?? 0) >= 1.5 &&
+    raw <= 2
+  ) {
+    return 4;
+  }
+  return raw;
+}
+
 export function selectOptimalInverter(
   installedPowerKwp: number,
   moduleCount: number,
@@ -100,20 +118,20 @@ export function selectOptimalInverter(
   if (topology === 'microinversor') {
     const sorted = [...basePool].sort(
       (a, b) =>
-        (b.mppt_count ?? 4) - (a.mppt_count ?? 4) ||
+        getEffectiveMicroInputs(b) - getEffectiveMicroInputs(a) ||
         (a.nominal_power_kw ?? 2) - (b.nominal_power_kw ?? 2),
     );
 
     const bestMicro =
       sorted.find((inv) => {
-        const channels = Math.max(1, inv.mppt_count ?? 4);
+        const channels = getEffectiveMicroInputs(inv);
         const maxDcPerChannelW =
           ((inv.max_dc_power_kw ?? (inv.nominal_power_kw ?? 2) * 1.35) * 1000) / channels;
         if (moduleCount <= 2 && channels === 2) return modulePowerWp <= maxDcPerChannelW;
         return modulePowerWp <= maxDcPerChannelW;
       }) ?? sorted[0];
 
-    const channels = Math.max(1, bestMicro.mppt_count ?? 4);
+    const channels = getEffectiveMicroInputs(bestMicro);
     const qty = Math.max(1, Math.ceil(moduleCount / channels));
     return { inverter: bestMicro, qty };
   }
@@ -199,7 +217,14 @@ export function calculateSolarQuote(
   const safeBatteries =
     batteriesCatalog.length > 0 ? batteriesCatalog : FALLBACK_BATTERIES;
 
-  const city = BRAZIL_CITIES.find((c) => c.id === formState.cityId) ?? BRAZIL_CITIES[0];
+  const resolvedClientCity =
+    formState.client?.city?.trim() || formState.client?.uf?.trim()
+      ? resolveCitySolarData(formState.client?.city, formState.client?.uf)?.cityData
+      : undefined;
+  const city =
+    resolvedClientCity ??
+    BRAZIL_CITIES.find((c) => c.id === formState.cityId) ??
+    BRAZIL_CITIES[0];
   const roof = ROOF_TYPES.find((r) => r.id === formState.roofType) ?? ROOF_TYPES[0];
   const orientation =
     ORIENTATIONS.find((o) => o.id === formState.orientation) ?? ORIENTATIONS[0];
@@ -273,7 +298,13 @@ export function calculateSolarQuote(
   let effectiveAvgConsumptionKwh: number;
   let monthlyConsumptions: number[];
 
-  if (formState.sizingMode === 'consumption' && formState.useMonthlyHistory) {
+  const hasMonthlyHistoryValues =
+    formState.useMonthlyHistory &&
+    Array.isArray(formState.monthlyHistoryKwh) &&
+    formState.monthlyHistoryKwh.length === 12 &&
+    formState.monthlyHistoryKwh.some((v) => v > 0);
+
+  if (formState.sizingMode !== 'bill' && hasMonthlyHistoryValues) {
     monthlyConsumptions = formState.monthlyHistoryKwh.map((v) => Math.max(0, v));
     effectiveAvgConsumptionKwh =
       monthlyConsumptions.reduce((acc, v) => acc + v, 0) / 12;
@@ -369,12 +400,7 @@ export function calculateSolarQuote(
   } else {
     selectedInverter =
       topologyPool.find((inv) => inv.id === formState.inverterId) ?? topologyPool[0];
-    if (inverterTopology === 'microinversor') {
-      const channels = Math.max(1, selectedInverter.mppt_count ?? 4);
-      inverterQty = Math.max(1, Math.ceil(moduleCount / channels));
-    } else {
-      inverterQty = Math.max(1, Math.round(formState.inverterQty));
-    }
+    inverterQty = Math.max(1, Math.round(formState.inverterQty));
   }
 
   let gridCompatibilityWarning: string | undefined;

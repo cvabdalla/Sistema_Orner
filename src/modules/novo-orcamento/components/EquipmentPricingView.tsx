@@ -35,6 +35,7 @@ import { findExistingDuplicateModule } from '../utils/moduleDatasheet';
 import {
   formatBRL,
   formatNumber,
+  getEffectiveMicroInputs,
   getInvertersByTopology,
 } from '../utils/solarEngine';
 import { GenerationChart } from './GenerationChart';
@@ -48,6 +49,7 @@ interface EquipmentPricingViewProps {
   suppliers: OrnerSupplier[];
   hasLockedExternalPrice?: boolean;
   datasheetAnalyzeEndpoint?: string;
+  readOnly?: boolean;
   onChange: (updater: (prev: QuoteFormState) => QuoteFormState) => void;
   onAddEquipment: (item: OrnerStockItem) => Promise<void>;
   onAddEquipments?: (items: OrnerStockItem[]) => Promise<void>;
@@ -488,13 +490,22 @@ export function EquipmentPricingView({
   suppliers,
   hasLockedExternalPrice = false,
   datasheetAnalyzeEndpoint = '/api/solar-module/analyze-datasheet',
+  readOnly = false,
   onChange,
   onAddEquipment,
   onAddEquipments,
   onNavigateFinancial,
 }: EquipmentPricingViewProps) {
-  const [subStep, setSubStep] = useState<EquipmentSubStep>('modulo');
+  const [subStep, setSubStep] = useState<EquipmentSubStep>(() =>
+    readOnly ? 'resumo' : 'modulo',
+  );
+  useEffect(() => {
+    if (readOnly) {
+      setSubStep('resumo');
+    }
+  }, [readOnly]);
   const goToSubStep = (next: EquipmentSubStep) => {
+    if (readOnly && next !== 'resumo') return;
     setSubStep(next);
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -579,7 +590,7 @@ export function EquipmentPricingView({
   const selectedInverter = result.selectedInverter;
   const selectedBattery = result.selectedBattery;
   const selectedRoof = ROOF_TYPES.find((r) => r.id === formState.roofType) ?? ROOF_TYPES[0];
-  const microChannels = Math.max(1, selectedInverter.mppt_count ?? 4);
+  const microChannels = getEffectiveMicroInputs(selectedInverter);
   const microTotalInputs = result.inverterQty * microChannels;
   const microFreeInputs = Math.max(0, microTotalInputs - result.moduleCount);
 
@@ -638,7 +649,9 @@ export function EquipmentPricingView({
     return [...list].sort((a, b) => {
       const scoreFor = (inv: OrnerStockItem) => {
         const isRowMicro = inv.inverter_type === 'Microinversor';
-        const ch = Math.max(1, inv.mppt_count ?? (isRowMicro ? 4 : 2));
+        const ch = isRowMicro
+          ? getEffectiveMicroInputs(inv)
+          : Math.max(1, inv.mppt_count ?? 2);
         const nom = inv.nominal_power_kw ?? 5;
         const qty = isRowMicro
           ? Math.max(1, Math.ceil(result.moduleCount / ch))
@@ -688,20 +701,39 @@ export function EquipmentPricingView({
   };
 
   const handleSelectModule = (mod: OrnerStockItem, customQty?: number) => {
-    onChange((prev) => ({
-      ...prev,
-      moduleId: mod.id,
-      ...(typeof customQty === 'number'
-        ? { sizingMode: 'modules' as const, manualModuleCount: Math.max(1, customQty) }
-        : {}),
-      financial: {
-        ...prev.financial,
-        annualDegradationPct:
-          typeof mod.degradation_annual_pct === 'number'
-            ? mod.degradation_annual_pct
-            : prev.financial.annualDegradationPct,
-      },
-    }));
+    onChange((prev) => {
+      const nextModuleQty = typeof customQty === 'number' ? Math.max(1, customQty) : undefined;
+      let nextInverterQty = prev.inverterQty;
+      if (
+        typeof nextModuleQty === 'number' &&
+        (prev.inverterTopology ?? 'string') === 'microinversor' &&
+        !prev.autoSelectInverter
+      ) {
+        const prevSuggested = Math.max(
+          1,
+          Math.ceil(Math.max(1, result.moduleCount) / microChannels),
+        );
+        if (prev.inverterQty === prevSuggested) {
+          nextInverterQty = Math.max(1, Math.ceil(nextModuleQty / microChannels));
+        }
+      }
+
+      return {
+        ...prev,
+        moduleId: mod.id,
+        inverterQty: nextInverterQty,
+        ...(typeof nextModuleQty === 'number'
+          ? { sizingMode: 'modules' as const, manualModuleCount: nextModuleQty }
+          : {}),
+        financial: {
+          ...prev.financial,
+          annualDegradationPct:
+            typeof mod.degradation_annual_pct === 'number'
+              ? mod.degradation_annual_pct
+              : prev.financial.annualDegradationPct,
+        },
+      };
+    });
   };
 
   const handleSelectInverter = (inv: OrnerStockItem, qty: number) => {
@@ -1388,54 +1420,56 @@ export function EquipmentPricingView({
 
   return (
     <div className="space-y-4">
-      {/* Trilha limpa de sub-etapas (sem repetir o resumo do kit no topo) */}
-      <nav
-        aria-label="Etapas de seleção de equipamentos"
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 flex items-center gap-1 overflow-x-auto"
-      >
-        {subSteps.map((step, idx) => {
-          const active = subStep === step.id;
-          const completed =
-            (step.id === 'modulo' && hasDefinedModules) ||
-            (step.id === 'inversor' && hasDefinedInverters) ||
-            (step.id === 'bateria' && isHybrid && Boolean(selectedBattery) && result.batteryQty > 0);
+      {/* Trilha limpa de sub-etapas (oculta no modo consulta para ir direto ao resumo do kit escolhido) */}
+      {!readOnly && (
+        <nav
+          aria-label="Etapas de seleção de equipamentos"
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 flex items-center gap-1 overflow-x-auto"
+        >
+          {subSteps.map((step, idx) => {
+            const active = subStep === step.id;
+            const completed =
+              (step.id === 'modulo' && hasDefinedModules) ||
+              (step.id === 'inversor' && hasDefinedInverters) ||
+              (step.id === 'bateria' && isHybrid && Boolean(selectedBattery) && result.batteryQty > 0);
 
-          return (
-            <div key={step.id} className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setSubStep(step.id)}
-                className={`inline-flex items-center gap-2 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-300 font-semibold'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                <span
-                  className={`w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] font-semibold transition-colors ${
+            return (
+              <div key={step.id} className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSubStep(step.id)}
+                  className={`inline-flex items-center gap-2 py-2 px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-orange-700 text-white'
-                      : completed
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                      ? 'bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-300 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-slate-100'
                   }`}
                 >
-                  {completed && !active ? <Check className="w-3 h-3" /> : step.num}
-                </span>
-                <span>{step.label}</span>
-              </button>
-              {idx < subSteps.length - 1 && (
-                <span
-                  aria-hidden="true"
-                  className="text-slate-300 dark:text-slate-700 text-xs px-0.5 select-none"
-                >
-                  /
-                </span>
-              )}
-            </div>
-          );
-        })}
-      </nav>
+                  <span
+                    className={`w-5 h-5 rounded-full inline-flex items-center justify-center text-[11px] font-semibold transition-colors ${
+                      active
+                        ? 'bg-orange-700 text-white'
+                        : completed
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {completed && !active ? <Check className="w-3 h-3" /> : step.num}
+                  </span>
+                  <span>{step.label}</span>
+                </button>
+                {idx < subSteps.length - 1 && (
+                  <span
+                    aria-hidden="true"
+                    className="text-slate-300 dark:text-slate-700 text-xs px-0.5 select-none"
+                  >
+                    /
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </nav>
+      )}
 
       {/* Layout em 2 colunas durante a seleção: Lista em cartões (esq.) + Kit do orçamento fixo (dir.) */}
       {isSelectionSubStep && (
@@ -2544,7 +2578,9 @@ export function EquipmentPricingView({
               displayedInverters.map((inv) => {
                 const isSelected = inv.id === selectedInverter.id;
                 const isRowMicro = inv.inverter_type === 'Microinversor';
-                const channels = Math.max(1, inv.mppt_count ?? (isRowMicro ? 4 : 2));
+                const channels = isRowMicro
+                  ? getEffectiveMicroInputs(inv)
+                  : Math.max(1, inv.mppt_count ?? 2);
                 const nomKw = inv.nominal_power_kw ?? 5;
                 const suggestedQty = isRowMicro
                   ? Math.max(1, Math.ceil(Math.max(1, result.moduleCount) / channels))
@@ -2660,26 +2696,16 @@ export function EquipmentPricingView({
                         onClick={(e) => e.stopPropagation()}
                         className="px-4 py-3 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 rounded-b-lg flex flex-wrap items-center justify-between gap-4"
                       >
-                        {isRowMicro ? (
-                          <div className="text-xs">
-                            <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                              Quantidade calculada pelas entradas
-                            </div>
-                            <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
-                              {rowQty} {rowQty === 1 ? 'microinversor' : 'microinversores'}{' '}
-                              <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                                ({result.moduleCount} de {rowQty * channels} entradas)
-                              </span>
-                            </div>
-                          </div>
-                        ) : (
-                          <div>
-                            <label
-                              htmlFor={`inverter-qty-${inv.id}`}
-                              className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
-                            >
-                              Quantidade de inversores
-                            </label>
+                        <div>
+                          <label
+                            htmlFor={`inverter-qty-${inv.id}`}
+                            className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1"
+                          >
+                            {isRowMicro
+                              ? 'Quantidade de microinversores'
+                              : 'Quantidade de inversores'}
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2.5">
                             <div className="inline-flex items-center border border-slate-300 dark:border-slate-700 rounded-md overflow-hidden bg-white dark:bg-slate-900">
                               <button
                                 type="button"
@@ -2696,13 +2722,16 @@ export function EquipmentPricingView({
                                 id={`inverter-qty-${inv.id}`}
                                 type="number"
                                 min={1}
-                                max={20}
+                                max={isRowMicro ? 60 : 20}
                                 value={rowQty > 0 ? rowQty : ''}
                                 placeholder="0"
                                 onChange={(e) => {
                                   const parsed = parseInt(e.target.value, 10);
                                   if (!Number.isNaN(parsed) && parsed >= 1) {
-                                    handleSelectInverter(inv, Math.min(20, parsed));
+                                    handleSelectInverter(
+                                      inv,
+                                      Math.min(isRowMicro ? 60 : 20, parsed),
+                                    );
                                   }
                                 }}
                                 className="w-14 h-9 text-center text-sm font-semibold text-slate-900 dark:text-slate-100 bg-transparent focus:outline-none tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
@@ -2711,15 +2740,42 @@ export function EquipmentPricingView({
                                 type="button"
                                 aria-label={`Aumentar quantidade de ${inv.model}`}
                                 onClick={() =>
-                                  handleSelectInverter(inv, Math.min(20, rowQty + 1))
+                                  handleSelectInverter(
+                                    inv,
+                                    Math.min(isRowMicro ? 60 : 20, rowQty + 1),
+                                  )
                                 }
                                 className="w-9 h-9 inline-flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                               >
                                 <Plus className="w-3.5 h-3.5" />
                               </button>
                             </div>
+
+                            {isRowMicro && hasDefinedModules && (
+                              <span
+                                className={`text-xs tabular-nums ${
+                                  result.moduleCount > rowQty * channels
+                                    ? 'font-medium text-amber-700 dark:text-amber-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {result.moduleCount > rowQty * channels
+                                  ? `${result.moduleCount} placas para ${rowQty * channels} entradas (faltam ${result.moduleCount - rowQty * channels})`
+                                  : `${result.moduleCount} de ${rowQty * channels} entradas`}
+                              </span>
+                            )}
+
+                            {hasDefinedModules && rowQty !== suggestedQty && (
+                              <button
+                                type="button"
+                                onClick={() => handleSelectInverter(inv, suggestedQty)}
+                                className="text-xs font-medium text-orange-700 dark:text-orange-400 hover:underline whitespace-nowrap"
+                              >
+                                Usar sugerido ({suggestedQty})
+                              </button>
+                            )}
                           </div>
-                        )}
+                        </div>
 
                         <div className="flex items-center gap-5 text-xs tabular-nums">
                           <div>
@@ -3419,31 +3475,33 @@ export function EquipmentPricingView({
                       : ''}
                   </p>
                 </div>
-                <div className="flex items-center gap-3 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setSubStep('modulo')}
-                    className="font-medium text-slate-600 dark:text-slate-400 hover:text-orange-700 dark:hover:text-orange-400"
-                  >
-                    Alterar placa
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSubStep('inversor')}
-                    className="font-medium text-slate-600 dark:text-slate-400 hover:text-orange-700 dark:hover:text-orange-400"
-                  >
-                    Alterar inversor
-                  </button>
-                  {isHybrid && (
+                {!readOnly && (
+                  <div className="flex items-center gap-3 text-xs">
                     <button
                       type="button"
-                      onClick={() => setSubStep('bateria')}
-                      className="font-medium text-orange-700 dark:text-orange-400 hover:underline"
+                      onClick={() => setSubStep('modulo')}
+                      className="font-medium text-slate-600 dark:text-slate-400 hover:text-orange-700 dark:hover:text-orange-400"
                     >
-                      Alterar bateria
+                      Alterar placa
                     </button>
-                  )}
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => setSubStep('inversor')}
+                      className="font-medium text-slate-600 dark:text-slate-400 hover:text-orange-700 dark:hover:text-orange-400"
+                    >
+                      Alterar inversor
+                    </button>
+                    {isHybrid && (
+                      <button
+                        type="button"
+                        onClick={() => setSubStep('bateria')}
+                        className="font-medium text-orange-700 dark:text-orange-400 hover:underline"
+                      >
+                        Alterar bateria
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="p-3.5 space-y-2.5">

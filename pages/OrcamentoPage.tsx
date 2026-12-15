@@ -33,6 +33,7 @@ import {
 } from "../assets/icons";
 import Modal from "../components/Modal";
 import NovoOrcamentoPage from "./NovoOrcamentoPage";
+import OrcamentoSolarV2Page from "./OrcamentoSolarV2Page";
 import { dataService } from "../services/dataService";
 import type { LavagemRecord } from "../types";
 
@@ -3219,7 +3220,13 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
                         {/* Top Corner Action Buttons */}
                         <div className="flex gap-1 shrink-0">
                           <button
-                            onClick={() => setConsultingOrcamento(orc)}
+                            onClick={() => {
+                              if (onConsult) {
+                                onConsult(orc);
+                              } else {
+                                setConsultingOrcamento(orc);
+                              }
+                            }}
                             className="p-1.5 text-gray-400 bg-gray-50 border border-gray-100 hover:text-indigo-600 hover:bg-indigo-50 dark:bg-gray-800 dark:border-gray-700/50 dark:hover:text-indigo-400 rounded-lg transition-all duration-200"
                             title="Consultar Orçamento (Apenas Leitura)"
                           >
@@ -5541,6 +5548,10 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
 
       {consultingOrcamento && (() => {
         const d = getDisplayData(consultingOrcamento);
+        const isSolarV2 = Boolean(
+          consultingOrcamento.formState?.solarV2 ||
+            consultingOrcamento.variants?.some((v) => v.formState?.solarV2FormState),
+        );
         return (
           <Modal
             title={`Consulta de Orçamento: ${d.clientName || 'Apenas Leitura'}`}
@@ -5548,17 +5559,31 @@ const OrcamentoPage: React.FC<OrcamentoPageProps> = ({
             maxWidth="max-w-[95vw] md:max-w-7xl"
           >
             <div className="p-1">
-              <NovoOrcamentoPage
-                setCurrentPage={(page) => {
-                  if (page === 'ORCAMENTO') {
-                    setConsultingOrcamento(null);
-                  }
-                }}
-                orcamentoToEdit={consultingOrcamento}
-                clearEditingOrcamento={() => setConsultingOrcamento(null)}
-                currentUser={currentUser}
-                isReadOnly={true}
-              />
+              {isSolarV2 ? (
+                <OrcamentoSolarV2Page
+                  setCurrentPage={(page) => {
+                    if (page === 'ORCAMENTO') {
+                      setConsultingOrcamento(null);
+                    }
+                  }}
+                  orcamentoToEdit={consultingOrcamento}
+                  clearEditingOrcamento={() => setConsultingOrcamento(null)}
+                  currentUser={currentUser}
+                  isReadOnly={true}
+                />
+              ) : (
+                <NovoOrcamentoPage
+                  setCurrentPage={(page) => {
+                    if (page === 'ORCAMENTO') {
+                      setConsultingOrcamento(null);
+                    }
+                  }}
+                  orcamentoToEdit={consultingOrcamento}
+                  clearEditingOrcamento={() => setConsultingOrcamento(null)}
+                  currentUser={currentUser}
+                  isReadOnly={true}
+                />
+              )}
             </div>
           </Modal>
         );

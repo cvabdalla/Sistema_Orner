@@ -38,10 +38,17 @@ export const MENU_ITEMS: MenuItem[] = [
         { id: 'NOVO_ORCAMENTO', label: 'Novo Orçamento', icon: AddIcon, hidden: true },
         { id: 'ORCAMENTO_SOLAR_V2', label: 'Orçamento Solar', icon: SparklesIcon },
         { id: 'ORCAMENTO', label: 'Lista de Orçamento', icon: OrcamentoIcon },
-        { id: 'CLIENTES', label: 'Clientes', icon: UsersIcon },
         { id: 'RESUMO_VENDAS', label: 'Resumo de Vendas', icon: TableIcon }, 
         { id: 'MANUTENCAO', label: 'Manutenção', icon: ClipboardListIcon },
-        { id: 'CATALOGO_SOLAR', label: 'Catálogo Solar', icon: CubeIcon },
+        {
+            id: 'COMERCIAL_CADASTROS',
+            label: 'Cadastros',
+            icon: ClipboardCheckIcon,
+            children: [
+                { id: 'CLIENTES', label: 'Clientes', icon: UsersIcon },
+                { id: 'CATALOGO_SOLAR', label: 'Catálogo Solar', icon: CubeIcon },
+            ]
+        },
     ]
   },
   {
@@ -126,7 +133,7 @@ export const MOCK_PROFILES: UserProfile[] = [
         name: 'Administrador', 
         permissions: [
             'ALL', 'DASHBOARD', 
-            'ORCAMENTO_MENU', 'NOVO_ORCAMENTO', 'ORCAMENTO_SOLAR_V2', 'ORCAMENTO', 'CLIENTES', 'RESUMO_VENDAS', 'MANUTENCAO',
+            'ORCAMENTO_MENU', 'NOVO_ORCAMENTO', 'ORCAMENTO_SOLAR_V2', 'ORCAMENTO', 'COMERCIAL_CADASTROS', 'CLIENTES', 'RESUMO_VENDAS', 'MANUTENCAO',
             'FINANCEIRO_MENU', 'FINANCEIRO_VISAO_GERAL', 'FINANCEIRO_DRE', 'FINANCEIRO_CATEGORIAS', 'FINANCEIRO_BANCOS',
             'ESTOQUE_MENU', 'ESTOQUE_VISAO_GERAL', 'ESTOQUE_COMPRAS', 'ESTOQUE_NOVO_PRODUTO',
             'CHECKLIST_MENU', 'CHECKLIST_CHECKIN', 'CHECKLIST_CHECKOUT', 'CHECKLIST_MANUTENCAO', 'CHECKLIST_HOMOLOGACAO',

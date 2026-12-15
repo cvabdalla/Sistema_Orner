@@ -842,3 +842,195 @@ export function buildStockItemsFromEquipmentDatasheet(params: {
     };
   });
 }
+
+export function selectBestMatchingVariantForTarget(
+  variants: ExtractedDatasheetModel[],
+  targetItem: OrnerStockItem,
+  equipmentType: DatasheetEquipmentType,
+): ExtractedDatasheetModel[] {
+  if (variants.length === 0) return [];
+
+  const targetModelNorm = normalizeTextBasic(targetItem.model || '');
+  const targetTokens = targetModelNorm.split(' ').filter((t) => t.length >= 2);
+  const targetPowerWp = Math.round(targetItem.power_wp ?? 0);
+  const targetKw = Number(targetItem.nominal_power_kw ?? 0);
+
+  let bestIndex = 0;
+  let bestScore = -Infinity;
+
+  variants.forEach((variant, idx) => {
+    let score = 0;
+    const varModelNorm = normalizeTextBasic(variant.model || '');
+
+    if (equipmentType === 'modulo') {
+      const diffWp = Math.abs(Math.round(variant.power_wp) - targetPowerWp);
+      if (targetPowerWp > 0) {
+        if (diffWp === 0) score += 100;
+        else if (diffWp <= 10) score += 60 - diffWp;
+        else score -= Math.min(50, diffWp / 5);
+      }
+    } else {
+      const diffKw = Math.abs(Number(variant.nominal_power_kw ?? 0) - targetKw);
+      if (targetKw > 0) {
+        if (diffKw <= 0.05) score += 100;
+        else if (diffKw <= 0.5) score += 60 - diffKw * 40;
+        else score -= Math.min(50, diffKw * 5);
+      }
+    }
+
+    if (varModelNorm && targetModelNorm) {
+      if (varModelNorm === targetModelNorm) score += 40;
+      else if (
+        varModelNorm.includes(targetModelNorm) ||
+        targetModelNorm.includes(varModelNorm)
+      ) {
+        score += 25;
+      } else {
+        for (const token of targetTokens) {
+          if (varModelNorm.includes(token)) score += 6;
+        }
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIndex = idx;
+    }
+  });
+
+  return variants.map((variant, idx) => ({
+    ...variant,
+    alreadyExists: false,
+    selected: idx === bestIndex,
+  }));
+}
+
+export function buildUpdatedStockItemFromDatasheet(params: {
+  targetItem: OrnerStockItem;
+  equipmentType: DatasheetEquipmentType;
+  variant: ExtractedDatasheetModel;
+  brandInput: string;
+  distributorInput: string;
+  supplierId?: string;
+  registeredBrands: string[];
+  suppliers: OrnerSupplier[];
+  existingDistributors: string[];
+  datasheet: PendingModuleDatasheet | null;
+}): OrnerStockItem {
+  const {
+    targetItem,
+    equipmentType,
+    variant,
+    brandInput,
+    distributorInput,
+    supplierId,
+    registeredBrands,
+    suppliers,
+    existingDistributors,
+    datasheet,
+  } = params;
+
+  const brandMatch = matchRegisteredBrand(brandInput, registeredBrands);
+  const finalBrand = brandMatch.value || brandInput.trim() || targetItem.brand;
+  const rawDist = distributorInput.trim();
+  const supplierMatch = rawDist
+    ? matchRegisteredSupplier(rawDist, undefined, suppliers, existingDistributors)
+    : { name: '', supplierId, matched: false };
+  const finalDistributor = supplierMatch.name || rawDist;
+  const finalSupplierId = supplierMatch.supplierId ?? supplierId ?? targetItem.supplier_id;
+
+  const existingDists = (targetItem.distributors ?? []).filter(
+    (d) => d && d !== 'Cadastro manual',
+  );
+  const mergedDistributors = finalDistributor
+    ? Array.from(new Set([finalDistributor, ...existingDists]))
+    : existingDists.length > 0
+      ? existingDists
+      : targetItem.distributors ?? ['Cadastro manual'];
+
+  const datasheetPatch = datasheet
+    ? {
+        datasheet_name: datasheet.name,
+        datasheet_mime: datasheet.mimeType,
+        datasheet_size_bytes: datasheet.sizeBytes,
+        ...(datasheet.dataUrl ? { datasheet_data_url: datasheet.dataUrl } : {}),
+      }
+    : {};
+
+  if (equipmentType === 'modulo') {
+    const powerWp = Math.max(100, Math.round(variant.power_wp || targetItem.power_wp || 585));
+    return {
+      ...targetItem,
+      category: 'modulo',
+      brand: finalBrand,
+      model: variant.model.trim() || targetItem.model,
+      ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+      power_wp: powerWp,
+      efficiency: variant.efficiency,
+      temp_coeff_pmax:
+        variant.temp_coeff_pmax > 0 ? -variant.temp_coeff_pmax : variant.temp_coeff_pmax,
+      degradation_annual_pct: variant.degradation_annual_pct,
+      area_m2: variant.area_m2,
+      weight_kg: variant.weight_kg,
+      technology: variant.technology,
+      warranty_product_years: variant.warranty_product_years,
+      warranty_performance_years: variant.warranty_performance_years,
+      distributors: mergedDistributors,
+      synced_at: new Date().toISOString(),
+      ...datasheetPatch,
+    };
+  }
+
+  const inverterTypeLabel: 'String' | 'Microinversor' | 'Híbrido' =
+    equipmentType === 'micro'
+      ? 'Microinversor'
+      : equipmentType === 'hibrido'
+        ? 'Híbrido'
+        : 'String';
+  const nominalKw = Math.max(
+    0.2,
+    Number(variant.nominal_power_kw ?? targetItem.nominal_power_kw ?? 5),
+  );
+  const maxDcKw = Math.max(
+    nominalKw,
+    Number(variant.max_dc_power_kw ?? targetItem.max_dc_power_kw ?? nominalKw * 1.35),
+  );
+
+  return {
+    ...targetItem,
+    category: 'inversor',
+    brand: finalBrand,
+    model: variant.model.trim() || targetItem.model,
+    ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+    inverter_type: inverterTypeLabel,
+    nominal_power_kw: Number(nominalKw.toFixed(2)),
+    max_dc_power_kw: Number(maxDcKw.toFixed(2)),
+    mppt_count: Math.max(
+      1,
+      Math.round(
+        variant.mppt_count ?? targetItem.mppt_count ?? (equipmentType === 'micro' ? 4 : 2),
+      ),
+    ),
+    inverter_efficiency_pct: Number(
+      (
+        variant.inverter_efficiency_pct ??
+        targetItem.inverter_efficiency_pct ??
+        (equipmentType === 'micro' ? 96.7 : 98.0)
+      ).toFixed(1),
+    ),
+    voltage: variant.voltage ?? targetItem.voltage ?? '220V',
+    phase: variant.phase ?? targetItem.phase ?? (nominalKw >= 12 ? 'trifasico' : 'monofasico'),
+    warranty_years: Math.max(
+      2,
+      Math.round(
+        variant.warranty_years ??
+          targetItem.warranty_years ??
+          (equipmentType === 'micro' ? 12 : 10),
+      ),
+    ),
+    distributors: mergedDistributors,
+    synced_at: new Date().toISOString(),
+    ...datasheetPatch,
+  };
+}
+

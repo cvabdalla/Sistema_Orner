@@ -15,6 +15,42 @@ interface TopNavbarProps {
   companyLogo?: string | null;
 }
 
+const filterMenuTree = (
+  items: MenuItem[],
+  userPermissions: string[],
+  isAdmin: boolean,
+): MenuItem[] => {
+  return items
+    .filter((item) => !item.hidden)
+    .map((item) => {
+      if (item.children) {
+        const allowedChildren = filterMenuTree(
+          item.children,
+          userPermissions,
+          isAdmin,
+        );
+        if (allowedChildren.length > 0) {
+          return { ...item, children: allowedChildren };
+        }
+        return null;
+      }
+      return isAdmin ||
+        userPermissions.includes(item.id as string) ||
+        item.id === 'DASHBOARD'
+        ? item
+        : null;
+    })
+    .filter((item): item is MenuItem => item !== null);
+};
+
+const containsPage = (item: MenuItem, page: Page): boolean => {
+  if (item.id === page) return true;
+  if (item.children) {
+    return item.children.some((child) => containsPage(child, page));
+  }
+  return false;
+};
+
 const TopNavbar: React.FC<TopNavbarProps> = ({
   currentPage,
   setCurrentPage,
@@ -26,46 +62,30 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
   companyLogo,
 }) => {
   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
+  const [openNestedDropdown, setOpenNestedDropdown] = useState<string | null>(null);
   const [isAccountOpen, setIsAccountOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [openMobileGroup, setOpenMobileGroup] = useState<string | null>(null);
+  const [openMobileNestedGroup, setOpenMobileNestedGroup] = useState<string | null>(null);
 
   const navRef = useRef<HTMLDivElement>(null);
   const accountRef = useRef<HTMLDivElement>(null);
 
   const filteredMenuItems = useMemo(() => {
     const isAdmin = userPermissions.includes('ALL');
-
-    return MENU_ITEMS.filter((item) => !item.hidden)
-      .map((item) => {
-        if (item.children) {
-          const visibleChildren = item.children.filter((child) => !child.hidden);
-          const allowedChildren = isAdmin
-            ? visibleChildren
-            : visibleChildren.filter((child) =>
-                userPermissions.includes(child.id as string),
-              );
-
-          if (allowedChildren.length > 0) {
-            return { ...item, children: allowedChildren };
-          }
-          return null;
-        }
-        return isAdmin ||
-          userPermissions.includes(item.id as string) ||
-          item.id === 'DASHBOARD'
-          ? item
-          : null;
-      })
-      .filter((item) => item !== null) as MenuItem[];
+    return filterMenuTree(MENU_ITEMS, userPermissions, isAdmin);
   }, [userPermissions]);
 
   useEffect(() => {
-    const parent = filteredMenuItems.find((item) =>
-      item.children?.some((child) => child.id === currentPage),
+    const parent = filteredMenuItems.find(
+      (item) => item.children && containsPage(item, currentPage),
     );
     if (parent) {
       setOpenMobileGroup(parent.id);
+      const nestedParent = parent.children?.find(
+        (child) => child.children && containsPage(child, currentPage),
+      );
+      setOpenMobileNestedGroup(nestedParent ? nestedParent.id : null);
     }
   }, [currentPage, filteredMenuItems]);
 
@@ -73,6 +93,7 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
     const handleClickOutside = (event: MouseEvent) => {
       if (navRef.current && !navRef.current.contains(event.target as Node)) {
         setOpenDropdown(null);
+        setOpenNestedDropdown(null);
       }
       if (
         accountRef.current &&
@@ -85,6 +106,7 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setOpenDropdown(null);
+        setOpenNestedDropdown(null);
         setIsAccountOpen(false);
         setIsMobileMenuOpen(false);
       }
@@ -101,15 +123,26 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
   const handleNavigate = (page: Page) => {
     setCurrentPage(page);
     setOpenDropdown(null);
+    setOpenNestedDropdown(null);
     setIsAccountOpen(false);
     setIsMobileMenuOpen(false);
   };
 
-  const isGroupActive = (item: MenuItem) => {
-    if (item.children && item.children.length > 0) {
-      return item.children.some((child) => child.id === currentPage);
+  const handleToggleDesktopDropdown = (item: MenuItem) => {
+    if (openDropdown === item.id) {
+      setOpenDropdown(null);
+      setOpenNestedDropdown(null);
+      return;
     }
-    return currentPage === item.id;
+    setOpenDropdown(item.id);
+    const activeNested = item.children?.find(
+      (child) => child.children && containsPage(child, currentPage),
+    );
+    setOpenNestedDropdown(activeNested ? activeNested.id : null);
+  };
+
+  const isGroupActive = (item: MenuItem) => {
+    return containsPage(item, currentPage);
   };
 
   const firstName = (currentUser.name || 'Usuário').split(' ')[0];
@@ -193,9 +226,7 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
                 <div key={item.id} className="relative shrink-0">
                   <button
                     type="button"
-                    onClick={() =>
-                      setOpenDropdown(isOpen ? null : (item.id as string))
-                    }
+                    onClick={() => handleToggleDesktopDropdown(item)}
                     aria-expanded={isOpen}
                     className={`relative flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                       active || isOpen
@@ -216,11 +247,86 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
 
                   {isOpen && (
                     <div
-                      className={`absolute top-full mt-2 min-w-[215px] rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xl py-1.5 z-50 ${
+                      className={`absolute top-full mt-2 min-w-[225px] rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xl py-1.5 z-50 ${
                         alignRight ? 'right-0' : 'left-0'
                       }`}
                     >
                       {item.children!.map((child) => {
+                        const hasNested = !!(child.children && child.children.length > 0);
+                        if (hasNested) {
+                          const nestedActive = containsPage(child, currentPage);
+                          const isNestedOpen = openNestedDropdown === child.id;
+                          return (
+                            <div
+                              key={child.id}
+                              className="mt-1 pt-1 border-t border-gray-100 dark:border-gray-700/80"
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenNestedDropdown(isNestedOpen ? null : child.id)
+                                }
+                                aria-expanded={isNestedOpen}
+                                className={`w-full flex items-center justify-between gap-2 px-3.5 py-2 text-left text-xs font-medium transition-colors ${
+                                  nestedActive
+                                    ? 'text-indigo-700 dark:text-indigo-300 font-semibold bg-indigo-50/60 dark:bg-indigo-900/20'
+                                    : 'text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-700/60'
+                                }`}
+                              >
+                                <span className="flex items-center gap-2.5 min-w-0">
+                                  <child.icon
+                                    className={`w-4 h-4 shrink-0 ${
+                                      nestedActive
+                                        ? 'text-indigo-600 dark:text-indigo-400'
+                                        : 'text-gray-400'
+                                    }`}
+                                  />
+                                  <span className="whitespace-nowrap">
+                                    {child.label}
+                                  </span>
+                                </span>
+                                <ChevronDownIcon
+                                  className={`w-3 h-3 shrink-0 opacity-70 transition-transform duration-150 ${
+                                    isNestedOpen ? 'rotate-180' : ''
+                                  }`}
+                                />
+                              </button>
+                              {isNestedOpen && (
+                                <div className="mt-0.5 py-0.5 space-y-0.5 bg-gray-50/70 dark:bg-gray-900/40">
+                                  {child.children!.map((grandChild) => {
+                                    const grandActive = currentPage === grandChild.id;
+                                    return (
+                                      <button
+                                        key={grandChild.id}
+                                        type="button"
+                                        onClick={() =>
+                                          handleNavigate(grandChild.id as Page)
+                                        }
+                                        className={`w-full flex items-center gap-2.5 pl-8 pr-3.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                                          grandActive
+                                            ? 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 font-semibold'
+                                            : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100/80 dark:hover:bg-gray-700/60'
+                                        }`}
+                                      >
+                                        <grandChild.icon
+                                          className={`w-3.5 h-3.5 shrink-0 ${
+                                            grandActive
+                                              ? 'text-indigo-600 dark:text-indigo-400'
+                                              : 'text-gray-400'
+                                          }`}
+                                        />
+                                        <span className="whitespace-nowrap">
+                                          {grandChild.label}
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
                         const childActive = currentPage === child.id;
                         return (
                           <button
@@ -468,20 +574,72 @@ const TopNavbar: React.FC<TopNavbarProps> = ({
                     </button>
                     {isGroupOpen && (
                       <div className="pl-9 mt-1 space-y-0.5">
-                        {item.children!.map((child) => (
-                          <button
-                            key={child.id}
-                            type="button"
-                            onClick={() => handleNavigate(child.id as Page)}
-                            className={`w-full text-left block py-1.5 px-2.5 rounded-md text-xs font-medium transition-colors ${
-                              currentPage === child.id
-                                ? 'text-indigo-400 bg-gray-800/50'
-                                : 'text-gray-400 hover:text-white'
-                            }`}
-                          >
-                            {child.label}
-                          </button>
-                        ))}
+                        {item.children!.map((child) => {
+                          const hasNested = !!(child.children && child.children.length > 0);
+                          if (hasNested) {
+                            const nestedActive = containsPage(child, currentPage);
+                            const isNestedOpen = openMobileNestedGroup === child.id;
+                            return (
+                              <div key={child.id} className="pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenMobileNestedGroup(
+                                      isNestedOpen ? null : child.id,
+                                    )
+                                  }
+                                  className={`w-full flex items-center justify-between py-1.5 px-2.5 rounded-md text-xs font-medium transition-colors ${
+                                    nestedActive
+                                      ? 'text-white bg-gray-800/60'
+                                      : 'text-gray-300 hover:text-white hover:bg-gray-800/40'
+                                  }`}
+                                >
+                                  <span>{child.label}</span>
+                                  <ChevronDownIcon
+                                    className={`w-3 h-3 transition-transform ${
+                                      isNestedOpen ? 'rotate-180' : ''
+                                    }`}
+                                  />
+                                </button>
+                                {isNestedOpen && (
+                                  <div className="ml-2.5 pl-2.5 mt-0.5 space-y-0.5 border-l border-gray-800">
+                                    {child.children!.map((grandChild) => (
+                                      <button
+                                        key={grandChild.id}
+                                        type="button"
+                                        onClick={() =>
+                                          handleNavigate(grandChild.id as Page)
+                                        }
+                                        className={`w-full text-left block py-1.5 px-2.5 rounded-md text-xs font-medium transition-colors ${
+                                          currentPage === grandChild.id
+                                            ? 'text-indigo-400 bg-gray-800/50'
+                                            : 'text-gray-400 hover:text-white'
+                                        }`}
+                                      >
+                                        {grandChild.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <button
+                              key={child.id}
+                              type="button"
+                              onClick={() => handleNavigate(child.id as Page)}
+                              className={`w-full text-left block py-1.5 px-2.5 rounded-md text-xs font-medium transition-colors ${
+                                currentPage === child.id
+                                  ? 'text-indigo-400 bg-gray-800/50'
+                                  : 'text-gray-400 hover:text-white'
+                              }`}
+                            >
+                              {child.label}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

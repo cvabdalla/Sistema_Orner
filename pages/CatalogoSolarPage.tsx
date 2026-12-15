@@ -178,6 +178,16 @@ const CatalogoSolarPage: React.FC<CatalogoSolarPageProps> = ({
     );
   };
 
+  const handleUpdateCustomEquipment = async (item: OrnerStockItem) => {
+    const saved = await dataProvider.save<OrnerStockItem>('stock_items', item);
+    setStockItems((prev) =>
+      prev.some((x) => x.id === saved.id)
+        ? prev.map((x) => (x.id === saved.id ? saved : x))
+        : [saved, ...prev],
+    );
+    triggerFeedback('Equipamento atualizado com o datasheet');
+  };
+
   if (loading) {
     return (
       <div className="min-h-[320px] flex items-center justify-center text-slate-500 dark:text-slate-400 text-sm gap-2">
@@ -220,6 +230,7 @@ const CatalogoSolarPage: React.FC<CatalogoSolarPageProps> = ({
         onChangePreferences={handleSaveBrandPreferences}
         onSyncNow={handleSyncCatalogNow}
         onAddEquipments={handleAddCustomEquipments}
+        onUpdateEquipment={handleUpdateCustomEquipment}
         onNavigateDimensioning={() => setCurrentPage('ORCAMENTO_SOLAR_V2')}
       />
     </div>

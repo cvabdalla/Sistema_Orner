@@ -1073,6 +1073,7 @@ interface ProposalPreviewViewProps {
   formState: QuoteFormState;
   result: SolarCalculationResult;
   clients?: OrnerClient[];
+  readOnly?: boolean;
   onChange: (updater: (prev: QuoteFormState) => QuoteFormState) => void;
   onOpenPreview?: () => void;
   onNavigateClient?: () => void;
@@ -1082,6 +1083,7 @@ export function ProposalPreviewView({
   formState,
   result,
   clients = [],
+  readOnly = false,
   onChange,
   onOpenPreview,
   onNavigateClient,
@@ -1230,31 +1232,33 @@ export function ProposalPreviewView({
             />
           </div>
 
-          <button
-            type="button"
-            onClick={toggleEditHeader}
-            title={
-              isEditingHeader
-                ? 'Concluir edição dos dados do consultor e validade'
-                : 'Editar dados do consultor e validade'
-            }
-            aria-label={
-              isEditingHeader
-                ? 'Concluir edição dos dados do consultor e validade'
-                : 'Editar dados do consultor e validade'
-            }
-            className={`inline-flex items-center justify-center h-8 w-8 shrink-0 rounded-md border transition-colors ${
-              isEditingHeader
-                ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white'
-                : 'bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            {isEditingHeader ? (
-              <Check className="w-3.5 h-3.5" />
-            ) : (
-              <Pencil className="w-3.5 h-3.5" />
-            )}
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              onClick={toggleEditHeader}
+              title={
+                isEditingHeader
+                  ? 'Concluir edição dos dados do consultor e validade'
+                  : 'Editar dados do consultor e validade'
+              }
+              aria-label={
+                isEditingHeader
+                  ? 'Concluir edição dos dados do consultor e validade'
+                  : 'Editar dados do consultor e validade'
+              }
+              className={`inline-flex items-center justify-center h-8 w-8 shrink-0 rounded-md border transition-colors ${
+                isEditingHeader
+                  ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white'
+                  : 'bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {isEditingHeader ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Pencil className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
 
           <div className="flex items-center gap-1.5 shrink-0">
             {onOpenPreview && (
@@ -1287,40 +1291,43 @@ export function ProposalPreviewView({
             >
               Condições de pagamento a negociar (página 4 — uma opção por linha)
             </label>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleAppendFinancingLine}
-                className="text-[11px] font-medium text-orange-700 dark:text-orange-400 hover:underline"
-              >
-                + Incluir parcela simulada ({formState.financial.financingMonths}× de{' '}
-                {formatBRL(result.financingInstallment, 2)})
-              </button>
-              {currentPaymentConditions !== DEFAULT_PAYMENT_CONDITIONS && (
+            {!readOnly && (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() =>
-                    onChange((prev) => ({
-                      ...prev,
-                      paymentConditions: DEFAULT_PAYMENT_CONDITIONS,
-                    }))
-                  }
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                  onClick={handleAppendFinancingLine}
+                  className="text-[11px] font-medium text-orange-700 dark:text-orange-400 hover:underline"
                 >
-                  <RotateCcw className="w-3 h-3" />
-                  Restaurar padrão
+                  + Incluir parcela simulada ({formState.financial.financingMonths}× de{' '}
+                  {formatBRL(result.financingInstallment, 2)})
                 </button>
-              )}
-            </div>
+                {currentPaymentConditions !== DEFAULT_PAYMENT_CONDITIONS && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange((prev) => ({
+                        ...prev,
+                        paymentConditions: DEFAULT_PAYMENT_CONDITIONS,
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Restaurar padrão
+                  </button>
+                )}
+              </div>
+            )}
           </div>
           <textarea
             id="prop-payment-conditions"
             rows={3}
+            disabled={readOnly}
             value={currentPaymentConditions}
             onChange={(e) =>
               onChange((prev) => ({ ...prev, paymentConditions: e.target.value }))
             }
-            className="w-full p-2.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md"
+            className="w-full p-2.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 disabled:bg-slate-50 dark:disabled:bg-slate-900/60 disabled:text-slate-600 dark:disabled:text-slate-300 rounded-md"
           />
         </div>
       </section>
@@ -1330,8 +1337,9 @@ export function ProposalPreviewView({
         formState={formState}
         result={result}
         clients={clients}
-        onChange={onChange}
-        onNavigateClient={onNavigateClient}
+        readOnly={readOnly}
+        onChange={readOnly ? undefined : onChange}
+        onNavigateClient={readOnly ? undefined : onNavigateClient}
       />
     </div>
   );

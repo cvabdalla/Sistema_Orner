@@ -239,17 +239,84 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({
         }
     };
 
+    const findMenuNode = (items: typeof MENU_ITEMS, id: string): (typeof MENU_ITEMS)[number] | undefined => {
+        for (const item of items) {
+            if (item.id === id) return item;
+            if (item.children) {
+                const found = findMenuNode(item.children, id);
+                if (found) return found;
+            }
+        }
+        return undefined;
+    };
+
+    const collectVisibleDescendantIds = (item: (typeof MENU_ITEMS)[number]): string[] => {
+        if (!item.children) return [];
+        const ids: string[] = [];
+        for (const child of item.children) {
+            if (child.hidden) continue;
+            ids.push(child.id as string);
+            if (child.children) {
+                ids.push(...collectVisibleDescendantIds(child));
+            }
+        }
+        return ids;
+    };
+
+    const collectVisibleLeafIds = (item: (typeof MENU_ITEMS)[number]): string[] => {
+        if (!item.children) return item.hidden ? [] : [item.id as string];
+        const leaves: string[] = [];
+        for (const child of item.children) {
+            if (child.hidden) continue;
+            if (child.children) {
+                leaves.push(...collectVisibleLeafIds(child));
+            } else {
+                leaves.push(child.id as string);
+            }
+        }
+        return leaves;
+    };
+
+    const isMenuNodeChecked = (node: (typeof MENU_ITEMS)[number], perms: string[]): boolean => {
+        if (perms.includes(node.id)) return true;
+        if (node.children) {
+            const leaves = collectVisibleLeafIds(node);
+            return leaves.length > 0 && leaves.every(leafId => perms.includes(leafId));
+        }
+        return false;
+    };
+
+    const findAncestorIds = (items: typeof MENU_ITEMS, targetId: string, ancestors: string[] = []): string[] => {
+        for (const item of items) {
+            if (item.id === targetId) return ancestors;
+            if (item.children) {
+                const found = findAncestorIds(item.children, targetId, [...ancestors, item.id]);
+                if (found.length > 0) return found;
+            }
+        }
+        return [];
+    };
+
     const togglePermission = (id: string) => {
         let perms = [...(profileData.permissions || [])];
-        const isCurrentlyChecked = perms.includes(id);
-        const menuItem = MENU_ITEMS.find(m => m.id === id);
+        const menuItem = findMenuNode(MENU_ITEMS, id);
+        const isCurrentlyChecked = menuItem ? isMenuNodeChecked(menuItem, perms) : perms.includes(id);
+
         if (menuItem && menuItem.children) {
-            const childIds = menuItem.children.filter(c => !c.hidden).map(c => c.id as string);
-            if (isCurrentlyChecked) perms = perms.filter(p => p !== id && !childIds.includes(p));
-            else perms = Array.from(new Set([...perms, id, ...childIds]));
+            const descendantIds = collectVisibleDescendantIds(menuItem);
+            if (isCurrentlyChecked) {
+                const ancestorIds = findAncestorIds(MENU_ITEMS, id);
+                perms = perms.filter(p => p !== id && !descendantIds.includes(p) && !ancestorIds.includes(p));
+            } else {
+                perms = Array.from(new Set([...perms, id, ...descendantIds]));
+            }
         } else {
-            if (isCurrentlyChecked) perms = perms.filter(p => p !== id);
-            else perms.push(id);
+            if (isCurrentlyChecked) {
+                const ancestorIds = findAncestorIds(MENU_ITEMS, id);
+                perms = perms.filter(p => p !== id && !ancestorIds.includes(p));
+            } else {
+                perms.push(id);
+            }
         }
         setProfileData({ ...profileData, permissions: perms });
     };
@@ -590,7 +657,7 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({
                     {MENU_ITEMS.filter(item => !item.hidden).map(item => (
                         <div key={item.id} className="space-y-2">
                             <label className="flex items-center gap-3 p-2.5 hover:bg-white dark:hover:bg-gray-800 rounded-xl cursor-pointer group transition-all">
-                                <input type="checkbox" checked={profileData.permissions?.includes(item.id)} onChange={() => togglePermission(item.id)} className="w-4 h-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
+                                <input type="checkbox" checked={isMenuNodeChecked(item, profileData.permissions || [])} onChange={() => togglePermission(item.id)} className="w-4 h-4 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
                                 <div className="flex items-center gap-2">
                                     <item.icon className="w-4 h-4 text-gray-400 group-hover:text-indigo-600 transition-colors" />
                                     <span className="text-xs font-black text-gray-700 dark:text-gray-200 tracking-tight">{item.label}</span>
@@ -612,10 +679,28 @@ const UsuariosPage: React.FC<UsuariosPageProps> = ({
                             )}
 
                             {item.children?.filter(child => !child.hidden).map(child => (
-                                <label key={child.id} className="flex items-center gap-3 p-2 ml-10 bg-white/50 dark:bg-gray-800/50 rounded-lg cursor-pointer border border-transparent hover:border-indigo-100 group transition-all">
-                                    <input type="checkbox" checked={profileData.permissions?.includes(child.id as string)} onChange={() => togglePermission(child.id as string)} className="w-3.5 h-3.5 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
-                                    <span className="text-[11px] font-bold text-gray-600 dark:text-gray-400">{child.label}</span>
-                                </label>
+                                child.children && child.children.length > 0 ? (
+                                    <div key={child.id} className="space-y-1.5 ml-6">
+                                        <label className="flex items-center gap-3 p-2 bg-white/80 dark:bg-gray-800/80 rounded-lg cursor-pointer border border-gray-100 dark:border-gray-700/70 hover:border-indigo-200 group transition-all">
+                                            <input type="checkbox" checked={isMenuNodeChecked(child, profileData.permissions || [])} onChange={() => togglePermission(child.id as string)} className="w-3.5 h-3.5 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
+                                            <child.icon className="w-3.5 h-3.5 text-gray-400 group-hover:text-indigo-600 transition-colors" />
+                                            <span className="text-[11px] font-black text-gray-700 dark:text-gray-200">{child.label}</span>
+                                        </label>
+                                        <div className="space-y-1.5 ml-6">
+                                            {child.children.filter(grandChild => !grandChild.hidden).map(grandChild => (
+                                                <label key={grandChild.id} className="flex items-center gap-3 p-2 bg-white/50 dark:bg-gray-800/50 rounded-lg cursor-pointer border border-transparent hover:border-indigo-100 group transition-all">
+                                                    <input type="checkbox" checked={profileData.permissions?.includes(grandChild.id as string)} onChange={() => togglePermission(grandChild.id as string)} className="w-3.5 h-3.5 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
+                                                    <span className="text-[11px] font-bold text-gray-600 dark:text-gray-400">{grandChild.label}</span>
+                                                </label>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <label key={child.id} className="flex items-center gap-3 p-2 ml-10 bg-white/50 dark:bg-gray-800/50 rounded-lg cursor-pointer border border-transparent hover:border-indigo-100 group transition-all">
+                                        <input type="checkbox" checked={profileData.permissions?.includes(child.id as string)} onChange={() => togglePermission(child.id as string)} className="w-3.5 h-3.5 text-indigo-600 rounded border-gray-300 focus:ring-indigo-500" />
+                                        <span className="text-[11px] font-bold text-gray-600 dark:text-gray-400">{child.label}</span>
+                                    </label>
+                                )
                             ))}
                         </div>
                     ))}

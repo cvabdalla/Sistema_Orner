@@ -1,17 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowLeft,
   Building2,
+  Check,
   CheckCircle2,
+  ChevronRight,
+  Copy,
+  DollarSign,
   ExternalLink,
   FileText,
   Loader2,
   Mail,
   MapPin,
+  MessageCircle,
   Pencil,
   Phone,
   Plus,
   Search,
+  Sparkles,
+  Sun,
   UserCheck,
   Users,
   X,
@@ -29,7 +37,8 @@ interface ClientesPageProps {
 }
 
 type ClientSource = 'registered' | 'quote_only';
-type SourceFilter = 'all' | 'registered' | 'quote_only';
+type SourceFilter = 'all' | 'registered' | 'quote_only' | 'incomplete';
+type SortOption = 'name' | 'quotes' | 'value';
 type SegmentOption = 'Residencial' | 'Comercial' | 'Industrial' | 'Rural';
 
 interface UnifiedClientRow {
@@ -100,6 +109,15 @@ const EMPTY_FORM: ClientFormState = {
   observations: '',
 };
 
+const AVATAR_TONES = [
+  'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300',
+  'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',
+  'bg-sky-50 text-sky-700 dark:bg-sky-950/70 dark:text-sky-300',
+  'bg-amber-50 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300',
+  'bg-violet-50 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300',
+  'bg-teal-50 text-teal-700 dark:bg-teal-950/70 dark:text-teal-300',
+];
+
 function normalizeText(value?: string): string {
   return String(value || '')
     .trim()
@@ -161,6 +179,64 @@ function formatDateBr(iso?: string): string {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return '—';
   return parsed.toLocaleDateString('pt-BR');
+}
+
+function getInitials(name: string): string {
+  const parts = name
+    .trim()
+    .split(/\s+/)
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) return 'CL';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function getAvatarTone(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) % AVATAR_TONES.length;
+  }
+  return AVATAR_TONES[Math.abs(hash) % AVATAR_TONES.length];
+}
+
+function buildWhatsAppHref(phone?: string): string | null {
+  const digits = onlyDigits(phone);
+  if (digits.length < 10) return null;
+  const full = digits.startsWith('55') && digits.length >= 12 ? digits : `55${digits}`;
+  return `https://wa.me/${full}`;
+}
+
+function getClientCompleteness(row: UnifiedClientRow) {
+  const checks = [
+    { key: 'phone', label: 'Telefone', ok: onlyDigits(row.phone).length >= 10 },
+    { key: 'document', label: 'CPF/CNPJ', ok: onlyDigits(row.document).length >= 11 },
+    { key: 'email', label: 'E-mail', ok: row.email.trim().includes('@') },
+    {
+      key: 'address',
+      label: 'Endereço',
+      ok: Boolean(row.city.trim() && (row.address.trim() || row.cep.trim())),
+    },
+    { key: 'uc', label: 'UC', ok: row.consumer_unit.trim().length > 0 },
+  ];
+  const completed = checks.filter((c) => c.ok).length;
+  const missing = checks.filter((c) => !c.ok).map((c) => c.label);
+  const percent = Math.round((completed / checks.length) * 100);
+  return { completed, total: checks.length, percent, missing };
+}
+
+function getStatusTextClass(status: string): string {
+  switch (status) {
+    case 'Aprovado':
+      return 'text-emerald-700 dark:text-emerald-400';
+    case 'Finalizado':
+      return 'text-violet-700 dark:text-violet-400';
+    case 'Perdido':
+      return 'text-rose-700 dark:text-rose-400';
+    case 'Parado':
+      return 'text-orange-700 dark:text-orange-400';
+    default:
+      return 'text-amber-700 dark:text-amber-400';
+  }
 }
 
 function resolveSegment(raw?: string): SegmentOption {
@@ -269,6 +345,26 @@ function extractClientFromQuote(orc: SavedOrcamento) {
   };
 }
 
+function rowToForm(row: UnifiedClientRow): ClientFormState {
+  return {
+    name: row.name,
+    segment: row.segment,
+    document: formatCpfCnpj(row.document),
+    phone: formatPhone(row.phone),
+    email: row.email,
+    consumer_unit: row.consumer_unit,
+    cep: formatCep(row.cep),
+    address: row.address,
+    address_number: row.address_number,
+    neighborhood: row.neighborhood,
+    complement: row.complement,
+    city: row.city,
+    uf: row.uf,
+    plates_count: row.plates_count > 0 ? String(row.plates_count) : '',
+    observations: row.observations,
+  };
+}
+
 const ClientesPage: React.FC<ClientesPageProps> = ({
   currentUser,
   onEditOrcamento,
@@ -281,23 +377,25 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [segmentFilter, setSegmentFilter] = useState<string>('all');
-  const [toast, setToast] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
+  const [sortBy, setSortBy] = useState<SortOption>('name');
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
 
-  // Modal de cadastro / edição
-  const [isFormOpen, setIsFormOpen] = useState(false);
+  // Modo de edição / criação direto no painel direito
+  const [panelMode, setPanelMode] = useState<'view' | 'edit' | 'create'>('view');
   const [editingRow, setEditingRow] = useState<UnifiedClientRow | null>(null);
   const [form, setForm] = useState<ClientFormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [cepLoading, setCepLoading] = useState(false);
   const lastFetchedCepRef = useRef('');
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
-  // Modal de orçamentos vinculados
-  const [quotesModalRow, setQuotesModalRow] =
-    useState<UnifiedClientRow | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [toast, setToast] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   // Modal de arquivamento
   const [archiveTarget, setArchiveTarget] = useState<UnifiedClientRow | null>(
@@ -410,7 +508,10 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
       }
       if (matchIdx === undefined) {
         const docDigits = onlyDigits(extracted.document);
-        if ((docDigits.length === 11 || docDigits.length === 14) && byDoc.has(docDigits)) {
+        if (
+          (docDigits.length === 11 || docDigits.length === 14) &&
+          byDoc.has(docDigits)
+        ) {
           matchIdx = byDoc.get(docDigits);
         }
       }
@@ -431,7 +532,6 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
         if (!target.latestQuoteDate && qDate) {
           target.latestQuoteDate = qDate;
         }
-        // Preenche campos vazios sem sobrescrever cadastro oficial
         if (!target.phone && extracted.phone) target.phone = extracted.phone;
         if (!target.email && extracted.email) target.email = extracted.email;
         if (!target.document && extracted.document) target.document = extracted.document;
@@ -484,20 +584,23 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
   }, [rawClients, rawQuotes]);
 
   const counts = useMemo(() => {
-    const registered = unifiedClients.filter(
-      (c) => c.source === 'registered',
-    ).length;
-    const quoteOnly = unifiedClients.filter(
-      (c) => c.source === 'quote_only',
-    ).length;
-    const totalQuotes = unifiedClients.reduce(
-      (sum, c) => sum + c.quotes.length,
-      0,
-    );
+    let registered = 0;
+    let quoteOnly = 0;
+    let incomplete = 0;
+    let totalQuotes = 0;
+
+    for (const c of unifiedClients) {
+      if (c.source === 'registered') registered += 1;
+      else quoteOnly += 1;
+      if (getClientCompleteness(c).missing.length > 0) incomplete += 1;
+      totalQuotes += c.quotes.length;
+    }
+
     return {
       total: unifiedClients.length,
       registered,
       quoteOnly,
+      incomplete,
       totalQuotes,
     };
   }, [unifiedClients]);
@@ -506,8 +609,12 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
     const term = normalizeText(searchTerm);
     const digitsTerm = onlyDigits(searchTerm);
 
-    return unifiedClients.filter((c) => {
-      if (sourceFilter !== 'all' && c.source !== sourceFilter) return false;
+    const matched = unifiedClients.filter((c) => {
+      if (sourceFilter === 'registered' && c.source !== 'registered') return false;
+      if (sourceFilter === 'quote_only' && c.source !== 'quote_only') return false;
+      if (sourceFilter === 'incomplete' && getClientCompleteness(c).missing.length === 0) {
+        return false;
+      }
       if (segmentFilter !== 'all' && c.segment !== segmentFilter) return false;
       if (!term) return true;
 
@@ -537,7 +644,98 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
 
       return false;
     });
-  }, [unifiedClients, searchTerm, sourceFilter, segmentFilter]);
+
+    return [...matched].sort((a, b) => {
+      if (sortBy === 'quotes') {
+        if (b.quotes.length !== a.quotes.length) return b.quotes.length - a.quotes.length;
+        return a.name.localeCompare(b.name, 'pt-BR');
+      }
+      if (sortBy === 'value') {
+        if (b.totalQuotedValue !== a.totalQuotedValue) {
+          return b.totalQuotedValue - a.totalQuotedValue;
+        }
+        return a.name.localeCompare(b.name, 'pt-BR');
+      }
+      return a.name.localeCompare(b.name, 'pt-BR');
+    });
+  }, [unifiedClients, searchTerm, sourceFilter, segmentFilter, sortBy]);
+
+  // Mantém sempre um cliente selecionado no desktop quando há itens filtrados
+  useEffect(() => {
+    if (panelMode === 'create') return;
+    if (filteredClients.length === 0) {
+      setSelectedKey(null);
+      return;
+    }
+    const stillVisible =
+      selectedKey && filteredClients.some((c) => c.key === selectedKey);
+    if (!stillVisible) {
+      setSelectedKey(filteredClients[0].key);
+      if (panelMode === 'edit') {
+        setPanelMode('view');
+        setEditingRow(null);
+      }
+    }
+  }, [filteredClients, selectedKey, panelMode]);
+
+  const selectedClient = useMemo(
+    () =>
+      filteredClients.find((c) => c.key === selectedKey) ||
+      unifiedClients.find((c) => c.key === selectedKey) ||
+      null,
+    [filteredClients, unifiedClients, selectedKey],
+  );
+
+  const handleSelectClient = (row: UnifiedClientRow) => {
+    setSelectedKey(row.key);
+    setPanelMode('view');
+    setEditingRow(null);
+    setFormError(null);
+    setMobileDetailOpen(true);
+  };
+
+  const handleStartCreate = () => {
+    setEditingRow(null);
+    setForm(EMPTY_FORM);
+    setFormError(null);
+    lastFetchedCepRef.current = '';
+    setPanelMode('create');
+    setMobileDetailOpen(true);
+    window.setTimeout(() => nameInputRef.current?.focus(), 60);
+  };
+
+  const handleStartEdit = (row: UnifiedClientRow) => {
+    setSelectedKey(row.key);
+    setEditingRow(row);
+    setForm(rowToForm(row));
+    setFormError(null);
+    lastFetchedCepRef.current = onlyDigits(row.cep);
+    setPanelMode('edit');
+    setMobileDetailOpen(true);
+    window.setTimeout(() => nameInputRef.current?.focus(), 60);
+  };
+
+  const handleCancelForm = () => {
+    setFormError(null);
+    setEditingRow(null);
+    setPanelMode('view');
+    if (!selectedClient && filteredClients.length > 0) {
+      setSelectedKey(filteredClients[0].key);
+    }
+  };
+
+  const handleCopyText = async (label: string, text: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(label);
+      window.setTimeout(() => {
+        setCopiedField((curr) => (curr === label ? null : curr));
+      }, 1800);
+    } catch {
+      showToast('error', 'Não foi possível copiar para a área de transferência.');
+    }
+  };
 
   const handleLookupCep = useCallback(async (rawCep: string) => {
     const digits = onlyDigits(rawCep);
@@ -565,38 +763,6 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
     }
   }, []);
 
-  const openNewModal = () => {
-    setEditingRow(null);
-    setForm(EMPTY_FORM);
-    setFormError(null);
-    lastFetchedCepRef.current = '';
-    setIsFormOpen(true);
-  };
-
-  const openEditModal = (row: UnifiedClientRow) => {
-    setEditingRow(row);
-    setForm({
-      name: row.name,
-      segment: row.segment,
-      document: formatCpfCnpj(row.document),
-      phone: formatPhone(row.phone),
-      email: row.email,
-      consumer_unit: row.consumer_unit,
-      cep: formatCep(row.cep),
-      address: row.address,
-      address_number: row.address_number,
-      neighborhood: row.neighborhood,
-      complement: row.complement,
-      city: row.city,
-      uf: row.uf,
-      plates_count: row.plates_count > 0 ? String(row.plates_count) : '',
-      observations: row.observations,
-    });
-    setFormError(null);
-    lastFetchedCepRef.current = onlyDigits(row.cep);
-    setIsFormOpen(true);
-  };
-
   const handleSaveClient = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedName = form.name.trim();
@@ -610,8 +776,14 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
     try {
       const parsedPlates = Math.max(0, parseInt(form.plates_count || '0', 10) || 0);
       const isUpdatingExisting = Boolean(
-        editingRow?.source === 'registered' && editingRow.rawClient,
+        panelMode === 'edit' &&
+          editingRow?.source === 'registered' &&
+          editingRow.rawClient,
       );
+
+      const newId = isUpdatingExisting
+        ? String(editingRow!.rawClient!.id)
+        : `cli-${Date.now()}`;
 
       const recordToSave: LavagemClient = isUpdatingExisting
         ? {
@@ -633,7 +805,7 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
             observations: form.observations.trim(),
           }
         : {
-            id: `cli-${Date.now()}`,
+            id: newId,
             owner_id: currentUser.id,
             name: trimmedName,
             segment: form.segment,
@@ -654,7 +826,8 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
 
       await dataService.save<LavagemClient>('lavagem_clients', recordToSave);
       await loadData();
-      setIsFormOpen(false);
+      setSelectedKey(`reg-${newId}`);
+      setPanelMode('view');
       setEditingRow(null);
       showToast(
         'success',
@@ -684,6 +857,7 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
       await loadData();
       showToast('success', `${archiveTarget.name} foi arquivado.`);
       setArchiveTarget(null);
+      setMobileDetailOpen(false);
     } catch (err) {
       console.error('Erro ao arquivar cliente:', err);
       showToast('error', 'Não foi possível arquivar este cliente.');
@@ -693,18 +867,44 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
   };
 
   const inputClass =
-    'w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 transition-colors';
+    'w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 transition-colors';
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center py-20">
-        <div className="flex items-center gap-2.5 text-sm text-slate-500 dark:text-slate-400">
-          <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
-          <span>Carregando carteira de clientes...</span>
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="space-y-2">
+            <div className="h-6 w-48 rounded-md bg-slate-200/70 dark:bg-gray-800 animate-pulse" />
+            <div className="h-3.5 w-72 rounded-md bg-slate-200/50 dark:bg-gray-800/70 animate-pulse" />
+          </div>
+          <div className="h-9 w-32 rounded-lg bg-slate-200/70 dark:bg-gray-800 animate-pulse" />
+        </div>
+        <div className="bg-white dark:bg-gray-900 border border-slate-200/80 dark:border-gray-800 rounded-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12 min-h-[560px]">
+          <div className="lg:col-span-4 border-r border-slate-200/80 dark:border-gray-800 p-4 space-y-3">
+            <div className="h-9 w-full rounded-lg bg-slate-100 dark:bg-gray-800 animate-pulse" />
+            {Array.from({ length: 7 }).map((_, i) => (
+              <div key={i} className="flex items-center gap-3 py-2">
+                <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-gray-800 animate-pulse shrink-0" />
+                <div className="flex-1 space-y-1.5">
+                  <div className="h-3.5 w-2/3 rounded bg-slate-100 dark:bg-gray-800 animate-pulse" />
+                  <div className="h-3 w-1/2 rounded bg-slate-100/80 dark:bg-gray-800/60 animate-pulse" />
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="hidden lg:flex lg:col-span-8 items-center justify-center p-10">
+            <div className="flex items-center gap-2.5 text-sm text-slate-500 dark:text-slate-400">
+              <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+              <span>Carregando carteira de clientes...</span>
+            </div>
+          </div>
         </div>
       </div>
     );
   }
+
+  const completeness = selectedClient ? getClientCompleteness(selectedClient) : null;
+  const whatsappHref = selectedClient ? buildWhatsAppHref(selectedClient.phone) : null;
 
   return (
     <div className="space-y-4">
@@ -730,124 +930,77 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
         </div>
       )}
 
-      {/* Resumo compacto */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-white dark:bg-gray-800 border border-slate-200/80 dark:border-gray-700 rounded-xl px-4 py-3">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Total na carteira
-          </p>
-          <p className="text-xl font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-            {counts.total}
-          </p>
+      {/* Cabeçalho Executivo Unificado (sem cards soltos) */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
+            Carteira de Clientes
+          </h1>
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            <span>{counts.total} clientes na carteira</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+              {counts.registered} cadastrados
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{counts.totalQuotes} orçamentos vinculados</span>
+          </div>
         </div>
 
-        <div className="bg-white dark:bg-gray-800 border border-slate-200/80 dark:border-gray-700 rounded-xl px-4 py-3">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Cadastrados na base
-          </p>
-          <p className="text-xl font-bold text-emerald-600 dark:text-emerald-400 mt-0.5 tabular-nums">
-            {counts.registered}
-          </p>
-        </div>
-
-        <div className="bg-white dark:bg-gray-800 border border-slate-200/80 dark:border-gray-700 rounded-xl px-4 py-3">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Somente em orçamentos
-          </p>
-          <p className="text-xl font-bold text-indigo-600 dark:text-indigo-400 mt-0.5 tabular-nums">
-            {counts.quoteOnly}
-          </p>
-        </div>
-
-        <div className="bg-white dark:bg-gray-800 border border-slate-200/80 dark:border-gray-700 rounded-xl px-4 py-3">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Orçamentos vinculados
-          </p>
-          <p className="text-xl font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-            {counts.totalQuotes}
-          </p>
-        </div>
+        <button
+          type="button"
+          onClick={handleStartCreate}
+          className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm transition-colors whitespace-nowrap shrink-0"
+        >
+          <Plus className="w-4 h-4" />
+          Novo Cliente
+        </button>
       </div>
 
-      {/* Painel principal */}
-      <div className="bg-white dark:bg-gray-800 border border-slate-200/80 dark:border-gray-700 rounded-xl overflow-hidden">
-        {/* Cabeçalho + Ação primária */}
-        <div className="px-4 py-3.5 border-b border-slate-200/80 dark:border-gray-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">
-              Carteira de Clientes
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Consulte, cadastre e mantenha atualizados os dados de clientes cadastrados e orçados.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={openNewModal}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            Novo Cliente
-          </button>
-        </div>
-
-        {/* Barra de filtros */}
-        <div className="px-4 py-3 border-b border-slate-200/80 dark:border-gray-700 bg-slate-50/60 dark:bg-gray-900/30 flex flex-col lg:flex-row lg:items-center gap-2.5">
-          {/* Filtro segmentado por origem */}
-          <div className="inline-flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-gray-900/70 shrink-0 self-start">
-            {(
-              [
-                { id: 'all', label: `Todos (${counts.total})` },
-                { id: 'registered', label: `Cadastrados (${counts.registered})` },
-                { id: 'quote_only', label: `Orçamentos (${counts.quoteOnly})` },
-              ] as { id: SourceFilter; label: string }[]
-            ).map((tab) => {
-              const active = sourceFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setSourceFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors tabular-nums ${
+      {/* Barra de Filtros em Quadro Próprio */}
+      <div className="bg-white dark:bg-gray-900 border border-slate-200/90 dark:border-gray-800 rounded-2xl shadow-sm px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-gray-800/90 overflow-x-auto max-w-full">
+          {(
+            [
+              { id: 'all', label: 'Todos', count: counts.total },
+              { id: 'registered', label: 'Cadastrados', count: counts.registered },
+              { id: 'quote_only', label: 'Orçamentos', count: counts.quoteOnly },
+              { id: 'incomplete', label: 'Com pendências', count: counts.incomplete },
+            ] as { id: SourceFilter; label: string; count: number }[]
+          ).map((tab) => {
+            const active = sourceFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSourceFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors tabular-nums flex items-center gap-1.5 ${
+                  active
+                    ? 'bg-white dark:bg-gray-900 text-slate-900 dark:text-white shadow-sm font-semibold'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span
+                  className={`text-[11px] ${
                     active
-                      ? 'bg-white dark:bg-gray-800 text-slate-900 dark:text-white shadow-sm font-semibold'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      ? 'text-indigo-600 dark:text-indigo-400 font-semibold'
+                      : 'text-slate-400 dark:text-slate-500'
                   }`}
                 >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Busca rápida */}
-          <div className="relative flex-1 min-w-0">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              placeholder="Buscar por nome, telefone, cidade, CPF/CNPJ, e-mail ou UC..."
-              className="w-full pl-9 pr-8 py-2 text-xs rounded-lg border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
-            />
-            {searchTerm && (
-              <button
-                type="button"
-                onClick={() => setSearchTerm('')}
-                aria-label="Limpar busca"
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-              >
-                <X className="w-3.5 h-3.5" />
+                  {tab.count}
+                </span>
               </button>
-            )}
-          </div>
+            );
+          })}
+        </div>
 
-          {/* Filtro por segmento */}
+        <div className="flex items-center gap-2 shrink-0">
           <select
             value={segmentFilter}
             onChange={(e) => setSegmentFilter(e.target.value)}
             aria-label="Filtrar por segmento"
-            className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-800 text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-500 shrink-0"
+            className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-950/60 text-slate-700 dark:text-slate-200 outline-none focus:bg-white dark:focus:bg-gray-900 focus:border-indigo-500"
           >
             <option value="all">Todos os segmentos</option>
             {VALID_SEGMENTS.map((seg) => (
@@ -856,59 +1009,133 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
               </option>
             ))}
           </select>
-        </div>
 
-        {/* Lista vazia */}
-        {filteredClients.length === 0 ? (
-          <div className="px-6 py-14 text-center space-y-2.5">
-            <Users className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
-            <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-              Nenhum cliente encontrado
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-              {searchTerm || sourceFilter !== 'all' || segmentFilter !== 'all'
-                ? 'Tente ajustar os filtros ou limpar o termo de busca.'
-                : 'Cadastre seu primeiro cliente ou crie um orçamento para começar a montar a carteira.'}
-            </p>
-            {(searchTerm || sourceFilter !== 'all' || segmentFilter !== 'all') && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchTerm('');
-                  setSourceFilter('all');
-                  setSegmentFilter('all');
-                }}
-                className="mt-1 inline-flex items-center px-3 py-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
-              >
-                Limpar filtros
-              </button>
-            )}
+          <select
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as SortOption)}
+            aria-label="Ordenar clientes"
+            className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-gray-700 bg-slate-50/70 dark:bg-gray-950/60 text-slate-700 dark:text-slate-200 outline-none focus:bg-white dark:focus:bg-gray-900 focus:border-indigo-500"
+          >
+            <option value="name">Ordem A–Z</option>
+            <option value="quotes">Mais orçamentos</option>
+            <option value="value">Maior volume orçado</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Corpo Dividido em Dois Quadros Independentes */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:h-[calc(100vh-248px)] lg:min-h-[560px] lg:max-h-[840px]">
+        {/* QUADRO ESQUERDO: Lista Escaneável */}
+        <aside
+          className={`lg:col-span-5 xl:col-span-4 bg-white dark:bg-gray-900 border border-slate-200/90 dark:border-gray-800 rounded-2xl shadow-sm overflow-hidden flex flex-col min-h-0 ${
+            mobileDetailOpen ? 'hidden lg:flex' : 'flex'
+          }`}
+        >
+          {/* Busca fixa no topo da lista */}
+          <div className="p-3.5 border-b border-slate-200/80 dark:border-gray-800 bg-slate-50/80 dark:bg-gray-950/50">
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                placeholder="Buscar nome, cidade, telefone, CPF ou UC..."
+                className="w-full pl-9 pr-8 py-2 text-xs rounded-xl border border-slate-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 transition-colors shadow-2xs"
+              />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  aria-label="Limpar busca"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <div className="mt-2 px-0.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="font-medium">
+                {filteredClients.length}{' '}
+                {filteredClients.length === 1 ? 'cliente' : 'clientes'}
+              </span>
+              {(searchTerm || sourceFilter !== 'all' || segmentFilter !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchTerm('');
+                    setSourceFilter('all');
+                    setSegmentFilter('all');
+                  }}
+                  className="text-indigo-600 dark:text-indigo-400 font-semibold hover:underline"
+                >
+                  Limpar filtros
+                </button>
+              )}
+            </div>
           </div>
-        ) : (
-          <>
-            {/* Tabela desktop de alta densidade */}
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-gray-700 bg-slate-50/40 dark:bg-gray-900/20 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    <th className="py-2.5 px-4">Cliente</th>
-                    <th className="py-2.5 px-3">Contato</th>
-                    <th className="py-2.5 px-3">Localização</th>
-                    <th className="py-2.5 px-3 text-right">Histórico</th>
-                    <th className="py-2.5 px-4 text-right">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-gray-700/70">
-                  {filteredClients.map((row) => (
-                    <tr
-                      key={row.key}
-                      className="hover:bg-slate-50/80 dark:hover:bg-gray-700/30 transition-colors"
+
+          {/* Itens da lista */}
+          <div className="flex-1 overflow-y-auto p-2 space-y-1 custom-scrollbar">
+            {filteredClients.length === 0 ? (
+              <div className="px-6 py-16 text-center space-y-2.5">
+                <Users className="w-9 h-9 text-slate-300 dark:text-gray-700 mx-auto" />
+                <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                  Nenhum cliente encontrado
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Ajuste a busca ou cadastre um novo cliente.
+                </p>
+              </div>
+            ) : (
+              filteredClients.map((row) => {
+                const isSelected =
+                  panelMode !== 'create' && selectedKey === row.key;
+                const rowComp = getClientCompleteness(row);
+                const locationLabel = row.city
+                  ? `${row.city}${row.uf ? `/${row.uf}` : ''}`
+                  : '';
+
+                return (
+                  <button
+                    key={row.key}
+                    type="button"
+                    onClick={() => handleSelectClient(row)}
+                    className={`group w-full text-left px-3 py-2.5 rounded-xl flex items-center gap-3 transition-all border ${
+                      isSelected
+                        ? 'bg-indigo-50/90 dark:bg-indigo-950/50 border-indigo-200 dark:border-indigo-800/80 shadow-2xs'
+                        : 'bg-transparent border-transparent hover:bg-slate-50 dark:hover:bg-gray-800/60 hover:border-slate-200/70 dark:hover:border-gray-700/60'
+                    }`}
+                  >
+                    {/* Avatar de iniciais */}
+                    <div
+                      className={`w-9 h-9 rounded-xl flex items-center justify-center text-xs font-bold shrink-0 tracking-tight ${getAvatarTone(
+                        row.name,
+                      )}`}
                     >
-                      <td className="py-2.5 px-4 align-top">
-                        <div className="font-semibold text-xs text-slate-900 dark:text-white leading-snug">
+                      {getInitials(row.name)}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`text-[13px] font-semibold truncate ${
+                            isSelected
+                              ? 'text-indigo-950 dark:text-white'
+                              : 'text-slate-900 dark:text-slate-100'
+                          }`}
+                        >
                           {row.name}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        </span>
+                        {row.quotes.length > 0 && (
+                          <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 tabular-nums shrink-0">
+                            {row.quotes.length}{' '}
+                            {row.quotes.length === 1 ? 'orç.' : 'orçs.'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-0.5 flex items-center justify-between gap-2">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate flex items-center gap-1.5">
                           <span
                             className={
                               row.source === 'registered'
@@ -918,587 +1145,952 @@ const ClientesPage: React.FC<ClientesPageProps> = ({
                           >
                             {row.source === 'registered'
                               ? 'Cadastrado'
-                              : 'Somente orçamento'}
+                              : 'Orçamento'}
                           </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{row.segment}</span>
-                          {row.document && (
+                          {locationLabel && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">
-                                {formatCpfCnpj(row.document)}
-                              </span>
+                              <span className="truncate">{locationLabel}</span>
                             </>
                           )}
-                          {row.consumer_unit && (
+                          {!locationLabel && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="tabular-nums">
-                                UC {row.consumer_unit}
-                              </span>
+                              <span>{row.segment}</span>
                             </>
                           )}
                         </div>
-                      </td>
 
-                      <td className="py-2.5 px-3 align-top text-xs text-slate-700 dark:text-slate-300">
-                        <div className="tabular-nums">
-                          {row.phone ? formatPhone(row.phone) : '—'}
-                        </div>
-                        {row.email && (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[200px]">
-                            {row.email}
-                          </div>
-                        )}
-                      </td>
+                        {rowComp.missing.length > 0 && row.source === 'quote_only' ? (
+                          <span className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold shrink-0">
+                            Completar
+                          </span>
+                        ) : row.plates_count > 0 ? (
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                            {row.plates_count} pl.
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
 
-                      <td className="py-2.5 px-3 align-top text-xs text-slate-700 dark:text-slate-300">
-                        <div>
-                          {row.city
-                            ? `${row.city}${row.uf ? `/${row.uf}` : ''}`
-                            : '—'}
-                        </div>
-                        {(row.address || row.neighborhood) && (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
-                            {[
-                              row.address,
-                              row.address_number,
-                              row.neighborhood,
-                            ]
-                              .filter(Boolean)
-                              .join(', ')}
-                          </div>
-                        )}
-                      </td>
+                    <ChevronRight
+                      className={`w-4 h-4 shrink-0 transition-opacity ${
+                        isSelected
+                          ? 'text-indigo-600 dark:text-indigo-400 opacity-100'
+                          : 'text-slate-300 dark:text-gray-600 opacity-0 group-hover:opacity-100'
+                      }`}
+                    />
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </aside>
 
-                      <td className="py-2.5 px-3 align-top text-right tabular-nums">
-                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                          {row.quotes.length}{' '}
-                          {row.quotes.length === 1 ? 'orçamento' : 'orçamentos'}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          {row.plates_count > 0
-                            ? `${row.plates_count} ${row.plates_count === 1 ? 'placa' : 'placas'}`
-                            : row.totalQuotedValue > 0
-                              ? formatCurrency(row.totalQuotedValue)
-                              : '—'}
-                        </div>
-                      </td>
-
-                      <td className="py-2.5 px-4 align-top text-right">
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          {row.quotes.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setQuotesModalRow(row)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-gray-700 transition-colors whitespace-nowrap"
-                              title="Ver orçamentos vinculados"
-                            >
-                              <FileText className="w-3.5 h-3.5" />
-                              Orçamentos
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(row)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50/80 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors whitespace-nowrap"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            {row.source === 'registered'
-                              ? 'Editar'
-                              : 'Completar cadastro'}
-                          </button>
-                          {row.source === 'registered' && (
-                            <button
-                              type="button"
-                              onClick={() => setArchiveTarget(row)}
-                              className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors"
-                              title="Arquivar cliente"
-                            >
-                              <Archive className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Cards mobile */}
-            <div className="md:hidden divide-y divide-slate-100 dark:divide-gray-700">
-              {filteredClients.map((row) => (
-                <div key={row.key} className="p-4 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
+        {/* QUADRO DIREITO: Ficha 360° ou Formulário Inline */}
+        <section
+          className={`lg:col-span-7 xl:col-span-8 bg-white dark:bg-gray-900 border border-slate-200/90 dark:border-gray-800 rounded-2xl shadow-sm overflow-hidden flex flex-col min-h-0 ${
+            mobileDetailOpen ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+            {panelMode === 'create' || panelMode === 'edit' ? (
+              /* MODO FORMULÁRIO INLINE (Criar ou Editar sem sair da tela) */
+              <form
+                onSubmit={handleSaveClient}
+                className="flex flex-col h-full min-h-0"
+              >
+                {/* Cabeçalho do Formulário */}
+                <div className="px-6 py-4 border-b border-slate-200/80 dark:border-gray-800 bg-slate-50/70 dark:bg-gray-950/50 flex items-center justify-between gap-3 shrink-0">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <button
+                      type="button"
+                      onClick={handleCancelForm}
+                      className="p-1.5 -ml-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-gray-800 transition-colors"
+                      title="Voltar para visualização"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                    </button>
                     <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                        {row.name}
-                      </p>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        <span
-                          className={
-                            row.source === 'registered'
-                              ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                              : 'text-indigo-600 dark:text-indigo-400 font-medium'
-                          }
-                        >
-                          {row.source === 'registered'
-                            ? 'Cadastrado'
-                            : 'Somente orçamento'}
-                        </span>
-                        {' · '}
-                        {row.segment}
-                        {row.quotes.length > 0
-                          ? ` · ${row.quotes.length} ${row.quotes.length === 1 ? 'orçamento' : 'orçamentos'}`
-                          : ''}
+                      <h2 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                        {panelMode === 'create'
+                          ? 'Novo Cliente'
+                          : editingRow?.source === 'quote_only'
+                            ? 'Completar Cadastro do Cliente'
+                            : 'Editar Cadastro'}
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {panelMode === 'create'
+                          ? 'Adicione um novo cliente à base comercial.'
+                          : editingRow?.name}
                       </p>
                     </div>
                   </div>
 
-                  <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1">
-                    {row.phone && (
-                      <div className="flex items-center gap-1.5 tabular-nums">
-                        <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <span>{formatPhone(row.phone)}</span>
-                      </div>
-                    )}
-                    {row.email && (
-                      <div className="flex items-center gap-1.5">
-                        <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <span className="truncate">{row.email}</span>
-                      </div>
-                    )}
-                    {(row.city || row.address) && (
-                      <div className="flex items-center gap-1.5">
-                        <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <span className="truncate">
-                          {[row.address, row.address_number, row.city, row.uf]
-                            .filter(Boolean)
-                            .join(', ')}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2 pt-1">
+                  <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => openEditModal(row)}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40"
+                      disabled={saving}
+                      onClick={handleCancelForm}
+                      className="px-3.5 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-700 hover:bg-slate-50 dark:hover:bg-gray-800 transition-colors"
                     >
-                      <Pencil className="w-3.5 h-3.5" />
-                      {row.source === 'registered'
-                        ? 'Editar dados'
-                        : 'Completar cadastro'}
+                      Cancelar
                     </button>
-                    {row.quotes.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setQuotesModalRow(row)}
-                        className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-gray-700"
-                      >
-                        <FileText className="w-3.5 h-3.5" />
-                        Orçamentos ({row.quotes.length})
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="px-4 py-2.5 border-t border-slate-200/80 dark:border-gray-700 bg-slate-50/50 dark:bg-gray-900/20 text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between tabular-nums">
-              <span>
-                Exibindo {filteredClients.length} de {unifiedClients.length}{' '}
-                {unifiedClients.length === 1 ? 'cliente' : 'clientes'}
-              </span>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* Modal de Cadastro / Edição de Cliente */}
-      {isFormOpen && (
-        <Modal
-          title={
-            editingRow
-              ? editingRow.source === 'registered'
-                ? 'Editar Cliente'
-                : 'Completar Cadastro do Cliente'
-              : 'Novo Cliente'
-          }
-          onClose={() => !saving && setIsFormOpen(false)}
-          maxWidth="max-w-2xl"
-        >
-          <form onSubmit={handleSaveClient} className="space-y-4">
-            {editingRow?.source === 'quote_only' && (
-              <div className="rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-3.5 py-2.5 text-xs text-indigo-900 dark:text-indigo-200 flex items-start gap-2">
-                <UserCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
-                <span>
-                  Estes dados vieram de um orçamento salvo. Ao salvar, este cliente
-                  passará a fazer parte da base oficial cadastrada.
-                </span>
-              </div>
-            )}
-
-            {formError && (
-              <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3.5 py-2 text-xs font-medium text-red-700 dark:text-red-300">
-                {formError}
-              </div>
-            )}
-
-            {/* Grupo 1: Identificação e Contato */}
-            <div className="space-y-3">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 border-b border-slate-100 dark:border-slate-700 pb-1.5">
-                <Building2 className="w-3.5 h-3.5 text-slate-400" />
-                <span>Dados cadastrais e contato</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <div className="sm:col-span-8">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Nome completo / Razão social *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
-                    placeholder="Ex.: Luiz Fernando da Silva"
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Segmento
-                  </label>
-                  <select
-                    value={form.segment}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        segment: resolveSegment(e.target.value),
-                      })
-                    }
-                    className={inputClass}
-                  >
-                    {VALID_SEGMENTS.map((seg) => (
-                      <option key={seg} value={seg}>
-                        {seg}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    CPF / CNPJ
-                  </label>
-                  <input
-                    type="text"
-                    value={form.document}
-                    onChange={(e) =>
-                      setForm({ ...form, document: formatCpfCnpj(e.target.value) })
-                    }
-                    placeholder="000.000.000-00"
-                    className={`${inputClass} tabular-nums`}
-                  />
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Telefone / WhatsApp
-                  </label>
-                  <input
-                    type="text"
-                    value={form.phone}
-                    onChange={(e) =>
-                      setForm({ ...form, phone: formatPhone(e.target.value) })
-                    }
-                    placeholder="(19) 99999-9999"
-                    className={`${inputClass} tabular-nums`}
-                  />
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Unidade Consumidora (UC)
-                  </label>
-                  <input
-                    type="text"
-                    value={form.consumer_unit}
-                    onChange={(e) =>
-                      setForm({ ...form, consumer_unit: e.target.value })
-                    }
-                    placeholder="Nº da UC"
-                    className={`${inputClass} tabular-nums`}
-                  />
-                </div>
-
-                <div className="sm:col-span-8">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    E-mail
-                  </label>
-                  <input
-                    type="email"
-                    value={form.email}
-                    onChange={(e) => setForm({ ...form, email: e.target.value })}
-                    placeholder="cliente@email.com"
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Qtd. de placas
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={form.plates_count}
-                    onChange={(e) =>
-                      setForm({ ...form, plates_count: e.target.value })
-                    }
-                    placeholder="0"
-                    className={`${inputClass} tabular-nums`}
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* Grupo 2: Endereço */}
-            <div className="space-y-3 pt-1">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 border-b border-slate-100 dark:border-slate-700 pb-1.5">
-                <MapPin className="w-3.5 h-3.5 text-slate-400" />
-                <span>Endereço</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    CEP
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={form.cep}
-                      onChange={(e) => {
-                        const formatted = formatCep(e.target.value);
-                        setForm({ ...form, cep: formatted });
-                        const digits = onlyDigits(formatted);
-                        if (
-                          digits.length === 8 &&
-                          digits !== lastFetchedCepRef.current
-                        ) {
-                          void handleLookupCep(digits);
-                        }
-                      }}
-                      placeholder="00000-000"
-                      className={`${inputClass} tabular-nums`}
-                    />
                     <button
-                      type="button"
-                      disabled={cepLoading || onlyDigits(form.cep).length !== 8}
-                      onClick={() => void handleLookupCep(form.cep)}
-                      className="px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 shrink-0"
-                      title="Consultar endereço pelo CEP"
+                      type="submit"
+                      disabled={saving}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 transition-colors whitespace-nowrap shadow-xs"
                     >
-                      {cepLoading ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Search className="w-3.5 h-3.5" />
-                      )}
+                      {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      {saving ? 'Salvando...' : 'Salvar cadastro'}
                     </button>
                   </div>
                 </div>
 
-                <div className="sm:col-span-6">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Endereço (Rua / Av.)
-                  </label>
-                  <input
-                    type="text"
-                    value={form.address}
-                    onChange={(e) =>
-                      setForm({ ...form, address: e.target.value })
-                    }
-                    placeholder="Rua, Avenida..."
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Número
-                  </label>
-                  <input
-                    type="text"
-                    value={form.address_number}
-                    onChange={(e) =>
-                      setForm({ ...form, address_number: e.target.value })
-                    }
-                    placeholder="Nº"
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-4">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Bairro
-                  </label>
-                  <input
-                    type="text"
-                    value={form.neighborhood}
-                    onChange={(e) =>
-                      setForm({ ...form, neighborhood: e.target.value })
-                    }
-                    placeholder="Bairro"
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-3">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Complemento
-                  </label>
-                  <input
-                    type="text"
-                    value={form.complement}
-                    onChange={(e) =>
-                      setForm({ ...form, complement: e.target.value })
-                    }
-                    placeholder="Apto, bloco..."
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-3">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Cidade
-                  </label>
-                  <input
-                    type="text"
-                    value={form.city}
-                    onChange={(e) => setForm({ ...form, city: e.target.value })}
-                    placeholder="Cidade"
-                    className={inputClass}
-                  />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    UF
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={2}
-                    value={form.uf}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        uf: e.target.value.toUpperCase().slice(0, 2),
-                      })
-                    }
-                    placeholder="SP"
-                    className={inputClass}
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  Observações
-                </label>
-                <textarea
-                  rows={2}
-                  value={form.observations}
-                  onChange={(e) =>
-                    setForm({ ...form, observations: e.target.value })
-                  }
-                  placeholder="Informações adicionais, referência de acesso, preferências de contato..."
-                  className={inputClass}
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-700">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => setIsFormOpen(false)}
-                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 transition-colors"
-              >
-                {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                {saving ? 'Salvando...' : 'Salvar cliente'}
-              </button>
-            </div>
-          </form>
-        </Modal>
-      )}
-
-      {/* Modal de Orçamentos Vinculados */}
-      {quotesModalRow && (
-        <Modal
-          title={`Orçamentos · ${quotesModalRow.name}`}
-          onClose={() => setQuotesModalRow(null)}
-          maxWidth="max-w-xl"
-        >
-          <div className="space-y-2.5">
-            {quotesModalRow.quotes.map((orc) => {
-              const price = getQuotePrice(orc);
-              const plates = getQuotePlates(orc);
-              const date = getQuoteDate(orc);
-              const status = orc.status || 'Em Aberto';
-              const isReadOnly = status === 'Aprovado' || status === 'Finalizado';
-
-              return (
-                <div
-                  key={String(orc.id)}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/40"
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2 tabular-nums">
-                      <span>{orc.code || `#${orc.id}`}</span>
-                      <span className="text-slate-300 dark:text-slate-600">·</span>
-                      <span className="text-indigo-600 dark:text-indigo-400">
-                        {status}
+                {/* Campos do Formulário */}
+                <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5 bg-slate-50/40 dark:bg-gray-950/20 custom-scrollbar">
+                  {editingRow?.source === 'quote_only' && (
+                    <div className="rounded-xl border border-indigo-200/80 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 px-4 py-3 text-xs text-indigo-900 dark:text-indigo-200 flex items-start gap-2.5">
+                      <UserCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                      <span>
+                        Estes dados vieram de um orçamento salvo. Ao salvar, o
+                        cliente entra para a base oficial cadastrada com todas as
+                        informações atualizadas.
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                      {formatDateBr(date)}
-                      {plates > 0 ? ` · ${plates} módulos` : ''}
-                      {price > 0 ? ` · ${formatCurrency(price)}` : ''}
+                  )}
+
+                  {formError && (
+                    <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-2.5 text-xs font-medium text-red-700 dark:text-red-300">
+                      {formError}
+                    </div>
+                  )}
+
+                  {/* Quadro 1: Identificação e Contato */}
+                  <div className="bg-white dark:bg-gray-900 border border-slate-200/80 dark:border-gray-800 rounded-xl p-4 space-y-3.5 shadow-2xs">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white pb-2.5 border-b border-slate-100 dark:border-gray-800">
+                      <span className="w-6 h-6 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                        <Building2 className="w-3.5 h-3.5" />
+                      </span>
+                      <span>Identificação e contato</span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                      <div className="sm:col-span-8">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Nome completo / Razão social *
+                        </label>
+                        <input
+                          ref={nameInputRef}
+                          type="text"
+                          required
+                          value={form.name}
+                          onChange={(e) =>
+                            setForm({ ...form, name: e.target.value })
+                          }
+                          placeholder="Ex.: Luiz Fernando da Silva"
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Segmento
+                        </label>
+                        <select
+                          value={form.segment}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              segment: resolveSegment(e.target.value),
+                            })
+                          }
+                          className={inputClass}
+                        >
+                          {VALID_SEGMENTS.map((seg) => (
+                            <option key={seg} value={seg}>
+                              {seg}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Telefone / WhatsApp
+                        </label>
+                        <input
+                          type="text"
+                          value={form.phone}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              phone: formatPhone(e.target.value),
+                            })
+                          }
+                          placeholder="(19) 99999-9999"
+                          className={`${inputClass} tabular-nums`}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          CPF / CNPJ
+                        </label>
+                        <input
+                          type="text"
+                          value={form.document}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              document: formatCpfCnpj(e.target.value),
+                            })
+                          }
+                          placeholder="000.000.000-00"
+                          className={`${inputClass} tabular-nums`}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Unidade Consumidora (UC)
+                        </label>
+                        <input
+                          type="text"
+                          value={form.consumer_unit}
+                          onChange={(e) =>
+                            setForm({ ...form, consumer_unit: e.target.value })
+                          }
+                          placeholder="Nº da UC"
+                          className={`${inputClass} tabular-nums`}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-8">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          E-mail
+                        </label>
+                        <input
+                          type="email"
+                          value={form.email}
+                          onChange={(e) =>
+                            setForm({ ...form, email: e.target.value })
+                          }
+                          placeholder="cliente@email.com"
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Qtd. de placas
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={form.plates_count}
+                          onChange={(e) =>
+                            setForm({ ...form, plates_count: e.target.value })
+                          }
+                          placeholder="0"
+                          className={`${inputClass} tabular-nums`}
+                        />
+                      </div>
                     </div>
                   </div>
+
+                  {/* Quadro 2: Endereço */}
+                  <div className="bg-white dark:bg-gray-900 border border-slate-200/80 dark:border-gray-800 rounded-xl p-4 space-y-3.5 shadow-2xs">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white pb-2.5 border-b border-slate-100 dark:border-gray-800">
+                      <span className="w-6 h-6 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                        <MapPin className="w-3.5 h-3.5" />
+                      </span>
+                      <span>Endereço da instalação</span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5">
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          CEP
+                        </label>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={form.cep}
+                            onChange={(e) => {
+                              const formatted = formatCep(e.target.value);
+                              setForm({ ...form, cep: formatted });
+                              const digits = onlyDigits(formatted);
+                              if (
+                                digits.length === 8 &&
+                                digits !== lastFetchedCepRef.current
+                              ) {
+                                void handleLookupCep(digits);
+                              }
+                            }}
+                            placeholder="00000-000"
+                            className={`${inputClass} tabular-nums`}
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              cepLoading || onlyDigits(form.cep).length !== 8
+                            }
+                            onClick={() => void handleLookupCep(form.cep)}
+                            className="px-2.5 py-2 rounded-lg border border-slate-200 dark:border-gray-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-gray-800 disabled:opacity-50 shrink-0"
+                            title="Consultar endereço pelo CEP"
+                          >
+                            {cepLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Search className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="sm:col-span-6">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Endereço (Rua / Av.)
+                        </label>
+                        <input
+                          type="text"
+                          value={form.address}
+                          onChange={(e) =>
+                            setForm({ ...form, address: e.target.value })
+                          }
+                          placeholder="Rua, Avenida..."
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Número
+                        </label>
+                        <input
+                          type="text"
+                          value={form.address_number}
+                          onChange={(e) =>
+                            setForm({ ...form, address_number: e.target.value })
+                          }
+                          placeholder="Nº"
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Bairro
+                        </label>
+                        <input
+                          type="text"
+                          value={form.neighborhood}
+                          onChange={(e) =>
+                            setForm({ ...form, neighborhood: e.target.value })
+                          }
+                          placeholder="Bairro"
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Complemento
+                        </label>
+                        <input
+                          type="text"
+                          value={form.complement}
+                          onChange={(e) =>
+                            setForm({ ...form, complement: e.target.value })
+                          }
+                          placeholder="Apto, bloco..."
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          Cidade
+                        </label>
+                        <input
+                          type="text"
+                          value={form.city}
+                          onChange={(e) =>
+                            setForm({ ...form, city: e.target.value })
+                          }
+                          placeholder="Cidade"
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                          UF
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={2}
+                          value={form.uf}
+                          onChange={(e) =>
+                            setForm({
+                              ...form,
+                              uf: e.target.value.toUpperCase().slice(0, 2),
+                            })
+                          }
+                          placeholder="SP"
+                          className={inputClass}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Observações
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={form.observations}
+                        onChange={(e) =>
+                          setForm({ ...form, observations: e.target.value })
+                        }
+                        placeholder="Referências de acesso, preferências de horário, histórico comercial..."
+                        className={inputClass}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </form>
+            ) : !selectedClient ? (
+              /* ESTADO VAZIO DO PAINEL DIREITO */
+              <div className="flex-1 flex flex-col items-center justify-center p-10 text-center space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-gray-800 flex items-center justify-center text-slate-400">
+                  <Users className="w-6 h-6" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
+                    Selecione um cliente na lista
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs">
+                    Consulte dados completos, atualize informações e acesse os
+                    orçamentos vinculados em um só lugar.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStartCreate}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors"
+                >
+                  <Plus className="w-4 h-4" />
+                  Cadastrar novo cliente
+                </button>
+              </div>
+            ) : (
+              /* MODO FICHA 360° DO CLIENTE SELECIONADO */
+              <div className="flex flex-col h-full min-h-0">
+                {/* Cabeçalho da Ficha com faixa suave de destaque */}
+                <div className="px-6 py-5 border-b border-slate-200/80 dark:border-gray-800 bg-gradient-to-r from-slate-50/90 via-white to-indigo-50/40 dark:from-gray-950/80 dark:via-gray-900 dark:to-indigo-950/20 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      setQuotesModalRow(null);
-                      if (isReadOnly) {
-                        onConsultOrcamento(orc);
-                      } else {
-                        onEditOrcamento(orc);
-                      }
-                    }}
-                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 whitespace-nowrap shrink-0"
+                    onClick={() => setMobileDetailOpen(false)}
+                    className="lg:hidden inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 mb-3"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    {isReadOnly ? 'Consultar' : 'Abrir orçamento'}
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Voltar para a lista
                   </button>
+
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                    <div className="flex items-start gap-3.5 min-w-0">
+                      <div
+                        className={`w-12 h-12 rounded-2xl flex items-center justify-center text-base font-bold shrink-0 tracking-tight shadow-2xs ring-1 ring-black/5 dark:ring-white/10 ${getAvatarTone(
+                          selectedClient.name,
+                        )}`}
+                      >
+                        {getInitials(selectedClient.name)}
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="text-lg font-bold text-slate-900 dark:text-white leading-snug truncate">
+                          {selectedClient.name}
+                        </h2>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          <span
+                            className={
+                              selectedClient.source === 'registered'
+                                ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                                : 'text-indigo-600 dark:text-indigo-400 font-semibold'
+                            }
+                          >
+                            {selectedClient.source === 'registered'
+                              ? 'Cadastrado na base'
+                              : 'Somente em orçamentos'}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{selectedClient.segment}</span>
+                          {selectedClient.city && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {selectedClient.city}
+                                {selectedClient.uf ? `/${selectedClient.uf}` : ''}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Ações rápidas do cliente */}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {whatsappHref && (
+                        <a
+                          href={whatsappHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/60 text-xs font-semibold transition-colors whitespace-nowrap"
+                          title="Abrir conversa no WhatsApp"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          WhatsApp
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleStartEdit(selectedClient)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 dark:hover:bg-indigo-700 text-white text-xs font-semibold transition-colors whitespace-nowrap shadow-xs"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                        {selectedClient.source === 'registered'
+                          ? 'Editar'
+                          : 'Completar cadastro'}
+                      </button>
+                      {selectedClient.source === 'registered' && (
+                        <button
+                          type="button"
+                          onClick={() => setArchiveTarget(selectedClient)}
+                          className="p-2 rounded-lg bg-white dark:bg-gray-900 border border-slate-200 dark:border-gray-700 text-slate-400 hover:text-red-600 hover:border-red-200 hover:bg-red-50/70 dark:hover:bg-red-950/30 transition-colors"
+                          title="Arquivar cliente"
+                        >
+                          <Archive className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        </Modal>
-      )}
+
+                {/* Conteúdo rolável da Ficha 360° com quadros bem destacados */}
+                <div className="flex-1 overflow-y-auto p-5 space-y-4 bg-slate-50/60 dark:bg-gray-950/30 custom-scrollbar">
+                  {/* Quadro de Completude / Promoção */}
+                  {completeness &&
+                    (completeness.missing.length > 0 ||
+                      selectedClient.source === 'quote_only') && (
+                      <div className="rounded-xl bg-white dark:bg-gray-900 border border-indigo-200/70 dark:border-indigo-900/50 px-4 py-3.5 space-y-2.5 shadow-2xs">
+                        <div className="flex items-center justify-between gap-3 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-6 h-6 rounded-lg bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                              <Sparkles className="w-3.5 h-3.5" />
+                            </span>
+                            <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                              {selectedClient.source === 'quote_only'
+                                ? 'Cliente vindo de orçamento — pronto para efetivar na base'
+                                : `Cadastro ${completeness.percent}% preenchido`}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleStartEdit(selectedClient)}
+                            className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap shrink-0"
+                          >
+                            Atualizar agora →
+                          </button>
+                        </div>
+
+                        <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-gray-800 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              completeness.percent < 50
+                                ? 'bg-amber-500'
+                                : completeness.percent < 100
+                                  ? 'bg-indigo-600 dark:bg-indigo-500'
+                                  : 'bg-emerald-500'
+                            }`}
+                            style={{ width: `${Math.max(8, completeness.percent)}%` }}
+                          />
+                        </div>
+
+                        {completeness.missing.length > 0 && (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Pendente:{' '}
+                            <span className="text-slate-800 dark:text-slate-200 font-medium">
+                              {completeness.missing.join(', ')}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                  {/* Quadros de Indicadores Principais */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl px-4 py-3.5 shadow-2xs flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Orçamentos
+                        </p>
+                        <p className="mt-1 text-xl font-bold text-slate-900 dark:text-white tabular-nums leading-none">
+                          {selectedClient.quotes.length}
+                        </p>
+                      </div>
+                      <span className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                        <FileText className="w-4 h-4" />
+                      </span>
+                    </div>
+
+                    <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl px-4 py-3.5 shadow-2xs flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Volume orçado
+                        </p>
+                        <p className="mt-1 text-lg font-bold text-slate-900 dark:text-white tabular-nums leading-none truncate">
+                          {selectedClient.totalQuotedValue > 0
+                            ? formatCurrency(selectedClient.totalQuotedValue)
+                            : 'R$ 0,00'}
+                        </p>
+                      </div>
+                      <span className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                        <DollarSign className="w-4 h-4" />
+                      </span>
+                    </div>
+
+                    <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl px-4 py-3.5 shadow-2xs flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          Módulos / Placas
+                        </p>
+                        <p className="mt-1 text-xl font-bold text-slate-900 dark:text-white tabular-nums leading-none">
+                          {selectedClient.plates_count > 0
+                            ? `${selectedClient.plates_count} un.`
+                            : '—'}
+                        </p>
+                      </div>
+                      <span className="w-9 h-9 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                        <Sun className="w-4 h-4" />
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Dois Quadros Destacados: Contato & Endereço */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {/* Quadro: Contato e Identificação */}
+                    <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl p-4 shadow-2xs">
+                      <div className="flex items-center gap-2 pb-3 mb-3 border-b border-slate-100 dark:border-gray-800">
+                        <span className="w-6 h-6 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                          <Building2 className="w-3.5 h-3.5" />
+                        </span>
+                        <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                          Contato e identificação
+                        </h3>
+                      </div>
+
+                      <dl className="divide-y divide-slate-100 dark:divide-gray-800/80 text-xs">
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+                          <dt className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5 shrink-0">
+                            <Phone className="w-3.5 h-3.5 text-slate-400" />
+                            Telefone
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100 tabular-nums flex items-center gap-1.5">
+                            {selectedClient.phone ? (
+                              <>
+                                <span>{formatPhone(selectedClient.phone)}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyText(
+                                      'phone',
+                                      formatPhone(selectedClient.phone),
+                                    )
+                                  }
+                                  className="text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400"
+                                  title="Copiar telefone"
+                                >
+                                  {copiedField === 'phone' ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informado
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+                          <dt className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5 shrink-0">
+                            <Mail className="w-3.5 h-3.5 text-slate-400" />
+                            E-mail
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100 min-w-0 truncate flex items-center gap-1.5">
+                            {selectedClient.email ? (
+                              <>
+                                <a
+                                  href={`mailto:${selectedClient.email}`}
+                                  className="truncate hover:text-indigo-600 dark:hover:text-indigo-400"
+                                >
+                                  {selectedClient.email}
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleCopyText(
+                                      'email',
+                                      selectedClient.email,
+                                    )
+                                  }
+                                  className="text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 shrink-0"
+                                  title="Copiar e-mail"
+                                >
+                                  {copiedField === 'email' ? (
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informado
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+                          <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                            CPF / CNPJ
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                            {selectedClient.document ? (
+                              formatCpfCnpj(selectedClient.document)
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informado
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
+                          <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                            Unidade Consumidora
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                            {selectedClient.consumer_unit ? (
+                              selectedClient.consumer_unit
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informada
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+
+                    {/* Quadro: Endereço da Instalação */}
+                    <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl p-4 shadow-2xs">
+                      <div className="flex items-center gap-2 pb-3 mb-3 border-b border-slate-100 dark:border-gray-800">
+                        <span className="w-6 h-6 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                          <MapPin className="w-3.5 h-3.5" />
+                        </span>
+                        <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                          Endereço da instalação
+                        </h3>
+                      </div>
+
+                      <dl className="divide-y divide-slate-100 dark:divide-gray-800/80 text-xs">
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-3">
+                          <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                            Logradouro
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100">
+                            {selectedClient.address ? (
+                              [
+                                selectedClient.address,
+                                selectedClient.address_number,
+                                selectedClient.complement,
+                              ]
+                                .filter(Boolean)
+                                .join(', ')
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informado
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                          <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                            Bairro
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100">
+                            {selectedClient.neighborhood || (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informado
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                          <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                            Cidade / UF
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100">
+                            {selectedClient.city ? (
+                              `${selectedClient.city}${
+                                selectedClient.uf ? `/${selectedClient.uf}` : ''
+                              }`
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informada
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+
+                        <div className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-3">
+                          <dt className="text-slate-500 dark:text-slate-400 shrink-0">
+                            CEP
+                          </dt>
+                          <dd className="text-right font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                            {selectedClient.cep ? (
+                              formatCep(selectedClient.cep)
+                            ) : (
+                              <span className="text-slate-400 italic font-normal">
+                                Não informado
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                      </dl>
+                    </div>
+                  </div>
+
+                  {/* Quadro: Observações */}
+                  {selectedClient.observations && (
+                    <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl p-4 shadow-2xs space-y-2">
+                      <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                        Observações
+                      </h3>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+                        {selectedClient.observations}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Quadro: Histórico de Orçamentos Vinculados */}
+                  <div className="bg-white dark:bg-gray-900 border border-slate-200/85 dark:border-gray-800 rounded-xl shadow-2xs overflow-hidden">
+                    <div className="px-4 py-3 border-b border-slate-100 dark:border-gray-800 flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="w-6 h-6 rounded-lg bg-slate-100 dark:bg-gray-800 text-slate-600 dark:text-slate-300 flex items-center justify-center shrink-0">
+                          <FileText className="w-3.5 h-3.5" />
+                        </span>
+                        <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                          Histórico de orçamentos
+                        </h3>
+                      </div>
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                        {selectedClient.quotes.length}{' '}
+                        {selectedClient.quotes.length === 1
+                          ? 'registro'
+                          : 'registros'}
+                      </span>
+                    </div>
+
+                    {selectedClient.quotes.length === 0 ? (
+                      <p className="px-4 py-6 text-xs text-slate-500 dark:text-slate-400 text-center">
+                        Nenhum orçamento vinculado a este cliente até o momento.
+                      </p>
+                    ) : (
+                      <div className="divide-y divide-slate-100 dark:divide-gray-800">
+                        {selectedClient.quotes.map((orc) => {
+                          const price = getQuotePrice(orc);
+                          const plates = getQuotePlates(orc);
+                          const date = getQuoteDate(orc);
+                          const status = orc.status || 'Em Aberto';
+                          const isReadOnly =
+                            status === 'Aprovado' || status === 'Finalizado';
+
+                          return (
+                            <div
+                              key={String(orc.id)}
+                              className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 hover:bg-slate-50/80 dark:hover:bg-gray-800/40 transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums">
+                                  <span className="font-semibold text-slate-900 dark:text-white">
+                                    {orc.code || `Orçamento #${orc.id}`}
+                                  </span>
+                                  <span
+                                    aria-hidden="true"
+                                    className="text-slate-300 dark:text-gray-700"
+                                  >
+                                    ·
+                                  </span>
+                                  <span
+                                    className={`font-semibold ${getStatusTextClass(
+                                      status,
+                                    )}`}
+                                  >
+                                    {status}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                  <span>{formatDateBr(date)}</span>
+                                  {plates > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{plates} módulos</span>
+                                    </>
+                                  )}
+                                  {price > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                        {formatCurrency(price)}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isReadOnly) {
+                                    onConsultOrcamento(orc);
+                                  } else {
+                                    onEditOrcamento(orc);
+                                  }
+                                }}
+                                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50/80 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors whitespace-nowrap shrink-0"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                                {isReadOnly ? 'Consultar' : 'Abrir orçamento'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+      </div>
 
       {/* Modal de confirmação de arquivamento */}
       {archiveTarget && (

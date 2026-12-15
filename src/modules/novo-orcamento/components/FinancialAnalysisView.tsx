@@ -14,6 +14,7 @@ import { formatBRL, formatNumber } from '../utils/solarEngine';
 interface FinancialAnalysisViewProps {
   formState: QuoteFormState;
   result: SolarCalculationResult;
+  readOnly?: boolean;
   onChange: (updater: (prev: QuoteFormState) => QuoteFormState) => void;
 }
 
@@ -22,12 +23,14 @@ const FINANCING_TERMS = [36, 48, 60, 72, 84];
 export function FinancialAnalysisView({
   formState,
   result,
+  readOnly = false,
   onChange,
 }: FinancialAnalysisViewProps) {
   const updateFinancial = <K extends keyof QuoteFormState['financial']>(
     key: K,
     value: QuoteFormState['financial'][K],
   ) => {
+    if (readOnly) return;
     onChange((prev) => ({
       ...prev,
       financial: {
@@ -38,13 +41,17 @@ export function FinancialAnalysisView({
   };
 
   const inputBase =
-    'w-full h-8 px-2.5 text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md focus:outline-none focus:border-orange-600';
+    'w-full h-8 px-2.5 text-xs tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 rounded-md focus:outline-none focus:border-orange-600 disabled:bg-slate-50 dark:disabled:bg-slate-900/60 disabled:text-slate-600 dark:disabled:text-slate-300';
 
   return (
     <div className="space-y-3.5">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
         {/* Premissas Regulatórias e Financiamento */}
-        <section className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+        <fieldset
+          disabled={readOnly}
+          className="lg:col-span-4 min-w-0 border-0 p-0 m-0"
+        >
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
           <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Premissas tarifárias e Lei 14.300
@@ -248,6 +255,7 @@ export function FinancialAnalysisView({
             </div>
           </div>
         </section>
+        </fieldset>
 
         {/* Gráfico Fluxo de Caixa 25 Anos */}
         <section className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">

@@ -74,6 +74,7 @@ interface DimensioningViewProps {
   result: SolarCalculationResult;
   clients: OrnerClient[];
   billImportEndpoint?: string;
+  readOnly?: boolean;
   onChange: (updater: (prev: QuoteFormState) => QuoteFormState) => void;
   onSaveClient: () => Promise<void>;
   onNavigateTab: (tab: 'equipamentos' | 'catalogo' | 'financeiro' | 'proposta') => void;
@@ -271,6 +272,7 @@ export function DimensioningView({
   result,
   clients,
   billImportEndpoint = '/api/solar-bill/analyze',
+  readOnly = false,
   onChange,
   onSaveClient,
   onNavigateTab,
@@ -322,8 +324,13 @@ export function DimensioningView({
     });
   };
 
+  const solarMatch = resolveCitySolarData(formState.client.city, formState.client.uf);
   const selectedCity =
-    BRAZIL_CITIES.find((c) => c.id === formState.cityId) ?? BRAZIL_CITIES[0];
+    (formState.client.city?.trim() || formState.client.uf?.trim()
+      ? solarMatch?.cityData
+      : undefined) ??
+    BRAZIL_CITIES.find((c) => c.id === formState.cityId) ??
+    BRAZIL_CITIES[0];
   const activeUtility = formState.customUtility?.trim() || selectedCity.utility;
   const activeUf = (formState.client.uf || selectedCity.state || 'SP').toUpperCase();
   const stateUtilities = BRAZIL_UTILITIES.filter((u) => u.states.includes(activeUf));
@@ -341,8 +348,6 @@ export function DimensioningView({
   const selectedGridOption =
     GRID_VOLTAGE_OPTIONS.find((opt) => opt.id === activeGridVoltageId) ??
     GRID_VOLTAGE_OPTIONS[2];
-
-  const solarMatch = resolveCitySolarData(formState.client.city, formState.client.uf);
 
   useEffect(() => {
     const trimmed = clientSearch.trim();
@@ -1105,7 +1110,10 @@ export function DimensioningView({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
       {/* Coluna Esquerda: Cliente/Endereço e Consumo */}
-      <div className="lg:col-span-7 space-y-3.5">
+      <fieldset
+        disabled={readOnly}
+        className="lg:col-span-7 space-y-3.5 min-w-0 border-0 p-0 m-0"
+      >
         {/* Bloco 1: Dados do Cliente, Endereço e Identificação Automática de Cidade/Tarifa */}
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
           <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
@@ -1114,54 +1122,58 @@ export function DimensioningView({
                 1. Dados do cliente e endereço
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Cadastre um novo cliente ou selecione um cliente cadastrado; o endereço identifica cidade, HSP e tarifa
+                {readOnly
+                  ? 'Dados do cliente, endereço, cidade, HSP e tarifa definidos neste orçamento'
+                  : 'Cadastre um novo cliente ou selecione um cliente cadastrado; o endereço identifica cidade, HSP e tarifa'}
               </p>
             </div>
 
             {/* Alternância clara: Cadastrar novo vs Puxar do BD */}
-            <div
-              role="group"
-              aria-label="Modo de seleção do cliente"
-              className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 rounded-lg"
-            >
-              <button
-                type="button"
-                aria-pressed={clientMode === 'new'}
-                onClick={handleStartNewClient}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-all whitespace-nowrap shrink-0 ${
-                  clientMode === 'new'
-                    ? 'bg-indigo-600 text-white font-semibold shadow-sm ring-1 ring-indigo-600'
-                    : 'text-slate-600 dark:text-slate-300 font-medium hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-700/70'
-                }`}
+            {!readOnly && (
+              <div
+                role="group"
+                aria-label="Modo de seleção do cliente"
+                className="inline-flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 rounded-lg"
               >
-                <UserPlus className="w-3.5 h-3.5" />
-                Novo cliente
-              </button>
-              <button
-                type="button"
-                aria-pressed={clientMode === 'existing'}
-                onClick={() => {
-                  setClientMode('existing');
-                  if (!selectedRegisteredClient) {
-                    setIsChangingRegisteredClient(true);
-                    window.setTimeout(() => clientSearchInputRef.current?.focus(), 0);
-                  }
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-all whitespace-nowrap shrink-0 ${
-                  clientMode === 'existing'
-                    ? 'bg-indigo-600 text-white font-semibold shadow-sm ring-1 ring-indigo-600'
-                    : 'text-slate-600 dark:text-slate-300 font-medium hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-700/70'
-                }`}
-              >
-                <UserCheck className="w-3.5 h-3.5" />
-                Cliente cadastrado ({clients.length})
-              </button>
-            </div>
+                <button
+                  type="button"
+                  aria-pressed={clientMode === 'new'}
+                  onClick={handleStartNewClient}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-all whitespace-nowrap shrink-0 ${
+                    clientMode === 'new'
+                      ? 'bg-indigo-600 text-white font-semibold shadow-sm ring-1 ring-indigo-600'
+                      : 'text-slate-600 dark:text-slate-300 font-medium hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-700/70'
+                  }`}
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  Novo cliente
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={clientMode === 'existing'}
+                  onClick={() => {
+                    setClientMode('existing');
+                    if (!selectedRegisteredClient) {
+                      setIsChangingRegisteredClient(true);
+                      window.setTimeout(() => clientSearchInputRef.current?.focus(), 0);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-all whitespace-nowrap shrink-0 ${
+                    clientMode === 'existing'
+                      ? 'bg-indigo-600 text-white font-semibold shadow-sm ring-1 ring-indigo-600'
+                      : 'text-slate-600 dark:text-slate-300 font-medium hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-700/70'
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  Cliente cadastrado ({clients.length})
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="p-3.5 space-y-2.5">
             {/* Busca dinâmica unificada na base de clientes (renderiza sob demanda no máx. 8 resultados) */}
-            {clientMode === 'existing' && (
+            {!readOnly && clientMode === 'existing' && (
               <div className="pb-3 border-b border-slate-200 dark:border-slate-800">
                 {selectedRegisteredClient && !isChangingRegisteredClient ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/30 px-3.5 py-2.5">
@@ -1405,7 +1417,7 @@ export function DimensioningView({
             )}
 
             {/* Atalho para puxar dados da conta de energia no cadastro de novo cliente */}
-            {clientMode === 'new' && (
+            {!readOnly && clientMode === 'new' && (
               <div className="pb-2.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-orange-200 dark:border-orange-900/60 bg-orange-50/60 dark:bg-orange-950/20 px-3 py-2">
                   <div className="min-w-0">
@@ -2174,30 +2186,32 @@ export function DimensioningView({
                 </div>
               </div>
 
-              <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
-                <span className="text-xs text-slate-500 dark:text-slate-400">
-                  {formState.client.clientId &&
-                  !String(formState.client.clientId).startsWith('orc-client-')
-                    ? 'Cliente vinculado ao cadastro (lavagem_clients).'
-                    : formState.client.clientId
-                      ? 'Dados carregados de orçamento anterior.'
-                      : 'Preencha nome e endereço para salvar este cliente no cadastro.'}
-                </span>
-                <button
-                  type="button"
-                  disabled={savingClient || !formState.client.name.trim()}
-                  onClick={handleSaveClientClick}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  {savingClient
-                    ? 'Salvando cliente...'
-                    : formState.client.clientId &&
-                        !String(formState.client.clientId).startsWith('orc-client-')
-                      ? 'Atualizar cadastro do cliente'
-                      : 'Cadastrar cliente no sistema'}
-                </button>
-              </div>
+              {!readOnly && (
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    {formState.client.clientId &&
+                    !String(formState.client.clientId).startsWith('orc-client-')
+                      ? 'Cliente vinculado ao cadastro (lavagem_clients).'
+                      : formState.client.clientId
+                        ? 'Dados carregados de orçamento anterior.'
+                        : 'Preencha nome e endereço para salvar este cliente no cadastro.'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingClient || !formState.client.name.trim()}
+                    onClick={handleSaveClientClick}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    {savingClient
+                      ? 'Salvando cliente...'
+                      : formState.client.clientId &&
+                          !String(formState.client.clientId).startsWith('orc-client-')
+                        ? 'Atualizar cadastro do cliente'
+                        : 'Cadastrar cliente no sistema'}
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -2971,12 +2985,13 @@ export function DimensioningView({
             </div>
           </div>
         </section>
-      </div>
+      </fieldset>
 
       {/* Coluna Direita: Condições do Telhado (PR) + Gráfico Mensal */}
       <div className="lg:col-span-5 space-y-3.5">
         {/* Bloco 3: Condições do Telhado e PR */}
-        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
+        <fieldset disabled={readOnly} className="min-w-0 border-0 p-0 m-0">
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
           <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -3237,6 +3252,7 @@ export function DimensioningView({
             </div>
           </div>
         </section>
+        </fieldset>
 
         {/* Bloco 4: Anexos (conta de energia, fotos) e Observações internas */}
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg">
@@ -3246,7 +3262,9 @@ export function DimensioningView({
                 4. Anexos e observações
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Anexe a conta de energia, fotos do local e registre anotações internas do atendimento
+                {readOnly
+                  ? 'Documentos anexados e observações internas registradas no orçamento'
+                  : 'Anexe a conta de energia, fotos do local e registre anotações internas do atendimento'}
               </p>
             </div>
             {(formState.attachments?.length ?? 0) > 0 && (
@@ -3260,69 +3278,79 @@ export function DimensioningView({
           <div className="p-3.5 space-y-2.5">
             {/* Upload de arquivos */}
             <div className="space-y-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <select
-                  aria-label="Tipo do anexo"
-                  value={attachmentCategory}
-                  onChange={(e) =>
-                    setAttachmentCategory(e.target.value as QuoteAttachmentCategory)
-                  }
-                  className="flex-1 min-w-[165px] h-9 px-2.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:outline-none focus:border-orange-600"
-                >
-                  {ATTACHMENT_CATEGORIES.map((cat) => (
-                    <option key={cat.id} value={cat.id}>
-                      {cat.label}
-                    </option>
-                  ))}
-                </select>
+              {!readOnly && (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Tipo do anexo"
+                      value={attachmentCategory}
+                      onChange={(e) =>
+                        setAttachmentCategory(e.target.value as QuoteAttachmentCategory)
+                      }
+                      className="flex-1 min-w-[165px] h-9 px-2.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 focus:outline-none focus:border-orange-600"
+                    >
+                      {ATTACHMENT_CATEGORIES.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {cat.label}
+                        </option>
+                      ))}
+                    </select>
 
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept=".pdf,image/*"
-                  onChange={handleFileInputChange}
-                  className="hidden"
-                />
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept=".pdf,image/*"
+                      onChange={handleFileInputChange}
+                      className="hidden"
+                    />
 
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  Anexar arquivo
-                </button>
-              </div>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:bg-slate-200/70 dark:hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      Anexar arquivo
+                    </button>
+                  </div>
 
-              <div
-                onDragOver={(e) => {
-                  e.preventDefault();
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  handleFilesSelected(e.dataTransfer.files);
-                }}
-                onClick={() => fileInputRef.current?.click()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    fileInputRef.current?.click();
-                  }
-                }}
-                className="cursor-pointer border border-dashed border-slate-300 dark:border-slate-700 hover:border-orange-500 dark:hover:border-orange-500 bg-slate-50/70 dark:bg-slate-950/60 rounded-md px-3.5 py-3 text-center transition-colors"
-              >
-                <p className="text-xs text-slate-600 dark:text-slate-300 inline-flex items-center justify-center gap-1.5">
-                  <Paperclip className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  Arraste PDF ou fotos aqui, ou clique para selecionar (até 4 MB por arquivo)
-                </p>
-              </div>
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      handleFilesSelected(e.dataTransfer.files);
+                    }}
+                    onClick={() => fileInputRef.current?.click()}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    className="cursor-pointer border border-dashed border-slate-300 dark:border-slate-700 hover:border-orange-500 dark:hover:border-orange-500 bg-slate-50/70 dark:bg-slate-950/60 rounded-md px-3.5 py-3 text-center transition-colors"
+                  >
+                    <p className="text-xs text-slate-600 dark:text-slate-300 inline-flex items-center justify-center gap-1.5">
+                      <Paperclip className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      Arraste PDF ou fotos aqui, ou clique para selecionar (até 4 MB por arquivo)
+                    </p>
+                  </div>
 
-              {attachmentError && (
-                <p className="text-xs text-amber-700 dark:text-amber-400">
-                  {attachmentError}
+                  {attachmentError && (
+                    <p className="text-xs text-amber-700 dark:text-amber-400">
+                      {attachmentError}
+                    </p>
+                  )}
+                </>
+              )}
+
+              {readOnly && (formState.attachments?.length ?? 0) === 0 && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Nenhum anexo registrado neste orçamento.
                 </p>
               )}
 
@@ -3371,15 +3399,17 @@ export function DimensioningView({
                           >
                             <Download className="w-3.5 h-3.5" />
                           </a>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveAttachment(att.id)}
-                            title="Remover anexo"
-                            aria-label={`Remover ${att.name}`}
-                            className="p-1.5 text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          {!readOnly && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveAttachment(att.id)}
+                              title="Remover anexo"
+                              aria-label={`Remover ${att.name}`}
+                              className="p-1.5 text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </li>
                     );
@@ -3399,12 +3429,17 @@ export function DimensioningView({
               <textarea
                 id="internal-notes"
                 rows={3}
+                disabled={readOnly}
                 value={formState.internalNotes ?? ''}
                 onChange={(e) =>
                   onChange((prev) => ({ ...prev, internalNotes: e.target.value }))
                 }
-                placeholder="Ex.: cliente planeja instalar ar-condicionado no verão, acesso ao telhado pelo fundo, padrão antigo precisa vistoria..."
-                className="w-full p-2.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-orange-600/20 focus:border-orange-600 dark:focus:border-orange-500"
+                placeholder={
+                  readOnly
+                    ? 'Nenhuma observação interna registrada.'
+                    : 'Ex.: cliente planeja instalar ar-condicionado no verão, acesso ao telhado pelo fundo, padrão antigo precisa vistoria...'
+                }
+                className="w-full p-2.5 text-xs bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100 placeholder:text-slate-400 disabled:bg-slate-50 dark:disabled:bg-slate-900/60 disabled:text-slate-600 dark:disabled:text-slate-300 focus:outline-none focus:ring-2 focus:ring-orange-600/20 focus:border-orange-600 dark:focus:border-orange-500"
               />
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 Fica salvo no orçamento para consulta interna e não aparece na proposta enviada ao cliente.

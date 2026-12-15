@@ -2180,7 +2180,7 @@ Regras de preenchimento:
    - model (código comercial exato da coluna, ex.: "SUN-M225G4-EU-Q0" ou "MIN 6000TL-X"),
    - nominal_power_kw (potência nominal CA de saída em kW — ATENÇÃO: se no datasheet estiver em Watts como 2250 W ou 6000 W, converta para kW: 2.25 ou 6.0!),
    - max_dc_power_kw (potência máxima recomendada de entrada CC/FV em kW — se estiver em W, converta para kW; em microinversores de 4 entradas de 650W, some as entradas: ex. 2.60 kW),
-   - mppt_count (número de MPPTs; em microinversores, número de canais/entradas independentes de módulos, ex.: 2 ou 4),
+   - mppt_count (número de MPPTs em inversores string/híbridos; em microinversores, informe sempre a quantidade TOTAL de placas/entradas FV suportadas pelo microinversor — ex.: 4 para microinversores 4-em-1 de 1600W a 2500W como Deye SUN-M160/M180/M200/M225/S225G4 ou Hoymiles HMS-2000-4T, mesmo que o datasheet cite "2 MPPTs x 2 strings"),
    - inverter_efficiency_pct (eficiência máxima % do inversor, ex.: 98.4 ou 96.5),
    - voltage ("127V", "220V" ou "380V"),
    - phase ("monofasico", "bifasico" ou "trifasico"),
@@ -2389,16 +2389,19 @@ Regras de preenchimento:
       }
 
       const rawMppt = Math.round(toSafePositive(rawItem.mppt_count));
-      const mpptCount =
+      let mpptCount =
         rawMppt >= 1 && rawMppt <= 24
           ? rawMppt
           : equipmentType === 'micro'
-            ? nominalKw >= 1.6
+            ? nominalKw >= 1.5
               ? 4
               : 2
             : nominalKw >= 15
               ? 3
               : 2;
+      if (equipmentType === 'micro' && nominalKw >= 1.5 && mpptCount <= 2) {
+        mpptCount = 4;
+      }
 
       const rawEff = toSafePositive(rawItem.inverter_efficiency_pct);
       const effPct =

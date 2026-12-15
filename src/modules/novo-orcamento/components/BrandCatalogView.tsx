@@ -40,14 +40,20 @@ import {
   MAX_DATASHEET_READ_BYTES,
   PendingModuleDatasheet,
   buildStockItemsFromEquipmentDatasheet,
+  buildUpdatedStockItemFromDatasheet,
   findExistingDuplicateInverter,
   findExistingDuplicateModule,
   parseDatasheetPayload,
   parseEquipmentDatasheetPayload,
   readFileAsDataUrl,
   resolveModuleDatasheetUrl,
+  selectBestMatchingVariantForTarget,
 } from '../utils/moduleDatasheet';
-import { formatBRL, formatNumber } from '../utils/solarEngine';
+import {
+  formatBRL,
+  formatNumber,
+  getEffectiveMicroInputs,
+} from '../utils/solarEngine';
 import {
   BrandInspectScope,
   BrandInspectTarget,
@@ -79,6 +85,7 @@ interface BrandCatalogViewProps {
     options?: CatalogSyncRequestOptions,
   ) => Promise<void>;
   onAddEquipments?: (items: OrnerStockItem[]) => Promise<void>;
+  onUpdateEquipment?: (item: OrnerStockItem) => Promise<void>;
   onNavigateDimensioning: () => void;
 }
 
@@ -246,6 +253,7 @@ export function BrandCatalogView({
   onChangePreferences,
   onSyncNow,
   onAddEquipments,
+  onUpdateEquipment,
   onNavigateDimensioning,
 }: BrandCatalogViewProps) {
   const [draft, setDraft] = useState<BrandCatalogPreferences>(preferences);
@@ -271,9 +279,16 @@ export function BrandCatalogView({
     catalogSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  // Importação de equipamentos por datasheet direto no catálogo ou busca específica
+  // Importação e atualização de equipamentos por datasheet
   const datasheetInputRef = useRef<HTMLInputElement>(null);
+  const rowDatasheetInputRef = useRef<HTMLInputElement>(null);
+  const pendingRowTargetRef = useRef<{
+    item: OrnerStockItem;
+    equipmentType: DatasheetEquipmentType;
+  } | null>(null);
   const [readingDatasheet, setReadingDatasheet] = useState(false);
+  const [readingRowId, setReadingRowId] = useState<string | null>(null);
+  const [updatingTargetItem, setUpdatingTargetItem] = useState<OrnerStockItem | null>(null);
   const [datasheetError, setDatasheetError] = useState<string | null>(null);
   const [scopeDatasheetError, setScopeDatasheetError] = useState<string | null>(null);
   const [pendingDatasheet, setPendingDatasheet] =
@@ -291,6 +306,7 @@ export function BrandCatalogView({
   const [savingImportedModels, setSavingImportedModels] = useState(false);
   const [previewDatasheet, setPreviewDatasheet] =
     useState<DatasheetPreviewItem | null>(null);
+  const canPersistCatalog = Boolean(onUpdateEquipment || onAddEquipments);
   const [inspectSelection, setInspectSelection] = useState<{
     name: string;
     scope: BrandInspectScope;
@@ -497,6 +513,7 @@ export function BrandCatalogView({
 
   const resetDatasheetImport = () => {
     setPendingDatasheet(null);
+    setUpdatingTargetItem(null);
     setImportEquipmentType('modulo');
     setImportBrand('');
     setImportBrandMatched(false);
@@ -729,6 +746,7 @@ export function BrandCatalogView({
         modelHint,
       );
 
+      setUpdatingTargetItem(null);
       setImportEquipmentType(parsed.equipmentType);
       setImportBrand(parsed.brand);
       setImportBrandMatched(parsed.brandMatched);
@@ -752,10 +770,185 @@ export function BrandCatalogView({
     }
   };
 
+  const handleTriggerRowDatasheetUpdate = (
+    item: OrnerStockItem,
+    equipmentType: DatasheetEquipmentType,
+  ) => {
+    pendingRowTargetRef.current = { item, equipmentType };
+    rowDatasheetInputRef.current?.click();
+  };
+
+  const handleRowDatasheetFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const targetCtx = pendingRowTargetRef.current;
+    pendingRowTargetRef.current = null;
+    if (!file || !targetCtx) return;
+
+    const { item: targetItem, equipmentType } = targetCtx;
+    const rawMime = (file.type || '').toLowerCase();
+    const inferredMime =
+      rawMime === 'image/jpg'
+        ? 'image/jpeg'
+        : rawMime ||
+          (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '');
+
+    if (!ACCEPTED_DATASHEET_MIME_TYPES.has(inferredMime)) {
+      setDatasheetError(
+        'Formato não suportado. Envie o datasheet em PDF, JPG, PNG ou WEBP.',
+      );
+      return;
+    }
+
+    if (file.size > MAX_DATASHEET_READ_BYTES) {
+      setDatasheetError(
+        'Arquivo excede o limite de 10 MB para leitura automática do datasheet.',
+      );
+      return;
+    }
+
+    setDatasheetError(null);
+    setReadingDatasheet(true);
+    setReadingRowId(targetItem.id);
+    setImportWarning(null);
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const canEmbed = file.size <= MAX_DATASHEET_EMBED_BYTES;
+      const attached: PendingModuleDatasheet = {
+        name: file.name,
+        mimeType: inferredMime,
+        sizeBytes: file.size,
+        dataUrl: canEmbed ? dataUrl : undefined,
+      };
+      setPendingDatasheet(attached);
+
+      const powerHint =
+        equipmentType === 'modulo'
+          ? targetItem.power_wp
+            ? `${targetItem.power_wp}W`
+            : ''
+          : targetItem.nominal_power_kw
+            ? `${targetItem.nominal_power_kw}kW`
+            : '';
+      const modelHint = `${targetItem.brand} ${targetItem.model} ${powerHint}`.trim();
+
+      const response = await fetch('/api/solar-equipment/analyze-datasheet', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: inferredMime,
+          base64Data: dataUrl,
+          categoryHint: equipmentType,
+          modelHint,
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') ?? '';
+      let payload: Record<string, unknown> | null = null;
+      if (contentType.includes('application/json')) {
+        try {
+          payload = (await response.json()) as Record<string, unknown>;
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!response.ok || !payload) {
+        const errMsg =
+          typeof payload?.error === 'string' && payload.error.trim().length > 0
+            ? payload.error
+            : 'Não foi possível ler os dados deste datasheet. Verifique o arquivo ou tente novamente.';
+        setDatasheetError(errMsg);
+        return;
+      }
+
+      const brandsForType =
+        equipmentType === 'modulo' ? registeredModuleBrands : registeredInverterBrands;
+
+      const parsed = parseEquipmentDatasheetPayload(
+        { ...payload, equipmentType },
+        brandsForType,
+        suppliers,
+        existingDistributorNames,
+        modulesCatalog,
+        invertersCatalog,
+        modelHint,
+      );
+
+      const matchedVariants = selectBestMatchingVariantForTarget(
+        parsed.models,
+        targetItem,
+        equipmentType,
+      );
+
+      const existingDistFallback =
+        (targetItem.distributors ?? []).find((d) => d && d !== 'Cadastro manual') ?? '';
+
+      setUpdatingTargetItem(targetItem);
+      setImportEquipmentType(equipmentType);
+      setImportBrand(parsed.brand || targetItem.brand);
+      setImportBrandMatched(parsed.brandMatched || Boolean(targetItem.brand));
+      setImportDistributor(parsed.distributor || existingDistFallback);
+      setImportSupplierId(parsed.supplierId ?? targetItem.supplier_id);
+      setImportSupplierMatched(parsed.supplierMatched);
+      setImportModels(matchedVariants);
+      setImportWarning(
+        canEmbed
+          ? null
+          : 'Arquivo acima de 2,2 MB: os dados técnicos serão atualizados no banco com a referência do datasheet.',
+      );
+      setShowImportModal(true);
+    } catch {
+      setDatasheetError(
+        'Não foi possível ler o datasheet selecionado agora. Tente novamente em instantes.',
+      );
+    } finally {
+      setReadingDatasheet(false);
+      setReadingRowId(null);
+    }
+  };
+
   const handleSaveImportedModels = async () => {
-    if (!onAddEquipments) return;
+    if (!canPersistCatalog) return;
     if (!importBrand.trim()) return;
     const isModule = importEquipmentType === 'modulo';
+
+    if (updatingTargetItem) {
+      const chosenVariant =
+        importModels.find((m) => m.selected) ?? importModels[0];
+      if (!chosenVariant) return;
+
+      setSavingImportedModels(true);
+      try {
+        const updatedItem = buildUpdatedStockItemFromDatasheet({
+          targetItem: updatingTargetItem,
+          equipmentType: importEquipmentType,
+          variant: chosenVariant,
+          brandInput: importBrand,
+          distributorInput: importDistributor,
+          supplierId: importSupplierId,
+          registeredBrands: registeredEquipmentBrands,
+          suppliers,
+          existingDistributors: existingDistributorNames,
+          datasheet: pendingDatasheet,
+        });
+
+        if (onUpdateEquipment) {
+          await onUpdateEquipment(updatedItem);
+        } else if (onAddEquipments) {
+          await onAddEquipments([updatedItem]);
+        }
+        setCatalogTab(isModule ? 'modulos' : importEquipmentType);
+        resetDatasheetImport();
+      } finally {
+        setSavingImportedModels(false);
+      }
+      return;
+    }
+
+    if (!onAddEquipments) return;
     const selectedModels = importModels.filter((m) =>
       isModule
         ? m.selected &&
@@ -1179,6 +1372,15 @@ export function BrandCatalogView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              {canPersistCatalog && (
+                <input
+                  ref={rowDatasheetInputRef}
+                  type="file"
+                  accept=".pdf,application/pdf,image/jpeg,image/png,image/webp"
+                  onChange={handleRowDatasheetFileChange}
+                  className="hidden"
+                />
+              )}
               {onAddEquipments && (
                 <>
                   <input
@@ -1194,12 +1396,12 @@ export function BrandCatalogView({
                     onClick={() => datasheetInputRef.current?.click()}
                     className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-orange-700 dark:text-orange-400 bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900/60 hover:bg-orange-100/70 dark:hover:bg-orange-950/60 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
                   >
-                    {readingDatasheet ? (
+                    {readingDatasheet && !readingRowId ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <FileUp className="w-3.5 h-3.5" />
                     )}
-                    {readingDatasheet
+                    {readingDatasheet && !readingRowId
                       ? 'Lendo datasheet...'
                       : 'Importar placas (datasheet)'}
                   </button>
@@ -1238,14 +1440,17 @@ export function BrandCatalogView({
                   <th className="py-2.5 px-3 text-right">Coef. Pmax</th>
                   <th className="py-2.5 px-3 text-right">Degrad./ano</th>
                   <th className="py-2.5 px-3">Distribuidores BR</th>
-                  <th className="py-2.5 px-5 text-right">Custo ref.</th>
+                  <th className="py-2.5 px-3 text-right">Custo ref.</th>
+                  {canPersistCatalog && (
+                    <th className="py-2.5 px-5 text-right whitespace-nowrap">Datasheet</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {activeModules.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={7}
+                      colSpan={canPersistCatalog ? 8 : 7}
                       className="py-8 px-5 text-center text-slate-500 dark:text-slate-400"
                     >
                       Nenhum módulo encontrado para as marcas selecionadas. Clique em{' '}
@@ -1327,9 +1532,27 @@ export function BrandCatalogView({
                           ? mod.distributors.join(', ')
                           : 'Estoque local'}
                       </td>
-                      <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                      <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         {formatBRL(mod.unit_cost, 0)}
                       </td>
+                      {canPersistCatalog && (
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={readingDatasheet}
+                            onClick={() => handleTriggerRowDatasheetUpdate(mod, 'modulo')}
+                            title={`Atualizar "${mod.brand} ${mod.model}" a partir de um datasheet (PDF ou imagem)`}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:border-orange-500 hover:text-orange-700 dark:hover:text-orange-400 disabled:opacity-50 rounded-md transition-colors"
+                          >
+                            {readingRowId === mod.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                            ) : (
+                              <FileUp className="w-3.5 h-3.5" />
+                            )}
+                            {readingRowId === mod.id ? 'Lendo...' : 'Atualizar'}
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))
                 )}
@@ -1349,7 +1572,10 @@ export function BrandCatalogView({
                   </th>
                   <th className="py-2.5 px-3">Rede / Tensão</th>
                   <th className="py-2.5 px-3">Distribuidores BR</th>
-                  <th className="py-2.5 px-5 text-right">Custo ref.</th>
+                  <th className="py-2.5 px-3 text-right">Custo ref.</th>
+                  {canPersistCatalog && (
+                    <th className="py-2.5 px-5 text-right whitespace-nowrap">Datasheet</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1361,7 +1587,7 @@ export function BrandCatalogView({
                 ).length === 0 ? (
                   <tr>
                     <td
-                      colSpan={7}
+                      colSpan={canPersistCatalog ? 8 : 7}
                       className="py-8 px-5 text-center text-slate-500 dark:text-slate-400"
                     >
                       Nenhum equipamento encontrado para as marcas selecionadas. Clique em{' '}
@@ -1448,7 +1674,9 @@ export function BrandCatalogView({
                         %
                       </td>
                       <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
-                        {inv.mppt_count ?? (catalogTab === 'micro' ? 4 : 2)}
+                        {catalogTab === 'micro'
+                          ? getEffectiveMicroInputs(inv)
+                          : (inv.mppt_count ?? 2)}
                       </td>
                       <td className="py-3 px-3 text-slate-600 dark:text-slate-400">
                         {inv.phase === 'trifasico' ? 'Trifásico' : 'Monofásico'} ·{' '}
@@ -1459,9 +1687,36 @@ export function BrandCatalogView({
                           ? inv.distributors.join(', ')
                           : 'Estoque local'}
                       </td>
-                      <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
+                      <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                         {formatBRL(inv.unit_cost, 0)}
                       </td>
+                      {canPersistCatalog && (
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={readingDatasheet}
+                            onClick={() =>
+                              handleTriggerRowDatasheetUpdate(
+                                inv,
+                                catalogTab === 'micro'
+                                  ? 'micro'
+                                  : catalogTab === 'hibrido'
+                                    ? 'hibrido'
+                                    : 'string',
+                              )
+                            }
+                            title={`Atualizar "${inv.brand} ${inv.model}" a partir de um datasheet (PDF ou imagem)`}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:border-orange-500 hover:text-orange-700 dark:hover:text-orange-400 disabled:opacity-50 rounded-md transition-colors"
+                          >
+                            {readingRowId === inv.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                            ) : (
+                              <FileUp className="w-3.5 h-3.5" />
+                            )}
+                            {readingRowId === inv.id ? 'Lendo...' : 'Atualizar'}
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))
                 )}
@@ -1638,7 +1893,8 @@ export function BrandCatalogView({
         open={showImportModal}
         datasheet={pendingDatasheet}
         equipmentType={importEquipmentType}
-        onChangeEquipmentType={setImportEquipmentType}
+        onChangeEquipmentType={updatingTargetItem ? undefined : setImportEquipmentType}
+        updatingTarget={updatingTargetItem}
         brand={importBrand}
         brandMatched={importBrandMatched}
         distributor={importDistributor}
