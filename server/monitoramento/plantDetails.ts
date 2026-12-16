@@ -1998,7 +1998,10 @@ async function fetchGoodWeHistory(
       source: 'GoodWe SEMS+',
       dateLabel: dp.brDate,
       fetchedAt,
-      message: sessionRes.error,
+      message:
+        'error' in sessionRes
+          ? sessionRes.error
+          : 'Não foi possível autenticar no GoodWe SEMS+.',
     };
   }
 
@@ -2385,7 +2388,10 @@ async function fetchGoodWeArchitecture(
       summaryText: '',
       devices: [],
       fetchedAt,
-      message: sessionRes.error,
+      message:
+        'error' in sessionRes
+          ? sessionRes.error
+          : 'Não foi possível autenticar no GoodWe SEMS+.',
     };
   }
 

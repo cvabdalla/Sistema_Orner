@@ -49,12 +49,14 @@ const MonitoramentoPage: React.FC = () => {
   const [plants, setPlants] = useState<SolarPlant[]>(() => getPreviewPlants());
   const [liveBrands, setLiveBrands] = useState<SolarBrand[]>([]);
   const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>('overview');
   const [selectedBrand, setSelectedBrand] = useState<SolarBrand | 'all'>('all');
   const [selectedPlantId, setSelectedPlantId] = useState<string | null>(null);
 
   const syncAll = useCallback(async (): Promise<ConnectorSyncResponse | null> => {
     setSyncing(true);
+    setSyncError(null);
     try {
       const response = await syncServerConnectors();
       if (response.liveBrands.length > 0) {
@@ -70,7 +72,12 @@ const MonitoramentoPage: React.FC = () => {
         setPlants((prev) => refreshPreviewTelemetry(prev));
       }
       return response;
-    } catch {
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível comunicar com o servidor de monitoramento (/api/connectors/sync).';
+      setSyncError(msg);
       setPlants((prev) => refreshPreviewTelemetry(prev));
       return null;
     } finally {
@@ -308,6 +315,25 @@ const MonitoramentoPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Aviso diagnóstico caso a chamada à API do servidor falhe */}
+      {syncError && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="truncate">
+              <strong>Modo demonstração ativo:</strong> {syncError}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('connectors')}
+            className="font-semibold text-amber-800 dark:text-amber-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Verificar APIs dos Portais →
+          </button>
+        </div>
+      )}
 
       {/* Área principal da visualização ativa */}
       <div>
