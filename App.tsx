@@ -25,6 +25,7 @@ import LoginAcessoPage from './pages/LoginAcessoPage';
 import CadastroInstaladorPage from './pages/CadastroInstaladorPage';
 import CatalogoSolarPage from './pages/CatalogoSolarPage';
 import ClientesPage from './pages/ClientesPage';
+import MonitoramentoPage from './pages/MonitoramentoPage';
 import { LockClosedIcon, ExclamationTriangleIcon } from './assets/icons';
 import type { Page, SavedOrcamento, ExpenseReport, User, UserProfile } from './types';
 import { dataService } from './services/dataService';
@@ -494,6 +495,7 @@ const App: React.FC = () => {
       case 'LOGIN_ACESSO': return <LoginAcessoPage currentUser={currentUser} />;
       case 'CADASTRO_INSTALADOR': return <CadastroInstaladorPage currentUser={currentUser} />;
       case 'CATALOGO_SOLAR': return <CatalogoSolarPage currentUser={currentUser} setCurrentPage={handleSetCurrentPage} />;
+      case 'MONITORAMENTO': return <MonitoramentoPage />;
       default: return <DashboardPage />;
     }
   };

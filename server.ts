@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { registerMonitoringRoutes } from './server/monitoramento/routes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2514,6 +2515,8 @@ async function startServer() {
   app.post('/api/solar-bill/analyze', handleBillAnalyze);
   app.post('/api/solar-module/analyze-datasheet', handleModuleDatasheetAnalyze);
   app.post('/api/solar-equipment/analyze-datasheet', handleEquipmentDatasheetAnalyze);
+
+  registerMonitoringRoutes(app);
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, geminiConfigured: Boolean(getGeminiApiKey()) });

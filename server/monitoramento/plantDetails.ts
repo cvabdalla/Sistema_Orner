@@ -1,0 +1,3469 @@
+import crypto from 'node:crypto';
+import {
+  APSYSTEMS_BASE_URL,
+  DEYE_REGIONAL_HOSTS,
+  FOXESS_BASE_URL,
+  GROWATT_BASE_URL,
+  SOLARMAN_BASE_URL,
+  buildApSystemsHeaders,
+  buildFoxEssHeaders,
+  fetchJsonWithTimeout,
+  getEnv,
+  getGoodWeSemsPlusSession,
+  obtainDeyeToken,
+  safeNumber,
+  safeString,
+} from './connectors.ts';
+import type { ServerPlantStatus, ServerSolarBrand } from './connectors.ts';
+
+export type HistoryPeriod = 'day' | 'week' | 'month' | 'year';
+
+export interface HistoryDataPoint {
+  label: string;
+  value: number;
+  sublabel?: string;
+}
+
+export interface PlantHistoryResult {
+  ok: boolean;
+  brand: ServerSolarBrand;
+  period: HistoryPeriod;
+  unit: 'kWh' | 'kW';
+  totalKwh: number;
+  peakValue: number;
+  points: HistoryDataPoint[];
+  source: string;
+  dateLabel: string;
+  fetchedAt: string;
+  message?: string;
+}
+
+export interface ModuleChannelInfo {
+  channel: string;
+  sublabel?: string;
+  powerW?: number;
+  voltageV?: number;
+  currentA?: number;
+  todayKwh?: number;
+  status: ServerPlantStatus;
+}
+
+function detectMicroinverterByModelOrVoltage(
+  brand: ServerSolarBrand,
+  model: string,
+  activeVoltages: number[]
+): boolean {
+  if (brand === 'apsystems') return true;
+  const m = model.toUpperCase();
+  if (brand === 'foxess' && /\b(Q1|M1)[-_]?\d{3,4}|MICRO/.test(m)) return true;
+  if (brand === 'growatt' && /NEO\s*\d{3,4}M|MICRO/.test(m)) return true;
+  if (brand === 'deye' && /SUN-?M\d|MICRO/.test(m)) return true;
+  if (brand === 'goodwe' && /\bMIS\b|MICRO/.test(m)) return true;
+  // Physical DC voltage signature: a single solar panel operates at ~18–62V DC,
+  // whereas a multi-panel string operates at >= 80V DC.
+  if (
+    activeVoltages.length > 0 &&
+    activeVoltages.every((v) => v >= 12 && v <= 65)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function evaluateChannelHealthAcrossPlant(
+  devices: DeviceArchitectureNode[],
+  offlineDeviceIds: Set<string>
+): void {
+  const activePowers: number[] = [];
+  for (const dev of devices) {
+    if (offlineDeviceIds.has(dev.id)) continue;
+    for (const ch of dev.channels) {
+      if (typeof ch.powerW === 'number' && ch.powerW >= 20) {
+        activePowers.push(ch.powerW);
+      }
+    }
+  }
+  activePowers.sort((a, b) => a - b);
+  const medianW =
+    activePowers.length > 0
+      ? activePowers[Math.floor(activePowers.length / 2)]
+      : 0;
+
+  for (const dev of devices) {
+    const devIsOffline = offlineDeviceIds.has(dev.id);
+    for (const ch of dev.channels) {
+      const p = ch.powerW ?? 0;
+      const v = ch.voltageV ?? 0;
+      if (devIsOffline) {
+        ch.status = 'offline';
+      } else if (medianW >= 40 && p === 0 && v < 15) {
+        ch.status = 'offline';
+      } else if (medianW >= 40 && p < medianW * 0.4) {
+        ch.status = 'warning';
+      } else if (v > 10 || p > 0) {
+        ch.status = 'online';
+      } else if (medianW === 0) {
+        // Nighttime / low-irradiance standby when inverter is online
+        ch.status = 'online';
+      } else {
+        ch.status = 'offline';
+      }
+    }
+
+    if (devIsOffline) {
+      dev.status = 'offline';
+    } else if (dev.channels.length > 0) {
+      const allOff = dev.channels.every((c) => c.status === 'offline');
+      const anyProblem = dev.channels.some(
+        (c) => c.status === 'offline' || c.status === 'warning'
+      );
+      dev.status = allOff ? 'offline' : anyProblem ? 'warning' : 'online';
+    }
+  }
+}
+
+export interface DeviceArchitectureNode {
+  id: string;
+  name: string;
+  model: string;
+  role: 'microinverter' | 'inverter' | 'ecu';
+  parentId?: string;
+  status: ServerPlantStatus;
+  channels: ModuleChannelInfo[];
+}
+
+export interface PlantLiveMetrics {
+  currentPowerKw?: number;
+  todayEnergyKwh?: number;
+  monthEnergyKwh?: number;
+  totalEnergyMwh?: number;
+}
+
+export interface PlantArchitectureResult {
+  ok: boolean;
+  brand: ServerSolarBrand;
+  architectureType: 'microinverter' | 'string_mppt';
+  summaryText: string;
+  note?: string;
+  devices: DeviceArchitectureNode[];
+  liveMetrics?: PlantLiveMetrics;
+  fetchedAt: string;
+  message?: string;
+}
+
+export interface PlantQueryTarget {
+  brand: ServerSolarBrand;
+  externalPlantId: string;
+  serialNumber?: string;
+  dataloggerId?: string;
+  date?: string;
+}
+
+const MONTH_ABBR = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+];
+const MONTH_NAMES = [
+  'Janeiro',
+  'Fevereiro',
+  'Março',
+  'Abril',
+  'Maio',
+  'Junho',
+  'Julho',
+  'Agosto',
+  'Setembro',
+  'Outubro',
+  'Novembro',
+  'Dezembro',
+];
+const WEEKDAY_ABBR = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+
+const historyCache = new Map<
+  string,
+  { expiresAt: number; result: PlantHistoryResult }
+>();
+const architectureCache = new Map<
+  string,
+  { expiresAt: number; result: PlantArchitectureResult }
+>();
+
+const CACHE_TTL_BY_BRAND: Record<ServerSolarBrand, number> = {
+  apsystems: 15 * 60_000, // Protect Lv0 1,000 calls/month quota
+  growatt: 6 * 60_000, // Respect 5-minute Growatt OpenAPI rate limit
+  foxess: 3 * 60_000,
+  goodwe: 3 * 60_000,
+  deye: 3 * 60_000,
+};
+
+function getBrazilDateParts(dateInput?: string): {
+  year: number;
+  month: number;
+  day: number;
+  isoDate: string;
+  yearMonth: string;
+  yearStr: string;
+  brDate: string;
+} {
+  if (dateInput && /^\d{4}-\d{2}-\d{2}$/.test(dateInput)) {
+    const [y, m, d] = dateInput.split('-').map(Number);
+    const check = new Date(Date.UTC(y, m - 1, d));
+    if (
+      check.getUTCFullYear() === y &&
+      check.getUTCMonth() === m - 1 &&
+      check.getUTCDate() === d
+    ) {
+      const mm = String(m).padStart(2, '0');
+      const dd = String(d).padStart(2, '0');
+      return {
+        year: y,
+        month: m,
+        day: d,
+        isoDate: `${y}-${mm}-${dd}`,
+        yearMonth: `${y}-${mm}`,
+        yearStr: String(y),
+        brDate: `${dd}/${mm}/${y}`,
+      };
+    }
+  }
+
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+
+  const year = Number(parts.find((p) => p.type === 'year')?.value ?? '2026');
+  const month = Number(parts.find((p) => p.type === 'month')?.value ?? '1');
+  const day = Number(parts.find((p) => p.type === 'day')?.value ?? '1');
+  const mm = String(month).padStart(2, '0');
+  const dd = String(day).padStart(2, '0');
+
+  return {
+    year,
+    month,
+    day,
+    isoDate: `${year}-${mm}-${dd}`,
+    yearMonth: `${year}-${mm}`,
+    yearStr: String(year),
+    brDate: `${dd}/${mm}/${year}`,
+  };
+}
+
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function formatWeekdayLabel(isoDate: string): string {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const wd = WEEKDAY_ABBR[dt.getUTCDay()];
+  const dd = String(d).padStart(2, '0');
+  const mm = String(m).padStart(2, '0');
+  return `${wd} ${dd}/${mm}`;
+}
+
+function stripBrandPrefix(brand: ServerSolarBrand, externalPlantId: string): string {
+  const prefix = `${brand}-`;
+  return externalPlantId.startsWith(prefix)
+    ? externalPlantId.slice(prefix.length)
+    : externalPlantId;
+}
+
+function round2(n: number): number {
+  return Number(Math.max(0, n).toFixed(2));
+}
+
+function summarizePoints(
+  points: HistoryDataPoint[],
+  unit: 'kWh' | 'kW',
+  overrideTotalKwh?: number
+): { totalKwh: number; peakValue: number } {
+  const values = points.map((p) => p.value);
+  const peakValue = values.length > 0 ? round2(Math.max(...values)) : 0;
+  const computedTotal =
+    overrideTotalKwh !== undefined
+      ? round2(overrideTotalKwh)
+      : round2(values.reduce((acc, v) => acc + v, 0));
+  return {
+    totalKwh: unit === 'kWh' ? computedTotal : round2(overrideTotalKwh ?? computedTotal),
+    peakValue,
+  };
+}
+
+// ===========================================================================
+// 1. APSYSTEMS OPENAPI V2 — HISTORY & MICROINVERTER/PANEL ARCHITECTURE
+// ===========================================================================
+async function fetchApSystemsHistory(
+  sid: string,
+  period: HistoryPeriod,
+  dateInput: string | undefined,
+  fetchedAt: string
+): Promise<PlantHistoryResult> {
+  const appId = getEnv('APSYSTEMS_APP_ID');
+  const appSecret = getEnv('APSYSTEMS_APP_SECRET');
+  if (!appId || !appSecret) {
+    return {
+      ok: false,
+      brand: 'apsystems',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'APsystems OpenAPI v2',
+      dateLabel: '',
+      fetchedAt,
+      message: 'APsystems não configurada no servidor.',
+    };
+  }
+
+  const dp = getBrazilDateParts(dateInput);
+
+  const queryEnergy = async (level: 'hourly' | 'daily' | 'monthly', range: string) => {
+    const url = `${APSYSTEMS_BASE_URL}/installer/api/v2/systems/energy/${encodeURIComponent(
+      sid
+    )}?energy_level=${level}&date_range=${encodeURIComponent(range)}`;
+    const resp = await fetchJsonWithTimeout(url, {
+      method: 'GET',
+      headers: buildApSystemsHeaders(sid, 'GET', appId, appSecret),
+    });
+    const code = safeNumber(resp.data.code, -1);
+    if (resp.status >= 400 || code !== 0) {
+      throw new Error(`APsystems retornou código ${code} (HTTP ${resp.status})`);
+    }
+    return Array.isArray(resp.data.data)
+      ? (resp.data.data as unknown[]).map((v) => round2(safeNumber(v, 0)))
+      : [];
+  };
+
+  try {
+    if (period === 'day') {
+      const hourly = await queryEnergy('hourly', dp.isoDate);
+      const points: HistoryDataPoint[] = hourly
+        .map((val, hour) => ({
+          label: `${String(hour).padStart(2, '0')}h`,
+          value: val,
+          sublabel: `${dp.brDate} · ${String(hour).padStart(2, '0')}:00`,
+        }))
+        .filter((_, hour) => hour >= 5 && hour <= 20);
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'apsystems',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'APsystems OpenAPI v2',
+        dateLabel: `Dia ${dp.brDate}`,
+        fetchedAt,
+      };
+    }
+
+    if (period === 'week') {
+      const startIso = shiftIsoDate(dp.isoDate, -6);
+      const startMonth = startIso.slice(0, 7);
+      const endMonth = dp.yearMonth;
+
+      const dayValueMap = new Map<string, number>();
+      const currMonthArr = await queryEnergy('daily', endMonth);
+      currMonthArr.forEach((val, idx) => {
+        const dayIso = `${endMonth}-${String(idx + 1).padStart(2, '0')}`;
+        dayValueMap.set(dayIso, val);
+      });
+
+      if (startMonth !== endMonth) {
+        const prevMonthArr = await queryEnergy('daily', startMonth).catch(() => []);
+        prevMonthArr.forEach((val, idx) => {
+          const dayIso = `${startMonth}-${String(idx + 1).padStart(2, '0')}`;
+          dayValueMap.set(dayIso, val);
+        });
+      }
+
+      const points: HistoryDataPoint[] = [];
+      for (let i = -6; i <= 0; i += 1) {
+        const dIso = shiftIsoDate(dp.isoDate, i);
+        points.push({
+          label: formatWeekdayLabel(dIso),
+          value: dayValueMap.get(dIso) ?? 0,
+          sublabel: dIso.split('-').reverse().join('/'),
+        });
+      }
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'apsystems',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'APsystems OpenAPI v2',
+        dateLabel: `Últimos 7 dias (até ${dp.brDate})`,
+        fetchedAt,
+      };
+    }
+
+    if (period === 'month') {
+      const daily = await queryEnergy('daily', dp.yearMonth);
+      const points: HistoryDataPoint[] = daily.map((val, idx) => ({
+        label: String(idx + 1).padStart(2, '0'),
+        value: val,
+        sublabel: `${String(idx + 1).padStart(2, '0')}/${String(dp.month).padStart(2, '0')}/${dp.year}`,
+      }));
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'apsystems',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'APsystems OpenAPI v2',
+        dateLabel: `${MONTH_NAMES[dp.month - 1]} ${dp.year}`,
+        fetchedAt,
+      };
+    }
+
+    // period === 'year'
+    const monthly = await queryEnergy('monthly', dp.yearStr);
+    const points: HistoryDataPoint[] = MONTH_ABBR.map((abbr, idx) => ({
+      label: abbr,
+      value: monthly[idx] ?? 0,
+      sublabel: `${MONTH_NAMES[idx]} ${dp.year}`,
+    }));
+    const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+    return {
+      ok: true,
+      brand: 'apsystems',
+      period,
+      unit: 'kWh',
+      totalKwh,
+      peakValue,
+      points,
+      source: 'APsystems OpenAPI v2',
+      dateLabel: `Ano ${dp.year}`,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'apsystems',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'APsystems OpenAPI v2',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: err instanceof Error ? err.message : 'Erro ao consultar histórico APsystems.',
+    };
+  }
+}
+
+async function fetchApSystemsArchitecture(
+  sid: string,
+  fetchedAt: string
+): Promise<PlantArchitectureResult> {
+  const appId = getEnv('APSYSTEMS_APP_ID');
+  const appSecret = getEnv('APSYSTEMS_APP_SECRET');
+  if (!appId || !appSecret) {
+    return {
+      ok: false,
+      brand: 'apsystems',
+      architectureType: 'microinverter',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message: 'APsystems não configurada no servidor.',
+    };
+  }
+
+  const dp = getBrazilDateParts();
+
+  try {
+    const [invResp, summaryResp] = await Promise.all([
+      fetchJsonWithTimeout(
+        `${APSYSTEMS_BASE_URL}/installer/api/v2/systems/inverters/${encodeURIComponent(sid)}`,
+        {
+          method: 'GET',
+          headers: buildApSystemsHeaders(sid, 'GET', appId, appSecret),
+        }
+      ),
+      fetchJsonWithTimeout(
+        `${APSYSTEMS_BASE_URL}/installer/api/v2/systems/summary/${encodeURIComponent(sid)}`,
+        {
+          method: 'GET',
+          headers: buildApSystemsHeaders(sid, 'GET', appId, appSecret),
+        }
+      ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+    ]);
+
+    const code = safeNumber(invResp.data.code, -1);
+    if (invResp.status >= 400 || code !== 0) {
+      return {
+        ok: false,
+        brand: 'apsystems',
+        architectureType: 'microinverter',
+        summaryText: '',
+        devices: [],
+        fetchedAt,
+        message: `APsystems OpenAPI retornou código ${code} ao listar microinversores.`,
+      };
+    }
+
+    const ecuEntries = Array.isArray(invResp.data.data)
+      ? (invResp.data.data as Record<string, unknown>[])
+      : [];
+
+    // Per ECU (max 4 ECUs to protect quota), fetch batch per-channel energy & latest power in 1-2 calls
+    const energyByUidChannel = new Map<string, number>();
+    const powerByUidChannel = new Map<string, number>();
+
+    await Promise.all(
+      ecuEntries.slice(0, 4).map(async (ecu) => {
+        const rawEid = safeString(ecu.eid);
+        if (!rawEid) return;
+        const queryEid = rawEid.includes('-') ? rawEid.split('-').pop() || rawEid : rawEid;
+
+        const [energyResp, powerResp] = await Promise.all([
+          fetchJsonWithTimeout(
+            `${APSYSTEMS_BASE_URL}/installer/api/v2/systems/${encodeURIComponent(
+              sid
+            )}/devices/inverter/batch/energy/${encodeURIComponent(
+              queryEid
+            )}?energy_level=energy&date_range=${encodeURIComponent(dp.isoDate)}`,
+            {
+              method: 'GET',
+              headers: buildApSystemsHeaders(queryEid, 'GET', appId, appSecret),
+            }
+          ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+          fetchJsonWithTimeout(
+            `${APSYSTEMS_BASE_URL}/installer/api/v2/systems/${encodeURIComponent(
+              sid
+            )}/devices/inverter/batch/energy/${encodeURIComponent(
+              queryEid
+            )}?energy_level=power&date_range=${encodeURIComponent(dp.isoDate)}`,
+            {
+              method: 'GET',
+              headers: buildApSystemsHeaders(queryEid, 'GET', appId, appSecret),
+            }
+          ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+        ]);
+
+        if (
+          energyResp.status < 400 &&
+          safeNumber(energyResp.data.code, -1) === 0 &&
+          energyResp.data.data &&
+          typeof energyResp.data.data === 'object'
+        ) {
+          const payload = energyResp.data.data as Record<string, unknown>;
+          const list = Array.isArray(payload.energy) ? payload.energy : [];
+          for (const entry of list) {
+            const str = safeString(entry);
+            // Format: "701000001234-1-1.24"
+            const parts = str.split('-');
+            if (parts.length >= 3) {
+              const kwh = safeNumber(parts.pop(), 0);
+              const ch = parts.pop() || '1';
+              const uid = parts.join('-');
+              energyByUidChannel.set(`${uid}::${ch}`, round2(kwh));
+            }
+          }
+        }
+
+        if (
+          powerResp.status < 400 &&
+          safeNumber(powerResp.data.code, -1) === 0 &&
+          powerResp.data.data &&
+          typeof powerResp.data.data === 'object'
+        ) {
+          const payload = powerResp.data.data as Record<string, unknown>;
+          const powerMap =
+            payload.power && typeof payload.power === 'object'
+              ? (payload.power as Record<string, unknown>)
+              : {};
+          for (const [uidCh, series] of Object.entries(powerMap)) {
+            const parts = uidCh.split('-');
+            if (parts.length < 2 || !Array.isArray(series)) continue;
+            const ch = parts.pop() || '1';
+            const uid = parts.join('-');
+            // Find the latest non-empty reading
+            let latestW = 0;
+            for (let i = series.length - 1; i >= 0; i -= 1) {
+              const v = Number(series[i]);
+              if (Number.isFinite(v)) {
+                latestW = Math.round(v);
+                break;
+              }
+            }
+            powerByUidChannel.set(`${uid}::${ch}`, latestW);
+          }
+        }
+      })
+    );
+
+    const inferApSystemsTopology = (
+      model: string
+    ): { channels: number; panelsPerChannel: number } => {
+      const m = model.toUpperCase();
+      // DS3D connects 2 panels in series per MPPT channel (2 channels x 2 = 4 panels)
+      if (m.includes('DS3D')) return { channels: 2, panelsPerChannel: 2 };
+      // QT2D connects 2 panels in series per MPPT channel (4 channels x 2 = 8 panels)
+      if (m.includes('QT2D')) return { channels: 4, panelsPerChannel: 2 };
+      if (m.includes('QT2') || m.includes('QS1') || m.includes('YC1000')) {
+        return { channels: 4, panelsPerChannel: 1 };
+      }
+      if (
+        m.includes('DS3') ||
+        m.includes('YC600') ||
+        m.includes('YC500') ||
+        m.includes('EZ1')
+      ) {
+        return { channels: 2, panelsPerChannel: 1 };
+      }
+      return { channels: 2, panelsPerChannel: 1 };
+    };
+
+    const devices: DeviceArchitectureNode[] = [];
+    const perPanelEnergies: number[] = [];
+    const perPanelPowers: number[] = [];
+    const uidHasTelemetry = new Set<string>();
+    let totalPanels = 0;
+    let hasSeriesPairedPanels = false;
+
+    // First pass: build expanded panel entries (normalized to per-panel energy/power)
+    for (const ecu of ecuEntries) {
+      const eid = safeString(ecu.eid, 'ECU');
+      const inverters = Array.isArray(ecu.inverter)
+        ? (ecu.inverter as Record<string, unknown>[])
+        : [];
+
+      for (const inv of inverters) {
+        const uid = safeString(inv.uid);
+        if (!uid) continue;
+        const model = safeString(inv.type, 'Microinversor');
+        const topology = inferApSystemsTopology(model);
+        if (topology.panelsPerChannel > 1) {
+          hasSeriesPairedPanels = true;
+        }
+
+        // Collect all hardware channels discovered from batch telemetry or model default
+        const discoveredChannels = new Set<string>();
+        for (const key of energyByUidChannel.keys()) {
+          if (key.startsWith(`${uid}::`)) {
+            discoveredChannels.add(key.split('::')[1]);
+            uidHasTelemetry.add(uid);
+          }
+        }
+        for (const key of powerByUidChannel.keys()) {
+          if (key.startsWith(`${uid}::`)) {
+            discoveredChannels.add(key.split('::')[1]);
+            uidHasTelemetry.add(uid);
+          }
+        }
+
+        for (let c = 1; c <= topology.channels; c += 1) {
+          discoveredChannels.add(String(c));
+        }
+
+        const sortedChannelNums = Array.from(discoveredChannels).sort(
+          (a, b) => Number(a) - Number(b)
+        );
+
+        const channels: ModuleChannelInfo[] = [];
+        let panelIdx = 1;
+        for (const ch of sortedChannelNums) {
+          const rawKwh = energyByUidChannel.get(`${uid}::${ch}`) ?? 0;
+          const rawPowerW = powerByUidChannel.get(`${uid}::${ch}`);
+          const splitCount = topology.panelsPerChannel;
+          const panelKwh = round2(rawKwh / splitCount);
+          const panelPowerW =
+            rawPowerW !== undefined ? Math.round(rawPowerW / splitCount) : undefined;
+
+          for (let s = 0; s < splitCount; s += 1) {
+            if (panelKwh > 0.05) perPanelEnergies.push(panelKwh);
+            if (panelPowerW !== undefined && panelPowerW > 20) {
+              perPanelPowers.push(panelPowerW);
+            }
+            channels.push({
+              channel: `Placa ${panelIdx}`,
+              sublabel:
+                splitCount > 1 ? `CH${ch} · par em série` : `Canal CH${ch}`,
+              todayKwh: panelKwh,
+              powerW: panelPowerW,
+              status: 'online',
+            });
+            panelIdx += 1;
+          }
+        }
+
+        totalPanels += channels.length;
+        devices.push({
+          id: uid,
+          name: `Microinversor ${model}`,
+          model,
+          role: 'microinverter',
+          parentId: eid,
+          status: 'online',
+          channels,
+        });
+      }
+    }
+
+    // Second pass: evaluate panel health using per-panel medians (comparable across DS3D & QS1A)
+    perPanelEnergies.sort((a, b) => a - b);
+    perPanelPowers.sort((a, b) => a - b);
+    const medianKwh =
+      perPanelEnergies.length > 0
+        ? perPanelEnergies[Math.floor(perPanelEnergies.length / 2)]
+        : 0;
+    const medianPowerW =
+      perPanelPowers.length > 0
+        ? perPanelPowers[Math.floor(perPanelPowers.length / 2)]
+        : 0;
+
+    for (const dev of devices) {
+      const hasTelemetry = uidHasTelemetry.has(dev.id);
+      for (const ch of dev.channels) {
+        const kwh = ch.todayKwh ?? 0;
+        const pW = ch.powerW ?? 0;
+        if (!hasTelemetry) {
+          ch.status = 'offline';
+        } else if (
+          (medianKwh > 0.15 || medianPowerW > 30) &&
+          kwh === 0 &&
+          pW === 0
+        ) {
+          ch.status = 'offline';
+        } else if (
+          medianKwh > 0.15 &&
+          kwh < medianKwh * 0.45 &&
+          (medianPowerW <= 30 || pW < medianPowerW * 0.45)
+        ) {
+          ch.status = 'warning';
+        } else {
+          ch.status = 'online';
+        }
+      }
+
+      const hasOffline = dev.channels.some((c) => c.status === 'offline');
+      const allOffline =
+        dev.channels.length > 0 &&
+        dev.channels.every((c) => c.status === 'offline');
+      const hasWarning = dev.channels.some((c) => c.status === 'warning');
+      dev.status = allOffline
+        ? 'offline'
+        : hasOffline || hasWarning
+          ? 'warning'
+          : 'online';
+    }
+
+    const summaryData =
+      summaryResp.status < 400 &&
+      safeNumber(summaryResp.data.code, -1) === 0 &&
+      summaryResp.data.data &&
+      typeof summaryResp.data.data === 'object'
+        ? (summaryResp.data.data as Record<string, unknown>)
+        : {};
+
+    let totalPowerW = 0;
+    let sumPanelTodayKwh = 0;
+    for (const dev of devices) {
+      for (const ch of dev.channels) {
+        if (typeof ch.powerW === 'number' && ch.powerW > 0) {
+          totalPowerW += ch.powerW;
+        }
+        if (typeof ch.todayKwh === 'number' && ch.todayKwh > 0) {
+          sumPanelTodayKwh += ch.todayKwh;
+        }
+      }
+    }
+
+    const summaryToday = safeNumber(summaryData.today, 0);
+    const summaryMonth = safeNumber(summaryData.month, 0);
+    const summaryLifetime = safeNumber(summaryData.lifetime, 0);
+
+    const liveMetrics: PlantLiveMetrics = {
+      currentPowerKw: round2(totalPowerW / 1000),
+      todayEnergyKwh: Number(
+        (summaryToday > 0 ? summaryToday : sumPanelTodayKwh).toFixed(1)
+      ),
+      monthEnergyKwh: summaryMonth > 0 ? Math.round(summaryMonth) : undefined,
+      totalEnergyMwh:
+        summaryLifetime > 0 ? round2(summaryLifetime / 1000) : undefined,
+    };
+
+    return {
+      ok: true,
+      brand: 'apsystems',
+      architectureType: 'microinverter',
+      summaryText: `${ecuEntries.length} ECU · ${devices.length} microinversor(es) · ${totalPanels} placa(s) monitorada(s)`,
+      note: hasSeriesPairedPanels
+        ? 'Telemetria real por placa via APsystems OpenAPI v2. Nos modelos DS3D/QT2D, cada canal MPPT opera com 2 placas em série (valores divididos igualmente como no portal EMA).'
+        : 'Telemetria real por placa via APsystems OpenAPI v2.',
+      devices,
+      liveMetrics,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'apsystems',
+      architectureType: 'microinverter',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar microinversores na APsystems.',
+    };
+  }
+}
+
+// ===========================================================================
+// 2. FOXESS CLOUD OPENAPI — HISTORY & MPPT STRINGS
+// ===========================================================================
+async function resolveFoxEssDeviceSns(
+  stationId: string,
+  fallbackSn?: string
+): Promise<Array<{ deviceSN: string; model: string; status: number }>> {
+  const apiKey = getEnv('FOXESS_API_KEY');
+  if (!apiKey) return [];
+
+  const devicePath = '/op/v0/device/list';
+  try {
+    const resp = await fetchJsonWithTimeout(`${FOXESS_BASE_URL}${devicePath}`, {
+      method: 'POST',
+      headers: buildFoxEssHeaders(devicePath, apiKey),
+      body: JSON.stringify({ currentPage: 1, pageSize: 100 }),
+    });
+    const result = (resp.data.result as Record<string, unknown>) ?? {};
+    const list =
+      resp.status < 400 &&
+      safeNumber(resp.data.errno, -1) === 0 &&
+      Array.isArray(result.data)
+        ? (result.data as Record<string, unknown>[])
+        : [];
+    const matched = list
+      .filter((d) => safeString(d.stationID) === stationId)
+      .map((d) => ({
+        deviceSN: safeString(d.deviceSN),
+        model: safeString(d.deviceType || d.productType, 'Inversor FoxESS'),
+        status: safeNumber(d.status, 1),
+      }))
+      .filter((d) => Boolean(d.deviceSN));
+
+    if (matched.length > 0) return matched;
+  } catch {
+    // Fallback below
+  }
+
+  return fallbackSn
+    ? [{ deviceSN: fallbackSn, model: 'Inversor FoxESS', status: 1 }]
+    : [];
+}
+
+async function fetchFoxEssHistory(
+  stationId: string,
+  fallbackSn: string | undefined,
+  period: HistoryPeriod,
+  dateInput: string | undefined,
+  fetchedAt: string
+): Promise<PlantHistoryResult> {
+  const apiKey = getEnv('FOXESS_API_KEY');
+  if (!apiKey) {
+    return {
+      ok: false,
+      brand: 'foxess',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'FoxESS OpenAPI',
+      dateLabel: '',
+      fetchedAt,
+      message: 'FoxESS não configurada no servidor.',
+    };
+  }
+
+  const dp = getBrazilDateParts(dateInput);
+  const devices = await resolveFoxEssDeviceSns(stationId, fallbackSn);
+  if (devices.length === 0) {
+    return {
+      ok: false,
+      brand: 'foxess',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'FoxESS OpenAPI',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: 'Nenhum inversor FoxESS encontrado para esta usina.',
+    };
+  }
+
+  const queryReport = async (
+    sn: string,
+    dimension: 'month' | 'year',
+    year: number,
+    month?: number
+  ): Promise<number[]> => {
+    const reportPath = '/op/v0/device/report/query';
+    const body: Record<string, unknown> = {
+      sn,
+      year,
+      dimension,
+      variables: ['generation'],
+    };
+    if (dimension === 'month' && month) {
+      body.month = month;
+    }
+    const resp = await fetchJsonWithTimeout(`${FOXESS_BASE_URL}${reportPath}`, {
+      method: 'POST',
+      headers: buildFoxEssHeaders(reportPath, apiKey),
+      body: JSON.stringify(body),
+    });
+    if (resp.status >= 400 || safeNumber(resp.data.errno, -1) !== 0) {
+      throw new Error(
+        `FoxESS retornou erro ${safeString(resp.data.msg, String(resp.data.errno))}`
+      );
+    }
+    const arr = Array.isArray(resp.data.result)
+      ? (resp.data.result as Record<string, unknown>[])
+      : [];
+    const genEntry =
+      arr.find((r) => safeString(r.variable) === 'generation') ?? arr[0];
+    const values = Array.isArray(genEntry?.values) ? genEntry.values : [];
+    return values.map((v) => round2(safeNumber(v, 0)));
+  };
+
+  try {
+    if (period === 'day') {
+      const historyPath = '/op/v0/device/history/query';
+      const begin = Date.parse(`${dp.isoDate}T00:00:00-03:00`);
+      const end = Date.parse(`${dp.isoDate}T23:59:59-03:00`);
+
+      const hourlySums = new Map<number, { sum: number; count: number }>();
+
+      await Promise.all(
+        devices.slice(0, 4).map(async (dev) => {
+          const resp = await fetchJsonWithTimeout(
+            `${FOXESS_BASE_URL}${historyPath}`,
+            {
+              method: 'POST',
+              headers: buildFoxEssHeaders(historyPath, apiKey),
+              body: JSON.stringify({
+                sn: dev.deviceSN,
+                variables: ['generationPower', 'pvPower'],
+                begin,
+                end,
+              }),
+            }
+          );
+          if (resp.status >= 400 || safeNumber(resp.data.errno, -1) !== 0) {
+            return;
+          }
+          const resultArr = Array.isArray(resp.data.result)
+            ? (resp.data.result as Record<string, unknown>[])
+            : [];
+          const datas = Array.isArray(resultArr[0]?.datas)
+            ? (resultArr[0].datas as Record<string, unknown>[])
+            : [];
+          const series =
+            datas.find((d) => safeString(d.variable) === 'generationPower') ??
+            datas.find((d) => safeString(d.variable) === 'pvPower') ??
+            datas[0];
+          const unit = safeString(series?.unit).toLowerCase();
+          const pts = Array.isArray(series?.data)
+            ? (series.data as Record<string, unknown>[])
+            : [];
+
+          // Bucket each inverter by hour in America/Sao_Paulo
+          const devHour = new Map<number, { sum: number; count: number }>();
+          for (const pt of pts) {
+            const rawTime = safeString(pt.time);
+            const rawVal = safeNumber(pt.value, 0);
+            const kw = unit === 'w' ? rawVal / 1000 : rawVal;
+            const parsed = Date.parse(rawTime.replace(' ', 'T'));
+            let hour = -1;
+            if (Number.isFinite(parsed)) {
+              const hrStr = new Intl.DateTimeFormat('en-GB', {
+                timeZone: 'America/Sao_Paulo',
+                hour: '2-digit',
+                hour12: false,
+              }).format(new Date(parsed));
+              hour = Number(hrStr);
+            } else {
+              const m = rawTime.match(/\b(\d{2}):\d{2}/);
+              if (m) hour = Number(m[1]);
+            }
+            if (hour >= 0 && hour <= 23) {
+              const prev = devHour.get(hour) ?? { sum: 0, count: 0 };
+              prev.sum += kw;
+              prev.count += 1;
+              devHour.set(hour, prev);
+            }
+          }
+
+          for (const [h, bucket] of devHour.entries()) {
+            const avgKw = bucket.count > 0 ? bucket.sum / bucket.count : 0;
+            const agg = hourlySums.get(h) ?? { sum: 0, count: 0 };
+            agg.sum += avgKw;
+            agg.count += 1;
+            hourlySums.set(h, agg);
+          }
+        })
+      );
+
+      // Also fetch exact daily kWh total for this day from month report
+      let exactTodayKwh: number | undefined;
+      try {
+        const monthTotals = await Promise.all(
+          devices
+            .slice(0, 4)
+            .map((d) => queryReport(d.deviceSN, 'month', dp.year, dp.month))
+        );
+        exactTodayKwh = round2(
+          monthTotals.reduce((sum, arr) => sum + (arr[dp.day - 1] ?? 0), 0)
+        );
+      } catch {
+        // Fallback to integral of hourly average kW
+      }
+
+      const points: HistoryDataPoint[] = [];
+      for (let h = 5; h <= 20; h += 1) {
+        const val = round2(hourlySums.get(h)?.sum ?? 0);
+        points.push({
+          label: `${String(h).padStart(2, '0')}h`,
+          value: val,
+          sublabel: `${dp.brDate} · ${String(h).padStart(2, '0')}:00`,
+        });
+      }
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kW', exactTodayKwh);
+      return {
+        ok: true,
+        brand: 'foxess',
+        period,
+        unit: 'kW',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'FoxESS OpenAPI',
+        dateLabel: `Dia ${dp.brDate}`,
+        fetchedAt,
+      };
+    }
+
+    if (period === 'week') {
+      const startIso = shiftIsoDate(dp.isoDate, -6);
+      const startParts = getBrazilDateParts(startIso);
+      const dayTotals = new Map<string, number>();
+
+      const addMonth = async (y: number, m: number) => {
+        const perDev = await Promise.all(
+          devices.slice(0, 4).map((d) => queryReport(d.deviceSN, 'month', y, m))
+        );
+        const maxLen = Math.max(0, ...perDev.map((a) => a.length));
+        const ym = `${y}-${String(m).padStart(2, '0')}`;
+        for (let i = 0; i < maxLen; i += 1) {
+          const sum = perDev.reduce((acc, a) => acc + (a[i] ?? 0), 0);
+          dayTotals.set(`${ym}-${String(i + 1).padStart(2, '0')}`, round2(sum));
+        }
+      };
+
+      await addMonth(dp.year, dp.month);
+      if (startParts.yearMonth !== dp.yearMonth) {
+        await addMonth(startParts.year, startParts.month).catch(() => undefined);
+      }
+
+      const points: HistoryDataPoint[] = [];
+      for (let i = -6; i <= 0; i += 1) {
+        const dIso = shiftIsoDate(dp.isoDate, i);
+        points.push({
+          label: formatWeekdayLabel(dIso),
+          value: dayTotals.get(dIso) ?? 0,
+          sublabel: dIso.split('-').reverse().join('/'),
+        });
+      }
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'foxess',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'FoxESS OpenAPI',
+        dateLabel: `Últimos 7 dias (até ${dp.brDate})`,
+        fetchedAt,
+      };
+    }
+
+    if (period === 'month') {
+      const perDev = await Promise.all(
+        devices
+          .slice(0, 4)
+          .map((d) => queryReport(d.deviceSN, 'month', dp.year, dp.month))
+      );
+      const maxLen = Math.max(0, ...perDev.map((a) => a.length));
+      const points: HistoryDataPoint[] = [];
+      for (let i = 0; i < maxLen; i += 1) {
+        const sum = round2(perDev.reduce((acc, a) => acc + (a[i] ?? 0), 0));
+        points.push({
+          label: String(i + 1).padStart(2, '0'),
+          value: sum,
+          sublabel: `${String(i + 1).padStart(2, '0')}/${String(dp.month).padStart(2, '0')}/${dp.year}`,
+        });
+      }
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'foxess',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'FoxESS OpenAPI',
+        dateLabel: `${MONTH_NAMES[dp.month - 1]} ${dp.year}`,
+        fetchedAt,
+      };
+    }
+
+    // period === 'year'
+    const perDev = await Promise.all(
+      devices.slice(0, 4).map((d) => queryReport(d.deviceSN, 'year', dp.year))
+    );
+    const points: HistoryDataPoint[] = MONTH_ABBR.map((abbr, idx) => ({
+      label: abbr,
+      value: round2(perDev.reduce((acc, a) => acc + (a[idx] ?? 0), 0)),
+      sublabel: `${MONTH_NAMES[idx]} ${dp.year}`,
+    }));
+    const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+    return {
+      ok: true,
+      brand: 'foxess',
+      period,
+      unit: 'kWh',
+      totalKwh,
+      peakValue,
+      points,
+      source: 'FoxESS OpenAPI',
+      dateLabel: `Ano ${dp.year}`,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'foxess',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'FoxESS OpenAPI',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: err instanceof Error ? err.message : 'Erro ao consultar histórico FoxESS.',
+    };
+  }
+}
+
+async function fetchFoxEssArchitecture(
+  stationId: string,
+  fallbackSn: string | undefined,
+  fetchedAt: string
+): Promise<PlantArchitectureResult> {
+  const apiKey = getEnv('FOXESS_API_KEY');
+  if (!apiKey) {
+    return {
+      ok: false,
+      brand: 'foxess',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message: 'FoxESS não configurada no servidor.',
+    };
+  }
+
+  const invs = await resolveFoxEssDeviceSns(stationId, fallbackSn);
+  if (invs.length === 0) {
+    return {
+      ok: false,
+      brand: 'foxess',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message: 'Nenhum inversor FoxESS vinculado a esta usina.',
+    };
+  }
+
+  const realPath = '/op/v1/device/real/query';
+  const genPath = '/op/v0/device/generation';
+  try {
+    const targetInvs = invs.slice(0, 10);
+    const [resp, ...genResps] = await Promise.all([
+      fetchJsonWithTimeout(`${FOXESS_BASE_URL}${realPath}`, {
+        method: 'POST',
+        headers: buildFoxEssHeaders(realPath, apiKey),
+        body: JSON.stringify({
+          sns: targetInvs.map((d) => d.deviceSN),
+        }),
+      }),
+      ...targetInvs.slice(0, 4).map((d) =>
+        fetchJsonWithTimeout(
+          `${FOXESS_BASE_URL}${genPath}?sn=${encodeURIComponent(d.deviceSN)}`,
+          {
+            method: 'GET',
+            headers: buildFoxEssHeaders(genPath, apiKey),
+          }
+        ).catch(() => ({ status: 500, data: {} as Record<string, unknown> }))
+      ),
+    ]);
+
+    const entries =
+      resp.status < 400 &&
+      safeNumber(resp.data.errno, -1) === 0 &&
+      Array.isArray(resp.data.result)
+        ? (resp.data.result as Record<string, unknown>[])
+        : [];
+
+    const bySn = new Map<string, Record<string, unknown>[]>();
+    for (const entry of entries) {
+      const sn = safeString(entry.deviceSN);
+      if (sn && Array.isArray(entry.datas)) {
+        bySn.set(sn, entry.datas as Record<string, unknown>[]);
+      }
+    }
+
+    let totalChannels = 0;
+    let microCount = 0;
+    const offlineDeviceIds = new Set<string>();
+
+    const devices: DeviceArchitectureNode[] = invs.map((inv) => {
+      const datas = bySn.get(inv.deviceSN) ?? [];
+      const vars = new Map<string, { val: number; unit: string }>();
+      for (const d of datas) {
+        const name = safeString(d.variable);
+        if (name) {
+          vars.set(name, {
+            val: safeNumber(d.value, 0),
+            unit: safeString(d.unit).toLowerCase(),
+          });
+        }
+      }
+
+      const rawInputs: Array<{
+        index: number;
+        voltageV?: number;
+        currentA?: number;
+        powerW?: number;
+      }> = [];
+      const activeVoltages: number[] = [];
+
+      for (let i = 1; i <= 6; i += 1) {
+        const vEntry = vars.get(`pv${i}Volt`);
+        const cEntry = vars.get(`pv${i}Current`);
+        const pEntry = vars.get(`pv${i}Power`);
+        if (!vEntry && !cEntry && !pEntry) continue;
+
+        const voltageV = vEntry ? round2(vEntry.val) : undefined;
+        const currentA = cEntry ? round2(cEntry.val) : undefined;
+        let powerW: number | undefined;
+        if (pEntry) {
+          powerW = Math.round(pEntry.unit === 'kw' ? pEntry.val * 1000 : pEntry.val);
+        } else if (voltageV !== undefined && currentA !== undefined) {
+          powerW = Math.round(voltageV * currentA);
+        }
+        if (voltageV !== undefined && voltageV > 5) {
+          activeVoltages.push(voltageV);
+        }
+        rawInputs.push({ index: i, voltageV, currentA, powerW });
+      }
+
+      const isMicro = detectMicroinverterByModelOrVoltage(
+        'foxess',
+        inv.model,
+        activeVoltages
+      );
+      if (isMicro) microCount += 1;
+
+      // For Q1 4-in-1 microinverters, always show all 4 panels (so a dead PV3/PV4 shows as Parada)
+      const expectedMinInputs = isMicro
+        ? /\bM1[-_]?800|\bM1[-_]?600/i.test(inv.model)
+          ? 2
+          : 4
+        : 2;
+
+      const byIndex = new Map(rawInputs.map((r) => [r.index, r]));
+      const channels: ModuleChannelInfo[] = [];
+      for (let i = 1; i <= 6; i += 1) {
+        const inp = byIndex.get(i);
+        const include =
+          i <= expectedMinInputs ||
+          (inp && ((inp.voltageV ?? 0) > 1 || (inp.powerW ?? 0) > 1));
+        if (!include) continue;
+
+        channels.push({
+          channel: isMicro ? `Placa ${i}` : `String MPPT ${i}`,
+          sublabel: `Entrada PV${i}`,
+          voltageV: inp?.voltageV ?? 0,
+          currentA: inp?.currentA ?? 0,
+          powerW: inp?.powerW ?? 0,
+          status: 'online',
+        });
+      }
+
+      totalChannels += channels.length;
+      const devStatus: ServerPlantStatus =
+        inv.status === 1 ? 'online' : inv.status === 2 ? 'warning' : 'offline';
+      if (devStatus === 'offline') {
+        offlineDeviceIds.add(inv.deviceSN);
+      }
+
+      return {
+        id: inv.deviceSN,
+        name: isMicro ? `Microinversor ${inv.model}` : inv.model,
+        model: inv.model,
+        role: isMicro ? 'microinverter' : 'inverter',
+        status: devStatus,
+        channels,
+      };
+    });
+
+    evaluateChannelHealthAcrossPlant(devices, offlineDeviceIds);
+
+    let totalCurrentKw = 0;
+    for (const dev of devices) {
+      const datas = bySn.get(dev.id) ?? [];
+      let genKw = 0;
+      let pvKw = 0;
+      for (const d of datas) {
+        const name = safeString(d.variable);
+        const val = safeNumber(d.value, 0);
+        const unit = safeString(d.unit).toLowerCase();
+        const kw = unit === 'w' ? val / 1000 : val;
+        if (name === 'generationPower') genKw = kw;
+        else if (name === 'pvPower') pvKw = kw;
+      }
+      const mpptKw =
+        dev.channels.reduce((acc, ch) => acc + (ch.powerW ?? 0), 0) / 1000;
+      totalCurrentKw += genKw > 0 ? genKw : pvKw > 0 ? pvKw : mpptKw;
+    }
+
+    let genToday = 0;
+    let genMonth = 0;
+    let genCumul = 0;
+    for (const g of genResps) {
+      if (
+        g.status < 400 &&
+        safeNumber(g.data.errno, -1) === 0 &&
+        g.data.result &&
+        typeof g.data.result === 'object'
+      ) {
+        const res = g.data.result as Record<string, unknown>;
+        genToday += safeNumber(res.today, 0);
+        genMonth += safeNumber(res.month, 0);
+        genCumul += safeNumber(res.cumulative, 0);
+      }
+    }
+
+    const liveMetrics: PlantLiveMetrics = {
+      currentPowerKw: round2(totalCurrentKw),
+      todayEnergyKwh: genToday > 0 ? Number(genToday.toFixed(1)) : undefined,
+      monthEnergyKwh: genMonth > 0 ? Math.round(genMonth) : undefined,
+      totalEnergyMwh: genCumul > 0 ? round2(genCumul / 1000) : undefined,
+    };
+
+    const isMicroPlant = microCount > 0 && microCount >= devices.length / 2;
+
+    return {
+      ok: true,
+      brand: 'foxess',
+      architectureType: isMicroPlant ? 'microinverter' : 'string_mppt',
+      summaryText: isMicroPlant
+        ? `${devices.length} microinversor(es) FoxESS · ${totalChannels} placa(s) monitorada(s)`
+        : `${devices.length} inversor(es) string · ${totalChannels} entrada(s) MPPT lida(s)`,
+      note: isMicroPlant
+        ? 'Telemetria real por placa via FoxESS OpenAPI (leitura individual de potência, tensão e corrente em cada entrada PV).'
+        : 'Inversores string FoxESS monitoram por entrada MPPT (PV1, PV2...). Como as placas ficam em série na mesma string, a medição individual por placa só existe em microinversores ou otimizadores.',
+      devices,
+      liveMetrics,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'foxess',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        err instanceof Error ? err.message : 'Erro ao consultar strings MPPT FoxESS.',
+    };
+  }
+}
+
+// ===========================================================================
+// 3. GROWATT OPENAPI V1 — HISTORY & MPPT STRINGS
+// ===========================================================================
+async function fetchGrowattHistory(
+  plantId: string,
+  period: HistoryPeriod,
+  dateInput: string | undefined,
+  fetchedAt: string
+): Promise<PlantHistoryResult> {
+  const token = getEnv('GROWATT_API_TOKEN');
+  if (!token) {
+    return {
+      ok: false,
+      brand: 'growatt',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'Growatt OpenAPI v1',
+      dateLabel: '',
+      fetchedAt,
+      message: 'Growatt não configurada no servidor.',
+    };
+  }
+
+  const dp = getBrazilDateParts(dateInput);
+  const headers = { token, Accept: 'application/json' };
+
+  try {
+    if (period === 'day') {
+      const resp = await fetchJsonWithTimeout(
+        `${GROWATT_BASE_URL}/v1/plant/power?plant_id=${encodeURIComponent(
+          plantId
+        )}&date=${encodeURIComponent(dp.isoDate)}`,
+        { method: 'GET', headers }
+      );
+      const errCode = safeNumber(resp.data.error_code, -1);
+      if (resp.status >= 400 || errCode !== 0) {
+        const msg = safeString(resp.data.error_msg, `HTTP ${resp.status}`);
+        throw new Error(
+          msg.toLowerCase().includes('frequently')
+            ? 'Growatt limita 1 consulta a cada 5 minutos. Aguarde e tente novamente.'
+            : `Growatt OpenAPI retornou erro: ${msg}`
+        );
+      }
+
+      const payload = (resp.data.data as Record<string, unknown>) ?? {};
+      const powers = Array.isArray(payload.powers)
+        ? (payload.powers as Record<string, unknown>[])
+        : [];
+
+      const byHour = new Map<number, { sum: number; count: number }>();
+      for (const p of powers) {
+        const timeStr = safeString(p.time);
+        const match = timeStr.match(/\b(\d{2}):\d{2}/);
+        if (!match) continue;
+        const hr = Number(match[1]);
+        const rawW = safeNumber(p.power, 0);
+        const kw = rawW > 50 ? rawW / 1000 : rawW;
+        const prev = byHour.get(hr) ?? { sum: 0, count: 0 };
+        prev.sum += kw;
+        prev.count += 1;
+        byHour.set(hr, prev);
+      }
+
+      const points: HistoryDataPoint[] = [];
+      for (let h = 5; h <= 20; h += 1) {
+        const b = byHour.get(h);
+        const val = b && b.count > 0 ? round2(b.sum / b.count) : 0;
+        points.push({
+          label: `${String(h).padStart(2, '0')}h`,
+          value: val,
+          sublabel: `${dp.brDate} · ${String(h).padStart(2, '0')}:00`,
+        });
+      }
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kW');
+      return {
+        ok: true,
+        brand: 'growatt',
+        period,
+        unit: 'kW',
+        totalKwh,
+        peakValue,
+        points,
+        source: 'Growatt OpenAPI v1',
+        dateLabel: `Dia ${dp.brDate}`,
+        fetchedAt,
+      };
+    }
+
+    const byKey = new Map<string, number>();
+
+    if (period === 'month') {
+      // Growatt OpenAPI v1 limits time_unit=day to <= 7 days per call; split month into 7-day chunks
+      const daysInMonth = new Date(Date.UTC(dp.year, dp.month, 0)).getUTCDate();
+      const todayParts = getBrazilDateParts();
+      const maxDay =
+        dp.year === todayParts.year && dp.month === todayParts.month
+          ? Math.min(daysInMonth, todayParts.day)
+          : daysInMonth;
+
+      const ranges: Array<{ start: string; end: string }> = [];
+      for (let d = 1; d <= maxDay; d += 7) {
+        const endD = Math.min(d + 6, maxDay);
+        ranges.push({
+          start: `${dp.yearMonth}-${String(d).padStart(2, '0')}`,
+          end: `${dp.yearMonth}-${String(endD).padStart(2, '0')}`,
+        });
+      }
+
+      const chunkResults = await Promise.all(
+        ranges.map((r) =>
+          fetchJsonWithTimeout(
+            `${GROWATT_BASE_URL}/v1/plant/energy?plant_id=${encodeURIComponent(
+              plantId
+            )}&start_date=${encodeURIComponent(r.start)}&end_date=${encodeURIComponent(
+              r.end
+            )}&time_unit=day&page=1&perpage=20`,
+            { method: 'GET', headers }
+          )
+        )
+      );
+
+      let hadSuccess = false;
+      let firstError = '';
+      for (const resp of chunkResults) {
+        const errCode = safeNumber(resp.data.error_code, -1);
+        if (resp.status >= 400 || errCode !== 0) {
+          if (!firstError) {
+            firstError = safeString(resp.data.error_msg, `HTTP ${resp.status}`);
+          }
+          continue;
+        }
+        hadSuccess = true;
+        const payload = (resp.data.data as Record<string, unknown>) ?? {};
+        const energys = Array.isArray(payload.energys)
+          ? (payload.energys as Record<string, unknown>[])
+          : [];
+        for (const item of energys) {
+          const key = safeString(item.date);
+          if (key) {
+            byKey.set(key, round2(safeNumber(item.energy, 0)));
+          }
+        }
+      }
+
+      if (!hadSuccess && firstError) {
+        throw new Error(
+          firstError.toLowerCase().includes('frequently')
+            ? 'Growatt limita 1 consulta a cada 5 minutos. Aguarde e tente novamente.'
+            : `Growatt OpenAPI retornou erro: ${firstError}`
+        );
+      }
+    } else {
+      const startDate =
+        period === 'week'
+          ? shiftIsoDate(dp.isoDate, -6)
+          : `${dp.yearStr}-01-01`;
+      const endDate =
+        period === 'year' ? `${dp.yearStr}-12-31` : dp.isoDate;
+      const timeUnit = period === 'year' ? 'month' : 'day';
+
+      const resp = await fetchJsonWithTimeout(
+        `${GROWATT_BASE_URL}/v1/plant/energy?plant_id=${encodeURIComponent(
+          plantId
+        )}&start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(
+          endDate
+        )}&time_unit=${timeUnit}&page=1&perpage=50`,
+        { method: 'GET', headers }
+      );
+      const errCode = safeNumber(resp.data.error_code, -1);
+      if (resp.status >= 400 || errCode !== 0) {
+        const msg = safeString(resp.data.error_msg, `HTTP ${resp.status}`);
+        throw new Error(
+          msg.toLowerCase().includes('frequently')
+            ? 'Growatt limita 1 consulta a cada 5 minutos. Aguarde e tente novamente.'
+            : `Growatt OpenAPI retornou erro: ${msg}`
+        );
+      }
+
+      const payload = (resp.data.data as Record<string, unknown>) ?? {};
+      const energys = Array.isArray(payload.energys)
+        ? (payload.energys as Record<string, unknown>[])
+        : [];
+
+      for (const item of energys) {
+        const key = safeString(item.date);
+        if (key) {
+          byKey.set(key, round2(safeNumber(item.energy, 0)));
+        }
+      }
+    }
+
+    let points: HistoryDataPoint[] = [];
+    let dateLabel = '';
+
+    if (period === 'week') {
+      for (let i = -6; i <= 0; i += 1) {
+        const dIso = shiftIsoDate(dp.isoDate, i);
+        points.push({
+          label: formatWeekdayLabel(dIso),
+          value: byKey.get(dIso) ?? 0,
+          sublabel: dIso.split('-').reverse().join('/'),
+        });
+      }
+      dateLabel = `Últimos 7 dias (até ${dp.brDate})`;
+    } else if (period === 'month') {
+      const daysInMonth = new Date(Date.UTC(dp.year, dp.month, 0)).getUTCDate();
+      for (let d = 1; d <= daysInMonth; d += 1) {
+        const dd = String(d).padStart(2, '0');
+        const dIso = `${dp.yearMonth}-${dd}`;
+        points.push({
+          label: dd,
+          value: byKey.get(dIso) ?? 0,
+          sublabel: `${dd}/${String(dp.month).padStart(2, '0')}/${dp.year}`,
+        });
+      }
+      dateLabel = `${MONTH_NAMES[dp.month - 1]} ${dp.year}`;
+    } else {
+      points = MONTH_ABBR.map((abbr, idx) => {
+        const ym = `${dp.yearStr}-${String(idx + 1).padStart(2, '0')}`;
+        return {
+          label: abbr,
+          value: byKey.get(ym) ?? byKey.get(`${ym}-01`) ?? 0,
+          sublabel: `${MONTH_NAMES[idx]} ${dp.year}`,
+        };
+      });
+      dateLabel = `Ano ${dp.year}`;
+    }
+
+    const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+    return {
+      ok: true,
+      brand: 'growatt',
+      period,
+      unit: 'kWh',
+      totalKwh,
+      peakValue,
+      points,
+      source: 'Growatt OpenAPI v1',
+      dateLabel,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'growatt',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'Growatt OpenAPI v1',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: err instanceof Error ? err.message : 'Erro ao consultar histórico Growatt.',
+    };
+  }
+}
+
+async function fetchGrowattArchitecture(
+  plantId: string,
+  fetchedAt: string
+): Promise<PlantArchitectureResult> {
+  const token = getEnv('GROWATT_API_TOKEN');
+  if (!token) {
+    return {
+      ok: false,
+      brand: 'growatt',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message: 'Growatt não configurada no servidor.',
+    };
+  }
+
+  const headers = { token, Accept: 'application/json' };
+  try {
+    const listResp = await fetchJsonWithTimeout(
+      `${GROWATT_BASE_URL}/v1/device/list?plant_id=${encodeURIComponent(
+        plantId
+      )}&page=1&perpage=20`,
+      { method: 'GET', headers }
+    );
+    const errCode = safeNumber(listResp.data.error_code, -1);
+    if (listResp.status >= 400 || errCode !== 0) {
+      const msg = safeString(listResp.data.error_msg, `HTTP ${listResp.status}`);
+      return {
+        ok: false,
+        brand: 'growatt',
+        architectureType: 'string_mppt',
+        summaryText: '',
+        devices: [],
+        fetchedAt,
+        message: msg.toLowerCase().includes('frequently')
+          ? 'Growatt limita 1 consulta a cada 5 minutos. Aguarde e tente novamente.'
+          : `Growatt retornou erro ao listar inversores: ${msg}`,
+      };
+    }
+
+    const payload = (listResp.data.data as Record<string, unknown>) ?? {};
+    const rawDevs = Array.isArray(payload.devices)
+      ? (payload.devices as Record<string, unknown>[])
+      : [];
+
+    let totalChannels = 0;
+    let microCount = 0;
+    const offlineDeviceIds = new Set<string>();
+
+    const devices: DeviceArchitectureNode[] = await Promise.all(
+      rawDevs.slice(0, 8).map(async (dev) => {
+        const sn = safeString(dev.device_sn, 'GRW');
+        const devType = safeNumber(dev.type, 1);
+        const rawStatus = safeNumber(dev.status, 1);
+        const model = safeString(dev.model, `Inversor Growatt (tipo ${devType})`);
+
+        // Growatt OpenAPI v1 uses POST form-urlencoded for TLX/MIN/MAX/MIX last_data and GET for legacy inverter
+        const attempts: Array<() => Promise<{ status: number; data: Record<string, unknown> }>> = [
+          () =>
+            fetchJsonWithTimeout(
+              `${GROWATT_BASE_URL}/v1/device/min/min_last_data`,
+              {
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: `tlx_sn=${encodeURIComponent(sn)}`,
+              }
+            ),
+          () =>
+            fetchJsonWithTimeout(
+              `${GROWATT_BASE_URL}/v1/device/tlx/tlx_last_data`,
+              {
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: `tlx_sn=${encodeURIComponent(sn)}`,
+              }
+            ),
+          () =>
+            fetchJsonWithTimeout(
+              `${GROWATT_BASE_URL}/v1/device/max/max_last_data`,
+              {
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: `max_sn=${encodeURIComponent(sn)}`,
+              }
+            ),
+          () =>
+            fetchJsonWithTimeout(
+              `${GROWATT_BASE_URL}/v1/device/inverter/last_new_data?device_sn=${encodeURIComponent(
+                sn
+              )}`,
+              { method: 'GET', headers }
+            ),
+          () =>
+            fetchJsonWithTimeout(
+              `${GROWATT_BASE_URL}/v1/device/mix/mix_last_data`,
+              {
+                method: 'POST',
+                headers: {
+                  ...headers,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: `mix_sn=${encodeURIComponent(sn)}`,
+              }
+            ),
+        ];
+
+        let lastData: Record<string, unknown> = {};
+        for (const runAttempt of attempts) {
+          const r = await runAttempt().catch(() => ({
+            status: 500,
+            data: {} as Record<string, unknown>,
+          }));
+          if (
+            r.status < 400 &&
+            safeNumber(r.data.error_code, -1) === 0 &&
+            r.data.data &&
+            typeof r.data.data === 'object'
+          ) {
+            const candidate = r.data.data as Record<string, unknown>;
+            if (
+              candidate.vpv1 !== undefined ||
+              candidate.ppv1 !== undefined ||
+              candidate.ipv1 !== undefined ||
+              candidate.pac !== undefined
+            ) {
+              lastData = candidate;
+              break;
+            }
+          }
+        }
+
+        const rawInputs: Array<{
+          index: number;
+          voltageV?: number;
+          currentA?: number;
+          powerW?: number;
+        }> = [];
+        const activeVoltages: number[] = [];
+
+        for (let i = 1; i <= 6; i += 1) {
+          const hasV = lastData[`vpv${i}`] !== undefined && lastData[`vpv${i}`] !== null;
+          const hasC = lastData[`ipv${i}`] !== undefined && lastData[`ipv${i}`] !== null;
+          const hasP = lastData[`ppv${i}`] !== undefined && lastData[`ppv${i}`] !== null;
+          if (!hasV && !hasC && !hasP) continue;
+
+          const voltageV = hasV ? round2(safeNumber(lastData[`vpv${i}`], 0)) : undefined;
+          const currentA = hasC ? round2(safeNumber(lastData[`ipv${i}`], 0)) : undefined;
+          const powerW = hasP
+            ? Math.round(safeNumber(lastData[`ppv${i}`], 0))
+            : voltageV !== undefined && currentA !== undefined
+              ? Math.round(voltageV * currentA)
+              : undefined;
+
+          if (voltageV !== undefined && voltageV > 5) {
+            activeVoltages.push(voltageV);
+          }
+          rawInputs.push({ index: i, voltageV, currentA, powerW });
+        }
+
+        const isMicro = detectMicroinverterByModelOrVoltage(
+          'growatt',
+          model,
+          activeVoltages
+        );
+        if (isMicro) microCount += 1;
+
+        const expectedMinInputs = isMicro ? 4 : 2;
+        const byIndex = new Map(rawInputs.map((r) => [r.index, r]));
+        const channels: ModuleChannelInfo[] = [];
+
+        for (let i = 1; i <= 6; i += 1) {
+          const inp = byIndex.get(i);
+          if (
+            !inp &&
+            !(isMicro && rawInputs.length > 0 && i <= expectedMinInputs)
+          ) {
+            continue;
+          }
+          if (
+            i <= expectedMinInputs ||
+            (inp && ((inp.voltageV ?? 0) > 1 || (inp.powerW ?? 0) > 1))
+          ) {
+            channels.push({
+              channel: isMicro ? `Placa ${i}` : `String MPPT ${i}`,
+              sublabel: `Entrada PV${i}`,
+              voltageV: inp?.voltageV ?? 0,
+              currentA: inp?.currentA ?? 0,
+              powerW: inp?.powerW ?? 0,
+              status: 'online',
+            });
+          }
+        }
+
+        totalChannels += channels.length;
+        const devStatus: ServerPlantStatus =
+          rawStatus === 1
+            ? 'online'
+            : rawStatus === 2 || rawStatus === 3
+              ? 'warning'
+              : 'offline';
+        if (devStatus === 'offline') {
+          offlineDeviceIds.add(sn);
+        }
+
+        return {
+          id: sn,
+          name: isMicro ? `Microinversor Growatt ${sn}` : `Growatt ${sn}`,
+          model,
+          role: isMicro ? 'microinverter' : 'inverter',
+          parentId: safeString(dev.datalogger_sn) || undefined,
+          status: devStatus,
+          channels,
+        };
+      })
+    );
+
+    evaluateChannelHealthAcrossPlant(devices, offlineDeviceIds);
+
+    let sumGrowattW = 0;
+    for (const dev of devices) {
+      for (const ch of dev.channels) {
+        if (typeof ch.powerW === 'number' && ch.powerW > 0) {
+          sumGrowattW += ch.powerW;
+        }
+      }
+    }
+
+    const liveMetrics: PlantLiveMetrics | undefined =
+      sumGrowattW > 0
+        ? { currentPowerKw: round2(sumGrowattW / 1000) }
+        : undefined;
+
+    const isMicroPlant = microCount > 0 && microCount >= devices.length / 2;
+
+    return {
+      ok: true,
+      brand: 'growatt',
+      architectureType: isMicroPlant ? 'microinverter' : 'string_mppt',
+      summaryText: isMicroPlant
+        ? `${devices.length} microinversor(es) Growatt · ${totalChannels} placa(s) monitorada(s)`
+        : `${devices.length} inversor(es) string · ${totalChannels} entrada(s) MPPT lida(s)`,
+      note: isMicroPlant
+        ? 'Telemetria real por placa via Growatt OpenAPI v1 (microinversores com leitura individual por entrada PV).'
+        : 'Inversores string Growatt monitoram por entrada MPPT (PV1–PV4). Como as placas ficam ligadas em série na string, a medição individual por placa só existe em microinversores ou otimizadores.',
+      devices,
+      liveMetrics,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'growatt',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar strings MPPT na Growatt.',
+    };
+  }
+}
+
+// ===========================================================================
+// 4. GOODWE SEMS+ — HISTORY & MPPT STRINGS
+// ===========================================================================
+async function fetchGoodWeHistory(
+  stationId: string,
+  period: HistoryPeriod,
+  dateInput: string | undefined,
+  fetchedAt: string
+): Promise<PlantHistoryResult> {
+  const sessionRes = await getGoodWeSemsPlusSession();
+  const dp = getBrazilDateParts(dateInput);
+
+  if (!sessionRes.ok) {
+    return {
+      ok: false,
+      brand: 'goodwe',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'GoodWe SEMS+',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: sessionRes.error,
+    };
+  }
+
+  const { gatewayHost, authTokenHeader, buildXSignature } = sessionRes.session;
+  const semsPlantApi = `${gatewayHost}/web/sems/sems-plant/api`;
+  const semsWebHost = `${gatewayHost}/web/sems/semsportal`;
+
+  const callSems = async (
+    url: string,
+    body: Record<string, unknown>
+  ): Promise<{ status: number; data: Record<string, unknown> }> => {
+    return fetchJsonWithTimeout(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        token: authTokenHeader,
+        'X-Signature': buildXSignature(),
+      },
+      body: JSON.stringify(body),
+    }).catch(() => ({ status: 500, data: {} as Record<string, unknown> }));
+  };
+
+  const extractSeriesPairs = (
+    raw: Record<string, unknown>
+  ): Array<{ x: string; y: number }> => {
+    const d =
+      raw.data && typeof raw.data === 'object'
+        ? (raw.data as Record<string, unknown>)
+        : raw;
+
+    // Shape A: { lines: [{ key, xy: [{ x, y }] }] }
+    const lines = Array.isArray(d.lines)
+      ? (d.lines as Record<string, unknown>[])
+      : [];
+    const pvLine =
+      lines.find(
+        (l) =>
+          Array.isArray(l.xy) &&
+          (l.xy as unknown[]).length > 0 &&
+          /pv|gen|prod|power|solar|pac|eday|e_day/i.test(
+            safeString(l.key || l.label || l.name)
+          )
+      ) ??
+      lines.find((l) => Array.isArray(l.xy) && (l.xy as unknown[]).length > 0);
+    if (Array.isArray(pvLine?.xy) && (pvLine.xy as unknown[]).length > 0) {
+      return (pvLine.xy as Record<string, unknown>[]).map((pt) => ({
+        x: safeString(pt.x || pt.time || pt.date),
+        y: safeNumber(pt.y ?? pt.value ?? pt.power ?? pt.energy, 0),
+      }));
+    }
+
+    // Shape B: SEMS+ { xAxis/timeList/dates: string[], pv/generation/power/energy/list: number[] }
+    const xAxis = Array.isArray(d.xAxis)
+      ? d.xAxis
+      : Array.isArray(d.timeList)
+        ? d.timeList
+        : Array.isArray(d.dates)
+          ? d.dates
+          : Array.isArray(d.times)
+            ? d.times
+            : null;
+    if (xAxis && xAxis.length > 0) {
+      const ySeries =
+        (Array.isArray(d.pv) && d.pv) ||
+        (Array.isArray(d.pvList) && d.pvList) ||
+        (Array.isArray(d.generation) && d.generation) ||
+        (Array.isArray(d.power) && d.power) ||
+        (Array.isArray(d.energy) && d.energy) ||
+        (Array.isArray(d.eDay) && d.eDay) ||
+        (Array.isArray(d.values) && d.values) ||
+        null;
+      if (ySeries && ySeries.length > 0) {
+        return xAxis.map((x, idx) => ({
+          x: safeString(x),
+          y: safeNumber(ySeries[idx], 0),
+        }));
+      }
+    }
+
+    // Shape C: Array of objects in data / list / records / statistics / chartData
+    const listCandidates = [
+      raw.data,
+      d.list,
+      d.records,
+      d.statistics,
+      d.chartData,
+      d.powerList,
+      d.energyList,
+      d.dataList,
+    ];
+    for (const candidate of listCandidates) {
+      if (Array.isArray(candidate) && candidate.length > 0) {
+        const mapped = (candidate as Record<string, unknown>[])
+          .map((item) => ({
+            x: safeString(
+              item.x ||
+                item.date ||
+                item.time ||
+                item.timeStr ||
+                item.dateStr ||
+                item.label
+            ),
+            y: safeNumber(
+              item.pv ??
+                item.generation ??
+                item.eDay ??
+                item.energy ??
+                item.power ??
+                item.pac ??
+                item.y ??
+                item.value,
+              0
+            ),
+          }))
+          .filter((p) => p.x.length > 0);
+        if (mapped.length > 0) return mapped;
+      }
+    }
+
+    return [];
+  };
+
+  try {
+    if (period === 'day') {
+      const candidates: Array<{ url: string; body: Record<string, unknown> }> = [
+        {
+          url: `${semsPlantApi}/stations/statistics`,
+          body: {
+            stationId,
+            date: dp.isoDate,
+            type: 1,
+            dateType: 'DAY',
+            range: 1,
+          },
+        },
+        {
+          url: `${semsPlantApi}/stations/statistics`,
+          body: {
+            stationId,
+            date: dp.isoDate,
+            dateType: 1,
+          },
+        },
+        {
+          url: `${semsWebHost}/api/v2/Charts/GetChartByPlant`,
+          body: {
+            id: stationId,
+            date: dp.isoDate,
+            range: 1,
+            chartIndexId: '7',
+            isDetailFull: false,
+          },
+        },
+        {
+          url: `${semsWebHost}/api/v2/Charts/GetChartByPlant`,
+          body: {
+            id: stationId,
+            date: dp.isoDate,
+            range: 1,
+            chartIndexId: '1',
+            isDetailFull: false,
+          },
+        },
+      ];
+
+      for (const c of candidates) {
+        const resp = await callSems(c.url, c.body);
+        const code = safeString(resp.data.code);
+        if (resp.status >= 400 || (code !== '00000' && code !== '0' && code !== '200')) {
+          continue;
+        }
+        const pairs = extractSeriesPairs(resp.data);
+        if (pairs.length > 0) {
+          const byHour = new Map<number, { sum: number; count: number }>();
+          for (const item of pairs) {
+            const m = item.x.match(/(\d{1,2}):\d{2}/);
+            const hr = m ? Number(m[1]) : Number(item.x);
+            if (!Number.isFinite(hr) || hr < 0 || hr > 23) continue;
+            const kw = item.y > 100 ? item.y / 1000 : item.y;
+            const prev = byHour.get(hr) ?? { sum: 0, count: 0 };
+            prev.sum += kw;
+            prev.count += 1;
+            byHour.set(hr, prev);
+          }
+
+          if (byHour.size > 0) {
+            const points: HistoryDataPoint[] = [];
+            for (let h = 5; h <= 20; h += 1) {
+              const b = byHour.get(h);
+              points.push({
+                label: `${String(h).padStart(2, '0')}h`,
+                value: b && b.count > 0 ? round2(b.sum / b.count) : 0,
+                sublabel: `${dp.brDate} · ${String(h).padStart(2, '0')}:00`,
+              });
+            }
+            const { totalKwh, peakValue } = summarizePoints(points, 'kW');
+            return {
+              ok: true,
+              brand: 'goodwe',
+              period,
+              unit: 'kW',
+              totalKwh,
+              peakValue,
+              points,
+              source: 'GoodWe SEMS+',
+              dateLabel: `Dia ${dp.brDate}`,
+              fetchedAt,
+            };
+          }
+        }
+      }
+    } else {
+      const range = period === 'year' ? 3 : 2;
+      const dateStr = period === 'year' ? dp.yearStr : dp.yearMonth;
+      const dateTypeText = period === 'year' ? 'YEAR' : 'MONTH';
+
+      const candidates: Array<{ url: string; body: Record<string, unknown> }> = [
+        {
+          url: `${semsPlantApi}/stations/statistics`,
+          body: {
+            stationId,
+            date: dateStr,
+            type: range,
+            dateType: dateTypeText,
+            range,
+          },
+        },
+        {
+          url: `${semsPlantApi}/stations/statistics`,
+          body: {
+            stationId,
+            date: dp.isoDate,
+            dateType: range,
+          },
+        },
+        {
+          url: `${semsWebHost}/api/v2/Charts/GetChartByPlant`,
+          body: {
+            id: stationId,
+            date: dp.isoDate,
+            range,
+            chartIndexId: '7',
+            isDetailFull: false,
+          },
+        },
+        {
+          url: `${semsWebHost}/api/v2/Charts/GetChartByPlant`,
+          body: {
+            id: stationId,
+            date: dp.isoDate,
+            range,
+            chartIndexId: '3',
+            isDetailFull: false,
+          },
+        },
+      ];
+
+      for (const c of candidates) {
+        const resp = await callSems(c.url, c.body);
+        const code = safeString(resp.data.code);
+        if (resp.status >= 400 || (code !== '00000' && code !== '0' && code !== '200')) {
+          continue;
+        }
+        const pairs = extractSeriesPairs(resp.data);
+        if (pairs.length > 0) {
+          const valMap = new Map<string, number>();
+          for (const pt of pairs) {
+            const x = pt.x;
+            const y = round2(pt.y);
+            if (x) {
+              valMap.set(x, y);
+              const slash = x.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+              if (slash) {
+                valMap.set(`${slash[3]}-${slash[1]}-${slash[2]}`, y);
+                valMap.set(`${slash[3]}-${slash[2]}-${slash[1]}`, y);
+              }
+              const ymSlash = x.match(/^(\d{2})\/(\d{4})$/);
+              if (ymSlash) {
+                valMap.set(`${ymSlash[2]}-${ymSlash[1]}`, y);
+              }
+            }
+          }
+
+          let points: HistoryDataPoint[] = [];
+          let dateLabel = '';
+          if (period === 'week') {
+            for (let i = -6; i <= 0; i += 1) {
+              const dIso = shiftIsoDate(dp.isoDate, i);
+              const dayNum = String(Number(dIso.slice(-2)));
+              const dd = dIso.slice(-2);
+              points.push({
+                label: formatWeekdayLabel(dIso),
+                value: valMap.get(dIso) ?? valMap.get(dd) ?? valMap.get(dayNum) ?? 0,
+                sublabel: dIso.split('-').reverse().join('/'),
+              });
+            }
+            dateLabel = `Últimos 7 dias (até ${dp.brDate})`;
+          } else if (period === 'month') {
+            const daysInMonth = new Date(Date.UTC(dp.year, dp.month, 0)).getUTCDate();
+            for (let day = 1; day <= daysInMonth; day += 1) {
+              const dd = String(day).padStart(2, '0');
+              const dIso = `${dp.yearMonth}-${dd}`;
+              points.push({
+                label: dd,
+                value: valMap.get(dIso) ?? valMap.get(dd) ?? valMap.get(String(day)) ?? 0,
+                sublabel: `${dd}/${String(dp.month).padStart(2, '0')}/${dp.year}`,
+              });
+            }
+            dateLabel = `${MONTH_NAMES[dp.month - 1]} ${dp.year}`;
+          } else {
+            points = MONTH_ABBR.map((abbr, idx) => {
+              const mNum = String(idx + 1);
+              const mm = mNum.padStart(2, '0');
+              const ym = `${dp.yearStr}-${mm}`;
+              return {
+                label: abbr,
+                value: valMap.get(ym) ?? valMap.get(mm) ?? valMap.get(mNum) ?? 0,
+                sublabel: `${MONTH_NAMES[idx]} ${dp.year}`,
+              };
+            });
+            dateLabel = `Ano ${dp.year}`;
+          }
+
+          const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+          return {
+            ok: true,
+            brand: 'goodwe',
+            period,
+            unit: 'kWh',
+            totalKwh,
+            peakValue,
+            points,
+            source: 'GoodWe SEMS+',
+            dateLabel,
+            fetchedAt,
+          };
+        }
+      }
+    }
+
+    return {
+      ok: false,
+      brand: 'goodwe',
+      period,
+      unit: period === 'day' ? 'kW' : 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'GoodWe SEMS+',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message:
+        'A GoodWe SEMS+ não retornou série histórica detalhada para este período nesta usina.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'goodwe',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'GoodWe SEMS+',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message:
+        err instanceof Error ? err.message : 'Erro ao consultar histórico GoodWe SEMS+.',
+    };
+  }
+}
+
+async function fetchGoodWeArchitecture(
+  stationId: string,
+  fetchedAt: string
+): Promise<PlantArchitectureResult> {
+  const sessionRes = await getGoodWeSemsPlusSession();
+  if (!sessionRes.ok) {
+    return {
+      ok: false,
+      brand: 'goodwe',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message: sessionRes.error,
+    };
+  }
+
+  const { gatewayHost, authTokenHeader, buildXSignature } = sessionRes.session;
+  const semsPlantApi = `${gatewayHost}/web/sems/sems-plant/api`;
+  const semsWebHost = `${gatewayHost}/web/sems/semsportal`;
+
+  const makeHeaders = () => ({
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    token: authTokenHeader,
+    'X-Signature': buildXSignature(),
+  });
+
+  try {
+    // 1. Query SEMS+ device list endpoints + direct US/global SEMS monitor detail in parallel
+    const [
+      semsPageResp,
+      semsDevicesPageResp,
+      semsByTypeResp,
+      v3UsResp,
+      v2DetailResp,
+      v3DetailResp,
+    ] = await Promise.all([
+      fetchJsonWithTimeout(`${semsPlantApi}/web/device/station/page`, {
+        method: 'POST',
+        headers: makeHeaders(),
+        body: JSON.stringify({
+          stationId,
+          current: 1,
+          size: 20,
+          pageNum: 1,
+          pageSize: 20,
+        }),
+      }).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+      fetchJsonWithTimeout(`${semsPlantApi}/devices/page`, {
+        method: 'POST',
+        headers: makeHeaders(),
+        body: JSON.stringify({
+          stationId,
+          current: 1,
+          size: 20,
+        }),
+      }).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+      fetchJsonWithTimeout(
+        `${semsPlantApi}/web/device/station/getDevicesByType?stationId=${encodeURIComponent(
+          stationId
+        )}`,
+        { method: 'GET', headers: makeHeaders() }
+      ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+      fetchJsonWithTimeout(
+        `https://us.semsportal.com/api/v3/PowerStation/GetMonitorDetailByPowerstationId`,
+        {
+          method: 'POST',
+          headers: makeHeaders(),
+          body: JSON.stringify({ powerStationId: stationId }),
+        }
+      ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+      fetchJsonWithTimeout(
+        `${semsWebHost}/api/v2/PowerStation/GetMonitorDetailByPowerstationId`,
+        {
+          method: 'POST',
+          headers: makeHeaders(),
+          body: JSON.stringify({ powerStationId: stationId }),
+        }
+      ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+      fetchJsonWithTimeout(
+        `${semsWebHost}/api/v3/PowerStation/GetMonitorDetailByPowerstationId`,
+        {
+          method: 'POST',
+          headers: makeHeaders(),
+          body: JSON.stringify({ powerStationId: stationId }),
+        }
+      ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+    ]);
+
+    const extractInverters = (
+      resp: { data: Record<string, unknown> }
+    ): Record<string, unknown>[] => {
+      const d =
+        resp.data.data && typeof resp.data.data === 'object'
+          ? (resp.data.data as Record<string, unknown>)
+          : {};
+      if (Array.isArray(d.inverter) && d.inverter.length > 0) {
+        return d.inverter as Record<string, unknown>[];
+      }
+      return [];
+    };
+
+    const legacyInverters =
+      extractInverters(v3UsResp).length > 0
+        ? extractInverters(v3UsResp)
+        : extractInverters(v2DetailResp).length > 0
+          ? extractInverters(v2DetailResp)
+          : extractInverters(v3DetailResp);
+
+    if (legacyInverters.length > 0) {
+      let totalStrings = 0;
+      let microCount = 0;
+      const offlineIds = new Set<string>();
+
+      const devices: DeviceArchitectureNode[] = legacyInverters.map((inv, idx) => {
+        const sn = safeString(inv.sn || inv.inverterSn, `GW-${idx + 1}`);
+        const model = safeString(
+          inv.name || inv.model_type || inv.model,
+          'Inversor GoodWe'
+        );
+        const statusNum = safeNumber(inv.status, 1);
+        const dObj =
+          inv.d && typeof inv.d === 'object'
+            ? (inv.d as Record<string, unknown>)
+            : {};
+        const dict =
+          inv.dict && typeof inv.dict === 'object'
+            ? (inv.dict as Record<string, unknown>)
+            : {};
+        const left = Array.isArray(dict.left)
+          ? (dict.left as Record<string, unknown>[])
+          : [];
+
+        const rawInputs: Array<{
+          index: number;
+          voltageV?: number;
+          currentA?: number;
+          powerW?: number;
+        }> = [];
+        const activeVoltages: number[] = [];
+
+        for (let i = 1; i <= 4; i += 1) {
+          let voltageV: number | undefined;
+          let currentA: number | undefined;
+          const rawV = dObj[`vpv${i}`];
+          const rawI = dObj[`ipv${i}`];
+          if (rawV !== undefined || rawI !== undefined) {
+            voltageV = round2(safeNumber(rawV, 0));
+            currentA = round2(safeNumber(rawI, 0));
+          } else {
+            const pvEntry = left.find((e) =>
+              new RegExp(`^pv${i}\\b`, 'i').test(safeString(e.key || e.title))
+            );
+            if (pvEntry) {
+              const valStr = safeString(pvEntry.value);
+              const vMatch = valStr.match(/([\d.]+)\s*V/i);
+              const aMatch = valStr.match(/([\d.]+)\s*A/i);
+              voltageV = vMatch ? round2(Number(vMatch[1])) : undefined;
+              currentA = aMatch ? round2(Number(aMatch[1])) : undefined;
+            }
+          }
+
+          if (voltageV === undefined && currentA === undefined) continue;
+          const powerW =
+            voltageV !== undefined && currentA !== undefined
+              ? Math.round(voltageV * currentA)
+              : undefined;
+          if (voltageV !== undefined && voltageV > 5) {
+            activeVoltages.push(voltageV);
+          }
+          rawInputs.push({ index: i, voltageV, currentA, powerW });
+        }
+
+        const isMicro = detectMicroinverterByModelOrVoltage(
+          'goodwe',
+          model,
+          activeVoltages
+        );
+        if (isMicro) microCount += 1;
+
+        const channels: ModuleChannelInfo[] = rawInputs
+          .filter(
+            (inp) =>
+              inp.index <= (isMicro ? 4 : 2) ||
+              (inp.voltageV ?? 0) > 1 ||
+              (inp.currentA ?? 0) > 0.1
+          )
+          .map((inp) => ({
+            channel: isMicro ? `Placa ${inp.index}` : `String MPPT ${inp.index}`,
+            sublabel: `Entrada PV${inp.index}`,
+            voltageV: inp.voltageV,
+            currentA: inp.currentA,
+            powerW: inp.powerW,
+            status: 'online' as ServerPlantStatus,
+          }));
+
+        totalStrings += channels.length;
+        if (statusNum === -1) offlineIds.add(sn);
+
+        return {
+          id: sn,
+          name: model,
+          model,
+          role: isMicro ? 'microinverter' : 'inverter',
+          status:
+            statusNum === 1 ? 'online' : statusNum === -1 ? 'offline' : 'warning',
+          channels,
+        };
+      });
+
+      evaluateChannelHealthAcrossPlant(devices, offlineIds);
+      const isMicroPlant = microCount > 0 && microCount >= devices.length / 2;
+
+      return {
+        ok: true,
+        brand: 'goodwe',
+        architectureType: isMicroPlant ? 'microinverter' : 'string_mppt',
+        summaryText: isMicroPlant
+          ? `${devices.length} microinversor(es) GoodWe · ${totalStrings} placa(s) monitorada(s)`
+          : `${devices.length} inversor(es) GoodWe · ${totalStrings} entrada(s) MPPT`,
+        note: isMicroPlant
+          ? 'Telemetria real por placa via GoodWe SEMS+.'
+          : 'Inversores string GoodWe monitoram por entrada MPPT (PV1–PV4), sem medição individual placa a placa.',
+        devices,
+        fetchedAt,
+      };
+    }
+
+    // 2. Parse SEMS+ native device list (/web/device/station/page, /devices/page, or getDevicesByType)
+    const extractSemsList = (
+      resp: { data: Record<string, unknown> }
+    ): Record<string, unknown>[] => {
+      const d =
+        resp.data.data && typeof resp.data.data === 'object'
+          ? (resp.data.data as Record<string, unknown>)
+          : {};
+      if (Array.isArray(d.dataList) && d.dataList.length > 0) {
+        return d.dataList as Record<string, unknown>[];
+      }
+      if (Array.isArray(d.records) && d.records.length > 0) {
+        return d.records as Record<string, unknown>[];
+      }
+      if (Array.isArray(d.list) && d.list.length > 0) {
+        return d.list as Record<string, unknown>[];
+      }
+      if (Array.isArray(resp.data.data) && resp.data.data.length > 0) {
+        return resp.data.data as Record<string, unknown>[];
+      }
+      return [];
+    };
+
+    const semsDevsAll =
+      extractSemsList(semsPageResp).length > 0
+        ? extractSemsList(semsPageResp)
+        : extractSemsList(semsDevicesPageResp).length > 0
+          ? extractSemsList(semsDevicesPageResp)
+          : extractSemsList(semsByTypeResp);
+
+    const nonBatteryDevs = semsDevsAll.filter((d) => {
+      const label = safeString(
+        d.deviceName || d.name || d.deviceType || d.model
+      );
+      return !/battery|bateria|rack|meter|medidor|wifi|dongle|logger/i.test(label);
+    });
+    const semsDevs = nonBatteryDevs.length > 0 ? nonBatteryDevs : semsDevsAll;
+
+    if (semsDevs.length > 0) {
+      let totalStrings = 0;
+      const offlineIds = new Set<string>();
+
+      // Try fetching real-time MPPT details per inverter SN from SEMS+ / SEMS v3
+      const invPointResp = await fetchJsonWithTimeout(
+        `https://us.semsportal.com/api/v3/PowerStation/GetInverterAllPoint`,
+        {
+          method: 'POST',
+          headers: makeHeaders(),
+          body: JSON.stringify({ powerStationId: stationId }),
+        }
+      ).catch(() => ({ status: 500, data: {} as Record<string, unknown> }));
+
+      const invPointData =
+        invPointResp.data.data && typeof invPointResp.data.data === 'object'
+          ? (invPointResp.data.data as Record<string, unknown>)
+          : {};
+      const invPointList = Array.isArray(invPointData.inverterPoints)
+        ? (invPointData.inverterPoints as Record<string, unknown>[])
+        : Array.isArray(invPointResp.data.data)
+          ? (invPointResp.data.data as Record<string, unknown>[])
+          : [];
+
+      const devices: DeviceArchitectureNode[] = await Promise.all(
+        semsDevs.slice(0, 6).map(async (dev, idx) => {
+          const sn = safeString(dev.sn || dev.deviceSn || dev.id, `GW-${idx + 1}`);
+          const model = safeString(
+            dev.deviceModel || dev.model || dev.deviceName || dev.name,
+            'Inversor GoodWe'
+          );
+          const displayName = safeString(
+            dev.deviceName || dev.name || model,
+            'Inversor GoodWe'
+          );
+
+          // Try SEMS+ device realtime data endpoint for this SN
+          const [rtResp1, rtResp2] = await Promise.all([
+            fetchJsonWithTimeout(`${semsPlantApi}/devices/realTimeData`, {
+              method: 'POST',
+              headers: makeHeaders(),
+              body: JSON.stringify({ sn, stationId }),
+            }).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+            fetchJsonWithTimeout(
+              `${semsPlantApi}/devices/detail?sn=${encodeURIComponent(sn)}&stationId=${encodeURIComponent(stationId)}`,
+              { method: 'GET', headers: makeHeaders() }
+            ).catch(() => ({ status: 500, data: {} as Record<string, unknown> })),
+          ]);
+
+          const rtObj1 =
+            rtResp1.data.data && typeof rtResp1.data.data === 'object'
+              ? (rtResp1.data.data as Record<string, unknown>)
+              : {};
+          const rtObj2 =
+            rtResp2.data.data && typeof rtResp2.data.data === 'object'
+              ? (rtResp2.data.data as Record<string, unknown>)
+              : {};
+          const pointMatch =
+            invPointList.find((p) => safeString(p.sn) === sn) ?? {};
+
+          const merged: Record<string, unknown> = {
+            ...dev,
+            ...pointMatch,
+            ...rtObj2,
+            ...rtObj1,
+          };
+
+          const statusRaw = safeString(
+            merged.status ??
+              merged.onlineStatus ??
+              merged.runStatus ??
+              merged.connectStatus ??
+              '1'
+          ).toLowerCase();
+          const isOffline =
+            statusRaw === '-1' ||
+            statusRaw === '0' ||
+            statusRaw === 'offline' ||
+            statusRaw === 'off' ||
+            statusRaw === 'disconnected';
+          const isFault =
+            statusRaw === 'fault' ||
+            statusRaw === 'alarm' ||
+            statusRaw === 'error';
+          const isOnline = !isOffline && !isFault;
+
+          const channels: ModuleChannelInfo[] = [];
+          for (let i = 1; i <= 4; i += 1) {
+            const v =
+              merged[`vpv${i}`] ??
+              merged[`pv${i}Voltage`] ??
+              merged[`vPv${i}`] ??
+              merged[`pv${i}_v`];
+            const a =
+              merged[`ipv${i}`] ??
+              merged[`pv${i}Current`] ??
+              merged[`iPv${i}`] ??
+              merged[`pv${i}_i`];
+            const p =
+              merged[`ppv${i}`] ??
+              merged[`pv${i}Power`] ??
+              merged[`pPv${i}`] ??
+              merged[`pv${i}_p`];
+            if (v === undefined && a === undefined && p === undefined) continue;
+            const voltageV = v !== undefined ? round2(safeNumber(v, 0)) : undefined;
+            const currentA = a !== undefined ? round2(safeNumber(a, 0)) : undefined;
+            const powerW =
+              p !== undefined
+                ? Math.round(safeNumber(p, 0))
+                : voltageV !== undefined && currentA !== undefined
+                  ? Math.round(voltageV * currentA)
+                  : undefined;
+            channels.push({
+              channel: `String MPPT ${i}`,
+              sublabel: `Entrada PV${i}`,
+              voltageV,
+              currentA,
+              powerW,
+              status: 'online',
+            });
+          }
+
+          totalStrings += channels.length;
+          if (isOffline) offlineIds.add(sn);
+
+          return {
+            id: sn,
+            name: displayName,
+            model,
+            role: 'inverter' as const,
+            status: isOnline ? 'online' : isOffline ? 'offline' : 'warning',
+            channels,
+          };
+        })
+      );
+
+      evaluateChannelHealthAcrossPlant(devices, offlineIds);
+
+      return {
+        ok: true,
+        brand: 'goodwe',
+        architectureType: 'string_mppt',
+        summaryText:
+          totalStrings > 0
+            ? `${devices.length} inversor(es) GoodWe · ${totalStrings} entrada(s) MPPT`
+            : `${devices.length} inversor(es) GoodWe monitorado(s)`,
+        note:
+          totalStrings > 0
+            ? 'Inversores string GoodWe monitoram por entrada MPPT (PV1–PV4), sem leitura placa a placa.'
+            : 'Inversor string GoodWe identificado via SEMS+. Como inversores string não possuem medição individual placa a placa (apenas no inversor ou por string MPPT quando liberada pela API SEMS+), o status acima reflete a operação do inversor.',
+        devices,
+        fetchedAt,
+      };
+    }
+
+    return {
+      ok: false,
+      brand: 'goodwe',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        'Inversor string GoodWe (SEMS+): este equipamento não possui leitura individual placa a placa e a API SEMS+ não expôs canais MPPT detalhados para esta usina.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'goodwe',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar entradas MPPT na GoodWe SEMS+.',
+    };
+  }
+}
+
+// ===========================================================================
+// 5. DEYE (SOLARMAN BUSINESS / DEYECLOUD) — HISTORY & MPPT STRINGS
+// ===========================================================================
+async function fetchDeyeHistory(
+  stationId: string,
+  period: HistoryPeriod,
+  dateInput: string | undefined,
+  fetchedAt: string
+): Promise<PlantHistoryResult> {
+  const dp = getBrazilDateParts(dateInput);
+  const slmAppId = getEnv('SOLARMAN_APP_ID');
+  const slmSecret = getEnv('SOLARMAN_APP_SECRET');
+  const slmEmail = getEnv('SOLARMAN_EMAIL');
+  const slmPass = getEnv('SOLARMAN_PASSWORD');
+
+  try {
+    if (slmAppId && slmSecret && slmEmail && slmPass) {
+      const passwordHash = crypto
+        .createHash('sha256')
+        .update(slmPass, 'utf8')
+        .digest('hex')
+        .toLowerCase();
+      const tokenResp = await fetchJsonWithTimeout(
+        `${SOLARMAN_BASE_URL}/account/v1.0/token?appId=${encodeURIComponent(
+          slmAppId
+        )}&language=en`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            appSecret: slmSecret,
+            email: slmEmail,
+            password: passwordHash,
+          }),
+        }
+      );
+      const accessToken = safeString(
+        tokenResp.data.access_token || tokenResp.data.accessToken
+      );
+      if (!accessToken) {
+        throw new Error('Falha ao autenticar no SOLARMAN Business.');
+      }
+
+      const timeType = period === 'day' ? 1 : period === 'year' ? 3 : 2;
+      const startTime =
+        period === 'day'
+          ? dp.isoDate
+          : period === 'week'
+            ? shiftIsoDate(dp.isoDate, -6)
+            : period === 'month'
+              ? `${dp.yearMonth}-01`
+              : `${dp.yearStr}-01`;
+      const endTime =
+        period === 'year' ? `${dp.yearStr}-12` : dp.isoDate;
+
+      const histResp = await fetchJsonWithTimeout(
+        `${SOLARMAN_BASE_URL}/station/v1.0/history?appId=${encodeURIComponent(
+          slmAppId
+        )}&language=en`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            stationId: Number.isFinite(Number(stationId))
+              ? Number(stationId)
+              : stationId,
+            timeType,
+            startTime,
+            endTime,
+          }),
+        }
+      );
+      const list = Array.isArray(histResp.data.stationDataItems)
+        ? (histResp.data.stationDataItems as Record<string, unknown>[])
+        : [];
+      const points: HistoryDataPoint[] = list.map((it) => {
+        const val =
+          period === 'day'
+            ? round2(safeNumber(it.generationPower, 0) / 1000)
+            : round2(safeNumber(it.generationValue, 0));
+        const label =
+          period === 'day'
+            ? `${String(safeNumber(it.hour, 0)).padStart(2, '0')}h`
+            : period === 'year'
+              ? MONTH_ABBR[Math.max(0, safeNumber(it.month, 1) - 1)] ?? ''
+              : `${String(safeNumber(it.day, 1)).padStart(2, '0')}/${String(
+                  safeNumber(it.month, dp.month)
+                ).padStart(2, '0')}`;
+        return { label, value: val };
+      });
+      const unit = period === 'day' ? 'kW' : 'kWh';
+      const { totalKwh, peakValue } = summarizePoints(points, unit);
+      return {
+        ok: true,
+        brand: 'deye',
+        period,
+        unit,
+        totalKwh,
+        peakValue,
+        points,
+        source: 'SOLARMAN Business',
+        dateLabel: dp.brDate,
+        fetchedAt,
+      };
+    }
+
+    const deyeAppId = getEnv('DEYE_APP_ID');
+    const deyeSecret = getEnv('DEYE_APP_SECRET');
+    if (deyeAppId && deyeSecret) {
+      const regionKey = (getEnv('DEYE_REGION') || 'us1').toLowerCase();
+      const baseUrl = DEYE_REGIONAL_HOSTS[regionKey] ?? DEYE_REGIONAL_HOSTS.us1;
+      const auth = await obtainDeyeToken(baseUrl, deyeAppId, deyeSecret);
+      if (!auth.token) {
+        throw new Error(auth.error || 'Token DeyeCloud indisponível.');
+      }
+
+      const granularity = period === 'day' ? 1 : period === 'year' ? 3 : 2;
+      const startAt =
+        period === 'day'
+          ? dp.isoDate
+          : period === 'week'
+            ? shiftIsoDate(dp.isoDate, -6)
+            : period === 'month'
+              ? `${dp.yearMonth}-01`
+              : `${dp.yearStr}-01`;
+      const endAt = period === 'year' ? `${dp.yearStr}-12` : dp.isoDate;
+
+      const histResp = await fetchJsonWithTimeout(`${baseUrl}/v1.0/station/history`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          stationId: Number.isFinite(Number(stationId))
+            ? Number(stationId)
+            : stationId,
+          granularity,
+          startAt,
+          endAt,
+        }),
+      });
+      const list = Array.isArray(histResp.data.stationDataItems)
+        ? (histResp.data.stationDataItems as Record<string, unknown>[])
+        : [];
+      const points: HistoryDataPoint[] = list.map((it) => ({
+        label: safeString(it.time || it.dateTime, '-'),
+        value:
+          period === 'day'
+            ? round2(safeNumber(it.generationPower, 0) / 1000)
+            : round2(safeNumber(it.generationValue, 0)),
+      }));
+      const unit = period === 'day' ? 'kW' : 'kWh';
+      const { totalKwh, peakValue } = summarizePoints(points, unit);
+      return {
+        ok: true,
+        brand: 'deye',
+        period,
+        unit,
+        totalKwh,
+        peakValue,
+        points,
+        source: `DeyeCloud (${regionKey})`,
+        dateLabel: dp.brDate,
+        fetchedAt,
+      };
+    }
+
+    return {
+      ok: false,
+      brand: 'deye',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'Deye / SOLARMAN',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: 'Configure SOLARMAN Business ou DeyeCloud nos Secrets para consultar histórico real.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'deye',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source: 'Deye / SOLARMAN',
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message: err instanceof Error ? err.message : 'Erro ao consultar histórico Deye.',
+    };
+  }
+}
+
+async function fetchDeyeArchitecture(
+  stationId: string,
+  fetchedAt: string
+): Promise<PlantArchitectureResult> {
+  const slmAppId = getEnv('SOLARMAN_APP_ID');
+  const slmSecret = getEnv('SOLARMAN_APP_SECRET');
+  const slmEmail = getEnv('SOLARMAN_EMAIL');
+  const slmPass = getEnv('SOLARMAN_PASSWORD');
+
+  const parseDeyeDataList = (
+    items: Record<string, unknown>[]
+  ): Array<{ index: number; voltageV?: number; currentA?: number; powerW?: number }> => {
+    const byIdx = new Map<
+      number,
+      { voltageV?: number; currentA?: number; powerW?: number }
+    >();
+    for (const item of items) {
+      const key = safeString(item.key || item.name).toUpperCase();
+      const val = safeNumber(item.value, NaN);
+      if (!Number.isFinite(val)) continue;
+      // Match DC Voltage PV1 / DC Current PV1 / DC Power PV1 or PV1_V / PV1_I / PV1_P
+      const vMatch = key.match(/(?:DC[_\s]*VOLTAGE[_\s]*PV|PV)(\d+)(?:[_\s]*V(?:OLT)?)?$/) ||
+        key.match(/^DV(\d+)$/);
+      const cMatch = key.match(/(?:DC[_\s]*CURRENT[_\s]*PV|PV)(\d+)(?:[_\s]*(?:I|CURR|A))$/) ||
+        key.match(/^DC(\d+)$/);
+      const pMatch = key.match(/(?:DC[_\s]*POWER[_\s]*PV|PV)(\d+)(?:[_\s]*P(?:OW)?)$/) ||
+        key.match(/^DP(\d+)$/);
+
+      const assign = (idx: number, field: 'voltageV' | 'currentA' | 'powerW', v: number) => {
+        if (idx < 1 || idx > 6) return;
+        const entry = byIdx.get(idx) ?? {};
+        entry[field] = field === 'powerW' ? Math.round(v) : round2(v);
+        byIdx.set(idx, entry);
+      };
+
+      if (key.includes('VOLT') && /PV\s*(\d+)/.test(key)) {
+        const m = key.match(/PV\s*(\d+)/);
+        if (m) assign(Number(m[1]), 'voltageV', val);
+      } else if (key.includes('CURR') && /PV\s*(\d+)/.test(key)) {
+        const m = key.match(/PV\s*(\d+)/);
+        if (m) assign(Number(m[1]), 'currentA', val);
+      } else if (key.includes('POW') && /PV\s*(\d+)/.test(key)) {
+        const m = key.match(/PV\s*(\d+)/);
+        if (m) assign(Number(m[1]), 'powerW', val);
+      } else if (vMatch) {
+        assign(Number(vMatch[1]), 'voltageV', val);
+      } else if (cMatch) {
+        assign(Number(cMatch[1]), 'currentA', val);
+      } else if (pMatch) {
+        assign(Number(pMatch[1]), 'powerW', val);
+      }
+    }
+
+    return Array.from(byIdx.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, d]) => ({
+        index,
+        voltageV: d.voltageV,
+        currentA: d.currentA,
+        powerW:
+          d.powerW ??
+          (d.voltageV !== undefined && d.currentA !== undefined
+            ? Math.round(d.voltageV * d.currentA)
+            : undefined),
+      }));
+  };
+
+  try {
+    if (slmAppId && slmSecret && slmEmail && slmPass) {
+      const passwordHash = crypto
+        .createHash('sha256')
+        .update(slmPass, 'utf8')
+        .digest('hex')
+        .toLowerCase();
+      const tokenResp = await fetchJsonWithTimeout(
+        `${SOLARMAN_BASE_URL}/account/v1.0/token?appId=${encodeURIComponent(
+          slmAppId
+        )}&language=en`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            appSecret: slmSecret,
+            email: slmEmail,
+            password: passwordHash,
+          }),
+        }
+      );
+      const accessToken = safeString(
+        tokenResp.data.access_token || tokenResp.data.accessToken
+      );
+      if (!accessToken) {
+        throw new Error('Falha ao autenticar no SOLARMAN Business.');
+      }
+
+      const devResp = await fetchJsonWithTimeout(
+        `${SOLARMAN_BASE_URL}/station/v1.0/device?appId=${encodeURIComponent(
+          slmAppId
+        )}&language=en`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            stationId: Number.isFinite(Number(stationId))
+              ? Number(stationId)
+              : stationId,
+            page: 1,
+            size: 30,
+          }),
+        }
+      );
+
+      const rawDevs = Array.isArray(devResp.data.deviceListItems)
+        ? (devResp.data.deviceListItems as Record<string, unknown>[])
+        : [];
+      const inverters = rawDevs.filter((d) =>
+        /INVERTER|MICRO/i.test(safeString(d.deviceType, 'INVERTER'))
+      );
+
+      let totalChannels = 0;
+      let microCount = 0;
+      const offlineIds = new Set<string>();
+
+      const devices: DeviceArchitectureNode[] = await Promise.all(
+        inverters.slice(0, 12).map(async (dev) => {
+          const sn = safeString(dev.deviceSn || dev.sn, 'DEYE');
+          const model = safeString(dev.deviceType || dev.model, 'Inversor Deye');
+          const statusNum = safeNumber(dev.connectStatus, 1);
+
+          const curResp = await fetchJsonWithTimeout(
+            `${SOLARMAN_BASE_URL}/device/v1.0/currentData?appId=${encodeURIComponent(
+              slmAppId
+            )}&language=en`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `bearer ${accessToken}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify({ deviceSn: sn }),
+            }
+          ).catch(() => ({ status: 500, data: {} as Record<string, unknown> }));
+
+          const dataList = Array.isArray(curResp.data.dataList)
+            ? (curResp.data.dataList as Record<string, unknown>[])
+            : [];
+          const parsed = parseDeyeDataList(dataList);
+          const activeVoltages = parsed
+            .map((p) => p.voltageV ?? 0)
+            .filter((v) => v > 5);
+          const isMicro = detectMicroinverterByModelOrVoltage(
+            'deye',
+            model,
+            activeVoltages
+          );
+          if (isMicro) microCount += 1;
+
+          const channels: ModuleChannelInfo[] = parsed.map((p) => ({
+            channel: isMicro ? `Placa ${p.index}` : `String MPPT ${p.index}`,
+            sublabel: `Entrada PV${p.index}`,
+            voltageV: p.voltageV,
+            currentA: p.currentA,
+            powerW: p.powerW,
+            status: 'online',
+          }));
+
+          totalChannels += channels.length;
+          if (statusNum === 0) offlineIds.add(sn);
+
+          return {
+            id: sn,
+            name: isMicro ? `Microinversor Deye ${sn}` : `Deye ${sn}`,
+            model,
+            role: isMicro ? 'microinverter' : 'inverter',
+            status: statusNum === 1 ? 'online' : statusNum === 0 ? 'offline' : 'warning',
+            channels,
+          };
+        })
+      );
+
+      evaluateChannelHealthAcrossPlant(devices, offlineIds);
+      const isMicroPlant = microCount > 0 && microCount >= devices.length / 2;
+
+      return {
+        ok: true,
+        brand: 'deye',
+        architectureType: isMicroPlant ? 'microinverter' : 'string_mppt',
+        summaryText: isMicroPlant
+          ? `${devices.length} microinversor(es) Deye · ${totalChannels} placa(s) monitorada(s)`
+          : `${devices.length} inversor(es) Deye · ${totalChannels} entrada(s) MPPT`,
+        note: isMicroPlant
+          ? 'Telemetria real por placa via SOLARMAN Business (microinversores Deye).'
+          : 'Inversores string/híbridos Deye monitoram por entrada MPPT (PV1–PV4), sem leitura placa a placa.',
+        devices,
+        fetchedAt,
+      };
+    }
+
+    const deyeAppId = getEnv('DEYE_APP_ID');
+    const deyeSecret = getEnv('DEYE_APP_SECRET');
+    if (deyeAppId && deyeSecret) {
+      const regionKey = (getEnv('DEYE_REGION') || 'us1').toLowerCase();
+      const baseUrl = DEYE_REGIONAL_HOSTS[regionKey] ?? DEYE_REGIONAL_HOSTS.us1;
+      const auth = await obtainDeyeToken(baseUrl, deyeAppId, deyeSecret);
+      if (!auth.token) {
+        throw new Error(auth.error || 'Token DeyeCloud indisponível.');
+      }
+
+      const devResp = await fetchJsonWithTimeout(`${baseUrl}/v1.0/station/device`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          stationIds: [
+            Number.isFinite(Number(stationId)) ? Number(stationId) : stationId,
+          ],
+          page: 1,
+          size: 30,
+        }),
+      });
+
+      const rawDevs = Array.isArray(devResp.data.deviceListItems)
+        ? (devResp.data.deviceListItems as Record<string, unknown>[])
+        : [];
+      const inverters = rawDevs.filter((d) =>
+        /INVERTER|MICRO/i.test(safeString(d.deviceType, 'INVERTER'))
+      );
+
+      const sns = inverters
+        .slice(0, 10)
+        .map((d) => safeString(d.deviceSn || d.sn))
+        .filter(Boolean);
+
+      const latestResp =
+        sns.length > 0
+          ? await fetchJsonWithTimeout(`${baseUrl}/v1.0/device/latest`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${auth.token}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify({ deviceList: sns }),
+            }).catch(() => ({ status: 500, data: {} as Record<string, unknown> }))
+          : { status: 200, data: {} as Record<string, unknown> };
+
+      const latestItems = Array.isArray(latestResp.data.deviceDataList)
+        ? (latestResp.data.deviceDataList as Record<string, unknown>[])
+        : [];
+      const dataBySn = new Map<string, Record<string, unknown>[]>();
+      for (const item of latestItems) {
+        const sn = safeString(item.deviceSn);
+        if (sn && Array.isArray(item.dataList)) {
+          dataBySn.set(sn, item.dataList as Record<string, unknown>[]);
+        }
+      }
+
+      let totalChannels = 0;
+      let microCount = 0;
+      const offlineIds = new Set<string>();
+
+      const devices: DeviceArchitectureNode[] = inverters.slice(0, 10).map((dev) => {
+        const sn = safeString(dev.deviceSn || dev.sn, 'DEYE');
+        const model = safeString(dev.productId || dev.deviceType, 'Inversor Deye');
+        const statusNum = safeNumber(dev.connectStatus, 1);
+        const parsed = parseDeyeDataList(dataBySn.get(sn) ?? []);
+        const activeVoltages = parsed
+          .map((p) => p.voltageV ?? 0)
+          .filter((v) => v > 5);
+        const isMicro = detectMicroinverterByModelOrVoltage(
+          'deye',
+          model,
+          activeVoltages
+        );
+        if (isMicro) microCount += 1;
+
+        const channels: ModuleChannelInfo[] = parsed.map((p) => ({
+          channel: isMicro ? `Placa ${p.index}` : `String MPPT ${p.index}`,
+          sublabel: `Entrada PV${p.index}`,
+          voltageV: p.voltageV,
+          currentA: p.currentA,
+          powerW: p.powerW,
+          status: 'online',
+        }));
+
+        totalChannels += channels.length;
+        if (statusNum === 0) offlineIds.add(sn);
+
+        return {
+          id: sn,
+          name: isMicro ? `Microinversor Deye ${sn}` : `Deye ${sn}`,
+          model,
+          role: isMicro ? 'microinverter' : 'inverter',
+          status: statusNum === 1 ? 'online' : statusNum === 0 ? 'offline' : 'warning',
+          channels,
+        };
+      });
+
+      evaluateChannelHealthAcrossPlant(devices, offlineIds);
+      const isMicroPlant = microCount > 0 && microCount >= devices.length / 2;
+
+      return {
+        ok: true,
+        brand: 'deye',
+        architectureType: isMicroPlant ? 'microinverter' : 'string_mppt',
+        summaryText: isMicroPlant
+          ? `${devices.length} microinversor(es) Deye · ${totalChannels} placa(s) monitorada(s)`
+          : `${devices.length} inversor(es) Deye · ${totalChannels} entrada(s) MPPT`,
+        note: isMicroPlant
+          ? 'Telemetria real por placa via DeyeCloud (microinversores Deye).'
+          : 'Inversores string/híbridos Deye monitoram por entrada MPPT (PV1–PV4), sem leitura placa a placa.',
+        devices,
+        fetchedAt,
+      };
+    }
+
+    return {
+      ok: false,
+      brand: 'deye',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        'Conecte as credenciais da DeyeCloud ou SOLARMAN Business nos Secrets para consultar placas/MPPTs reais.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'deye',
+      architectureType: 'string_mppt',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar dispositivos na Deye / SOLARMAN.',
+    };
+  }
+}
+
+// ===========================================================================
+// PUBLIC ENTRY POINTS WITH PER-PLANT CACHING
+// ===========================================================================
+export async function fetchPlantHistory(
+  target: PlantQueryTarget,
+  period: HistoryPeriod
+): Promise<PlantHistoryResult> {
+  const dp = getBrazilDateParts(target.date);
+  const rawId = stripBrandPrefix(target.brand, target.externalPlantId);
+  const cacheKey = `${target.brand}::${rawId}::${period}::${dp.isoDate}`;
+
+  const cached = historyCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.result;
+  }
+
+  const fetchedAt = new Date().toISOString();
+  let result: PlantHistoryResult;
+
+  switch (target.brand) {
+    case 'apsystems':
+      result = await fetchApSystemsHistory(rawId, period, target.date, fetchedAt);
+      break;
+    case 'foxess':
+      result = await fetchFoxEssHistory(
+        rawId,
+        target.serialNumber,
+        period,
+        target.date,
+        fetchedAt
+      );
+      break;
+    case 'growatt':
+      result = await fetchGrowattHistory(rawId, period, target.date, fetchedAt);
+      break;
+    case 'goodwe':
+      result = await fetchGoodWeHistory(rawId, period, target.date, fetchedAt);
+      break;
+    case 'deye':
+      result = await fetchDeyeHistory(rawId, period, target.date, fetchedAt);
+      break;
+  }
+
+  if (result.ok) {
+    historyCache.set(cacheKey, {
+      expiresAt: Date.now() + CACHE_TTL_BY_BRAND[target.brand],
+      result,
+    });
+  }
+
+  return result;
+}
+
+export async function fetchPlantArchitecture(
+  target: PlantQueryTarget
+): Promise<PlantArchitectureResult> {
+  const rawId = stripBrandPrefix(target.brand, target.externalPlantId);
+  const cacheKey = `${target.brand}::${rawId}`;
+
+  const cached = architectureCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.result;
+  }
+
+  const fetchedAt = new Date().toISOString();
+  let result: PlantArchitectureResult;
+
+  switch (target.brand) {
+    case 'apsystems':
+      result = await fetchApSystemsArchitecture(rawId, fetchedAt);
+      break;
+    case 'foxess':
+      result = await fetchFoxEssArchitecture(rawId, target.serialNumber, fetchedAt);
+      break;
+    case 'growatt':
+      result = await fetchGrowattArchitecture(rawId, fetchedAt);
+      break;
+    case 'goodwe':
+      result = await fetchGoodWeArchitecture(rawId, fetchedAt);
+      break;
+    case 'deye':
+      result = await fetchDeyeArchitecture(rawId, fetchedAt);
+      break;
+  }
+
+  if (result.ok) {
+    architectureCache.set(cacheKey, {
+      expiresAt: Date.now() + CACHE_TTL_BY_BRAND[target.brand],
+      result,
+    });
+  }
+
+  return result;
+}

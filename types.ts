@@ -33,7 +33,8 @@ export type Page =
   | 'USUARIOS_PERFIL'
   | 'LOGIN_ACESSO'
   | 'CADASTRO_INSTALADOR'
-  | 'CATALOGO_SOLAR';
+  | 'CATALOGO_SOLAR'
+  | 'MONITORAMENTO';
 
 export interface Instalador {
     id: string;

@@ -1,6 +1,6 @@
 
 import type { FinancialCategory, User, UserProfile, MenuItem } from './types';
-import { DashboardIcon, OrcamentoIcon, FinanceiroIcon, RelatoriosIcon, AddIcon, CubeIcon, UsersIcon, ShoppingCartIcon, ClipboardListIcon, DocumentReportIcon, ChartPieIcon, CogIcon, CheckCircleIcon, LockClosedIcon, ClipboardCheckIcon, TableIcon, CalendarIcon, TruckIcon, SparklesIcon } from './assets/icons';
+import { DashboardIcon, OrcamentoIcon, FinanceiroIcon, RelatoriosIcon, AddIcon, CubeIcon, UsersIcon, ShoppingCartIcon, ClipboardListIcon, DocumentReportIcon, ChartPieIcon, CogIcon, CheckCircleIcon, LockClosedIcon, ClipboardCheckIcon, TableIcon, CalendarIcon, TruckIcon, SparklesIcon, BoltIcon } from './assets/icons';
 
 export const CLASSIFICATION_LABELS: Record<string, string> = {
     RECEITA_VENDA: 'Receita bruta (vendas)',
@@ -50,6 +50,11 @@ export const MENU_ITEMS: MenuItem[] = [
             ]
         },
     ]
+  },
+  {
+      id: 'MONITORAMENTO',
+      label: 'Monitoramento',
+      icon: BoltIcon,
   },
   {
       id: 'ESTOQUE_MENU',
@@ -139,7 +144,7 @@ export const MOCK_PROFILES: UserProfile[] = [
             'CHECKLIST_MENU', 'CHECKLIST_CHECKIN', 'CHECKLIST_CHECKOUT', 'CHECKLIST_MANUTENCAO', 'CHECKLIST_HOMOLOGACAO',
             'RELATORIOS_MENU', 'RELATORIOS_NOVO', 'RELATORIOS_STATUS', 'RELATORIOS_HISTORICO', 'RELATORIOS_VISAO_GERAL',
             'INSTALACOES_MENU', 'INSTALACOES_CALENDARIO', 'INSTALACOES_CADASTRO', 'INSTALACOES_LAVAGEM',
-            'USUARIOS_MENU', 'RELATORIOS_CONFIG', 'CATALOGO_SOLAR', 'USUARIOS_GESTAO', 'USUARIOS_PERFIL', 'LOGIN_ACESSO', 'CADASTRO_INSTALADOR',
+            'USUARIOS_MENU', 'RELATORIOS_CONFIG', 'CATALOGO_SOLAR', 'MONITORAMENTO', 'USUARIOS_GESTAO', 'USUARIOS_PERFIL', 'LOGIN_ACESSO', 'CADASTRO_INSTALADOR',
             'INSTALACAO_LAVAGEM_SOLIC'
         ] 
     }

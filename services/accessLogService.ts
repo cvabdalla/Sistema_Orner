@@ -30,6 +30,8 @@ class AccessLogService {
             'RELATORIOS_HISTORICO': 'Histórico de Reembolsos',
             'RELATORIOS_CONFIG': 'Configurações Gerais',
             'CATALOGO_SOLAR': 'Catálogo Solar',
+            'CLIENTES': 'Clientes',
+            'MONITORAMENTO': 'Monitoramento de Usinas',
             'INSTALACAO_LAVAGEM_SOLIC': 'Instalações / Lavagens',
             'INSTALACOES_CALENDARIO': 'Agenda de Serviços',
             'INSTALACOES_CADASTRO': 'Cadastro de Instalações',

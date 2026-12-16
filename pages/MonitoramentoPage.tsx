@@ -1,0 +1,364 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Layers,
+  LayoutDashboard,
+  Plug,
+  RefreshCw,
+  Users,
+} from 'lucide-react';
+import { AlertsView } from '../src/modules/monitoramento/components/AlertsView';
+import { ApiConnectorsView } from '../src/modules/monitoramento/components/ApiConnectorsView';
+import { BrandLogo } from '../src/modules/monitoramento/components/BrandLogo';
+import { ClientsDirectoryView } from '../src/modules/monitoramento/components/ClientsDirectoryView';
+import { OverviewView } from '../src/modules/monitoramento/components/OverviewView';
+import { PlantDetailDrawer } from '../src/modules/monitoramento/components/PlantDetailDrawer';
+import { SystemsByBrandView } from '../src/modules/monitoramento/components/SystemsByBrandView';
+import {
+  ConnectorSyncResponse,
+  PlantLiveMetrics,
+  mergeExternalPlantsIntoPortfolio,
+  syncServerConnectors,
+} from '../src/modules/monitoramento/services/connectorApi';
+import {
+  buildPlantsCsv,
+  getPreviewPlants,
+  refreshPreviewTelemetry,
+} from '../src/modules/monitoramento/services/solarRepository';
+import {
+  ActiveView,
+  BRAND_CATALOG,
+  BRAND_ORDER,
+  SolarBrand,
+  SolarPlant,
+} from '../src/modules/monitoramento/types/solar';
+
+function downloadBlob(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+const MonitoramentoPage: React.FC = () => {
+  const [plants, setPlants] = useState<SolarPlant[]>(() => getPreviewPlants());
+  const [liveBrands, setLiveBrands] = useState<SolarBrand[]>([]);
+  const [syncing, setSyncing] = useState(false);
+  const [activeView, setActiveView] = useState<ActiveView>('overview');
+  const [selectedBrand, setSelectedBrand] = useState<SolarBrand | 'all'>('all');
+  const [selectedPlantId, setSelectedPlantId] = useState<string | null>(null);
+
+  const syncAll = useCallback(async (): Promise<ConnectorSyncResponse | null> => {
+    setSyncing(true);
+    try {
+      const response = await syncServerConnectors();
+      if (response.liveBrands.length > 0) {
+        setLiveBrands(response.liveBrands);
+        setPlants((prev) =>
+          mergeExternalPlantsIntoPortfolio(
+            prev,
+            response.plants,
+            response.liveBrands,
+          ),
+        );
+      } else {
+        setPlants((prev) => refreshPreviewTelemetry(prev));
+      }
+      return response;
+    } catch {
+      setPlants((prev) => refreshPreviewTelemetry(prev));
+      return null;
+    } finally {
+      setSyncing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncAll();
+  }, [syncAll]);
+
+  const selectedPlant = useMemo(
+    () => plants.find((p) => p.id === selectedPlantId) ?? null,
+    [plants, selectedPlantId],
+  );
+
+  const handleHydratePlantMetrics = useCallback(
+    (plantId: string, metrics: PlantLiveMetrics) => {
+      setPlants((prev) =>
+        prev.map((p) => {
+          if (p.id !== plantId) return p;
+          const nextCurrent =
+            typeof metrics.currentPowerKw === 'number' && metrics.currentPowerKw > 0
+              ? metrics.currentPowerKw
+              : p.currentPowerKw;
+          const nextToday =
+            typeof metrics.todayEnergyKwh === 'number' && metrics.todayEnergyKwh > 0
+              ? metrics.todayEnergyKwh
+              : p.todayEnergyKwh;
+          const nextMonth =
+            typeof metrics.monthEnergyKwh === 'number' && metrics.monthEnergyKwh > 0
+              ? metrics.monthEnergyKwh
+              : p.monthEnergyKwh;
+          const nextTotal =
+            typeof metrics.totalEnergyMwh === 'number' && metrics.totalEnergyMwh > 0
+              ? metrics.totalEnergyMwh
+              : p.totalEnergyMwh;
+          if (
+            nextCurrent === p.currentPowerKw &&
+            nextToday === p.todayEnergyKwh &&
+            nextMonth === p.monthEnergyKwh &&
+            nextTotal === p.totalEnergyMwh
+          ) {
+            return p;
+          }
+          const pr =
+            p.expectedTodayKwh > 0
+              ? Math.min(99, Math.round((nextToday / p.expectedTodayKwh) * 100))
+              : p.performanceRatio;
+          return {
+            ...p,
+            currentPowerKw: nextCurrent,
+            todayEnergyKwh: nextToday,
+            monthEnergyKwh: nextMonth,
+            totalEnergyMwh: nextTotal,
+            performanceRatio: nextToday > 0 ? pr : p.performanceRatio,
+          };
+        }),
+      );
+    },
+    [],
+  );
+
+  const problemCount = useMemo(
+    () => plants.filter((p) => p.status !== 'online').length,
+    [plants],
+  );
+
+  const activeBrands = useMemo(() => {
+    const present = BRAND_ORDER.filter(
+      (b) => liveBrands.includes(b) || plants.some((p) => p.brand === b),
+    );
+    return present.length > 0 ? present : BRAND_ORDER;
+  }, [liveBrands, plants]);
+
+  const handleExportCsv = () => {
+    const csv = buildPlantsCsv(plants);
+    downloadBlob('solarsync_consulta_usinas.csv', csv, 'text/csv;charset=utf-8');
+  };
+
+  const navigate = (view: ActiveView) => {
+    setActiveView(view);
+    if (view !== 'systems') {
+      setSelectedBrand('all');
+    }
+  };
+
+  const openBrandView = (brand: SolarBrand) => {
+    setSelectedBrand(brand);
+    setActiveView('systems');
+  };
+
+  const navItems: Array<{
+    id: ActiveView;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    count?: number;
+  }> = [
+    { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard },
+    {
+      id: 'alerts',
+      label: 'Alertas e Falhas',
+      icon: AlertTriangle,
+      count: problemCount,
+    },
+    {
+      id: 'systems',
+      label: 'Sistemas por Marca',
+      icon: Layers,
+      count: plants.length,
+    },
+    { id: 'clients', label: 'Carteira de Clientes', icon: Users },
+    { id: 'connectors', label: 'APIs dos Portais', icon: Plug },
+  ];
+
+  const breadcrumbLabel = useMemo(() => {
+    if (activeView === 'overview') return 'Visão Geral';
+    if (activeView === 'alerts') return 'Alertas e Falhas';
+    if (activeView === 'clients') return 'Carteira de Clientes';
+    if (activeView === 'connectors') return 'APIs dos Portais';
+    if (selectedBrand === 'all') return 'Todos os Sistemas';
+    return `${BRAND_CATALOG[selectedBrand].name} (${BRAND_CATALOG[selectedBrand].portal})`;
+  }, [activeView, selectedBrand]);
+
+  return (
+    <div className="max-w-[1480px] mx-auto space-y-5 text-slate-900 dark:text-slate-100">
+      {/* Cabeçalho e Navegação Interna do Módulo de Monitoramento */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
+        <div className="px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <span className="font-semibold text-amber-600 dark:text-amber-400">
+                Monitoramento SolarSync
+              </span>
+              <span className="text-slate-300 dark:text-slate-700">/</span>
+              <span className="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200 truncate">
+                {activeView === 'systems' && selectedBrand !== 'all' && (
+                  <BrandLogo brand={selectedBrand} size="xs" />
+                )}
+                <span className="truncate">{breadcrumbLabel}</span>
+              </span>
+            </div>
+            <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 mt-0.5 tracking-tight">
+              Monitoramento de Usinas
+            </h1>
+          </div>
+
+          <button
+            type="button"
+            onClick={syncAll}
+            disabled={syncing}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-amber-600 hover:bg-slate-800 dark:hover:bg-amber-500 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 shadow-xs"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{syncing ? 'Consultando...' : 'Consultar Portais'}</span>
+          </button>
+        </div>
+
+        {/* Abas principais */}
+        <div className="px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/40">
+          <nav
+            aria-label="Seções do monitoramento"
+            className="flex items-center gap-1 overflow-x-auto"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeView === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigate(item.id)}
+                  className={`inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'bg-slate-900 dark:bg-amber-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{item.label}</span>
+                  {typeof item.count === 'number' && (
+                    <span
+                      className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded-md ${
+                        item.id === 'alerts' && item.count > 0 && !isActive
+                          ? 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-semibold'
+                          : isActive
+                            ? 'bg-white/15 text-white'
+                            : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Atalhos diretos por fabricante */}
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {activeBrands.map((brand) => {
+              const meta = BRAND_CATALOG[brand];
+              const list = plants.filter((p) => p.brand === brand);
+              const offline = list.filter((p) => p.status === 'offline').length;
+              const isSelected =
+                activeView === 'systems' && selectedBrand === brand;
+              return (
+                <button
+                  key={brand}
+                  type="button"
+                  onClick={() => openBrandView(brand)}
+                  title={`${meta.name} (${meta.portal})`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isSelected
+                      ? 'bg-white dark:bg-slate-800 border-amber-500 text-slate-900 dark:text-slate-100 font-semibold shadow-xs'
+                      : 'bg-white/70 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <BrandLogo brand={brand} size="xs" />
+                  <span>{meta.name}</span>
+                  <span className="font-mono tabular-nums text-[11px] text-slate-400 dark:text-slate-500">
+                    {offline > 0 ? (
+                      <span className="text-red-600 dark:text-red-400 font-semibold">
+                        {offline} off ·{' '}
+                      </span>
+                    ) : null}
+                    {list.length}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* Área principal da visualização ativa */}
+      <div>
+        {activeView === 'overview' && (
+          <OverviewView
+            plants={plants}
+            liveBrands={liveBrands}
+            onSelectBrand={openBrandView}
+            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+            onOpenAlerts={() => navigate('alerts')}
+            onOpenClients={() => navigate('clients')}
+          />
+        )}
+        {activeView === 'alerts' && (
+          <AlertsView
+            plants={plants}
+            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+          />
+        )}
+        {activeView === 'systems' && (
+          <SystemsByBrandView
+            plants={plants}
+            liveBrands={liveBrands}
+            selectedBrand={selectedBrand}
+            onSelectBrand={setSelectedBrand}
+            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+          />
+        )}
+        {activeView === 'clients' && (
+          <ClientsDirectoryView
+            plants={plants}
+            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+            onExportCsv={handleExportCsv}
+          />
+        )}
+        {activeView === 'connectors' && (
+          <ApiConnectorsView onRunFullSync={syncAll} syncing={syncing} />
+        )}
+      </div>
+
+      {/* Gaveta de inspeção detalhada da usina */}
+      <PlantDetailDrawer
+        plant={selectedPlant}
+        isLiveApi={
+          selectedPlant ? liveBrands.includes(selectedPlant.brand) : false
+        }
+        onClose={() => setSelectedPlantId(null)}
+        onHydratePlantMetrics={handleHydratePlantMetrics}
+      />
+    </div>
+  );
+};
+
+export default MonitoramentoPage;
