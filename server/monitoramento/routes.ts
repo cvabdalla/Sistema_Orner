@@ -8,56 +8,21 @@ import {
   fetchPlantArchitecture,
   fetchPlantHistory,
 } from './plantDetails.ts';
-import type { HistoryPeriod } from './plantDetails.ts';
-
-const ALLOWED_BRANDS: readonly ServerSolarBrand[] = [
-  'growatt',
-  'foxess',
-  'deye',
-  'apsystems',
-  'goodwe',
-];
-const ALLOWED_PERIODS: readonly HistoryPeriod[] = ['day', 'week', 'month', 'year'];
-const SAFE_ID_REGEX = /^[a-zA-Z0-9._:-]{1,128}$/;
-const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
-
-function isAllowedBrand(value: unknown): value is ServerSolarBrand {
-  return (
-    typeof value === 'string' &&
-    (ALLOWED_BRANDS as readonly string[]).includes(value)
-  );
-}
-
-function isAllowedPeriod(value: unknown): value is HistoryPeriod {
-  return (
-    typeof value === 'string' &&
-    (ALLOWED_PERIODS as readonly string[]).includes(value)
-  );
-}
-
-function parseSafeIdentifier(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return SAFE_ID_REGEX.test(trimmed) ? trimmed : undefined;
-}
-
-// Lightweight sliding-window rate limiter to protect manufacturer OpenAPI quotas
-const rateBuckets = new Map<string, number[]>();
-const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_CALLS = 40;
+import {
+  ALLOWED_BRANDS,
+  ISO_DATE_REGEX,
+  checkConnectorRateLimit,
+  isAllowedBrand,
+  isAllowedPeriod,
+  parseSafeIdentifier,
+} from './validation.ts';
 
 function connectorRateLimit(
   req: Request,
   res: Response,
   next: NextFunction,
 ): void {
-  const key = req.ip || 'local';
-  const now = Date.now();
-  const timestamps = (rateBuckets.get(key) ?? []).filter(
-    (ts) => now - ts < RATE_WINDOW_MS,
-  );
-  if (timestamps.length >= RATE_MAX_CALLS) {
+  if (!checkConnectorRateLimit(req.ip || 'local')) {
     res.status(429).json({
       ok: false,
       error:
@@ -65,8 +30,6 @@ function connectorRateLimit(
     });
     return;
   }
-  timestamps.push(now);
-  rateBuckets.set(key, timestamps);
   next();
 }
 
