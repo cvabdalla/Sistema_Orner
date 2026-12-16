@@ -463,7 +463,7 @@ const App: React.FC = () => {
     }
 
     switch (currentPage) {
-      case 'DASHBOARD': return <DashboardPage />;
+      case 'DASHBOARD': return <DashboardPage setCurrentPage={handleSetCurrentPage} userPermissions={userPermissions} />;
       case 'ORCAMENTO': return <OrcamentoPage setCurrentPage={handleSetCurrentPage} onEdit={handleEditOrcamento} onConsult={handleConsultOrcamento} currentUser={currentUser} hasGlobalView={hasGlobalView} />;
       case 'NOVO_ORCAMENTO': return <NovoOrcamentoPage setCurrentPage={handleSetCurrentPage} orcamentoToEdit={editingOrcamento} clearEditingOrcamento={() => setEditingOrcamento(null)} currentUser={currentUser} isReadOnly={isReadOnlyOrcamento} />;
       case 'ORCAMENTO_SOLAR_V2': return <OrcamentoSolarV2Page key={`solar-v2-${solarV2SessionKey}-${editingOrcamento?.id ?? 'new'}`} currentUser={currentUser} setCurrentPage={handleSetCurrentPage} orcamentoToEdit={editingOrcamento} clearEditingOrcamento={() => setEditingOrcamento(null)} isReadOnly={isReadOnlyOrcamento} />;

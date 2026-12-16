@@ -24,7 +24,7 @@ const DashboardCard: React.FC<DashboardCardProps> = ({ title, value, icon: Icon,
       </div>
       
       <div className="mt-2.5 relative z-10">
-        <h3 className="text-base sm:text-lg lg:text-sm xl:text-lg font-black text-gray-900 dark:text-white tracking-tight leading-none whitespace-nowrap overflow-hidden text-ellipsis" title={value}>
+        <h3 className="text-base sm:text-lg lg:text-sm xl:text-lg font-black tabular-nums text-gray-900 dark:text-white tracking-tight leading-none whitespace-nowrap overflow-hidden text-ellipsis" title={value}>
           {value}
         </h3>
       </div>

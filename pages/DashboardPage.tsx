@@ -5,6 +5,7 @@ import ChartComponent from '../components/ChartComponent';
 import SalesChartComponent from '../components/SalesChartComponent';
 import RevenueComparisonChart from '../components/RevenueComparisonChart';
 import YearlySalesComparisonChart from '../components/YearlySalesComparisonChart';
+import PlantsStatusPieChart from '../components/PlantsStatusPieChart';
 import RecentTransactions from '../components/RecentTransactions';
 import TransactionModal from '../components/Financeiro/TransactionModal';
 import { 
@@ -12,11 +13,20 @@ import {
     OrcamentoIcon, FinanceiroIcon, ExclamationTriangleIcon, 
     ShoppingCartIcon, CubeIcon, ClockIcon, SparklesIcon, CalendarIcon
 } from '../assets/icons';
-import type { FinancialTransaction, SavedOrcamento, StockItem, PurchaseRequest, ExpenseReport, FinancialCategory, BankAccount, LavagemRecord, LavagemClient, SalesSummaryItem, ManutencaoRecord, LavagemContract, HistoricalRevenue } from '../types';
+import type { FinancialTransaction, SavedOrcamento, StockItem, PurchaseRequest, ExpenseReport, FinancialCategory, BankAccount, LavagemRecord, LavagemClient, SalesSummaryItem, ManutencaoRecord, LavagemContract, HistoricalRevenue, Page } from '../types';
 import { dataService } from '../services/dataService';
 import { HistoricalRevenueModal } from '../components/HistoricalRevenueModal';
 
-const DashboardPage: React.FC = () => {
+interface DashboardPageProps {
+  setCurrentPage?: (page: Page) => void;
+  userPermissions?: string[];
+}
+
+const DashboardPage: React.FC<DashboardPageProps> = ({ setCurrentPage, userPermissions }) => {
+  const canAccessMonitoring =
+    !userPermissions ||
+    userPermissions.includes('ALL') ||
+    userPermissions.includes('MONITORAMENTO');
   const [transactions, setTransactions] = useState<FinancialTransaction[]>([]);
   const [orcamentos, setOrcamentos] = useState<SavedOrcamento[]>([]);
   const [stockItems, setStockItems] = useState<StockItem[]>([]);
@@ -480,8 +490,15 @@ const DashboardPage: React.FC = () => {
             <RevenueComparisonChart data={revenueComparisonChartData} />
           </div>
 
-          <div className="grid grid-cols-1 gap-6">
-            <YearlySalesComparisonChart sales={sales} historicalRevenues={historicalRevenues} onAlimentarHistorico={() => setIsHistModalOpen(true)} />
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            <div className={canAccessMonitoring ? 'lg:col-span-7 xl:col-span-8' : 'lg:col-span-12'}>
+              <YearlySalesComparisonChart sales={sales} historicalRevenues={historicalRevenues} onAlimentarHistorico={() => setIsHistModalOpen(true)} />
+            </div>
+            {canAccessMonitoring && (
+              <div className="lg:col-span-5 xl:col-span-4">
+                <PlantsStatusPieChart onNavigate={setCurrentPage} />
+              </div>
+            )}
           </div>
         </>
       )}

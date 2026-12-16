@@ -17,14 +17,14 @@ import { SystemsByBrandView } from '../src/modules/monitoramento/components/Syst
 import {
   ConnectorSyncResponse,
   PlantLiveMetrics,
-  mergeExternalPlantsIntoPortfolio,
+  convertExternalPlantsToPortfolio,
   syncServerConnectors,
 } from '../src/modules/monitoramento/services/connectorApi';
+import { buildPlantsCsv } from '../src/modules/monitoramento/services/solarRepository';
 import {
-  buildPlantsCsv,
-  getPreviewPlants,
-  refreshPreviewTelemetry,
-} from '../src/modules/monitoramento/services/solarRepository';
+  readCachedRealPortfolio,
+  writeCachedRealPortfolio,
+} from '../src/modules/monitoramento/services/monitoringCache';
 import {
   ActiveView,
   BRAND_CATALOG,
@@ -46,9 +46,17 @@ function downloadBlob(filename: string, content: string, mime: string) {
 }
 
 const MonitoramentoPage: React.FC = () => {
-  const [plants, setPlants] = useState<SolarPlant[]>(() => getPreviewPlants());
-  const [liveBrands, setLiveBrands] = useState<SolarBrand[]>([]);
-  const [syncing, setSyncing] = useState(false);
+  const initialCache = useMemo(() => readCachedRealPortfolio(), []);
+  const [plants, setPlants] = useState<SolarPlant[]>(
+    () => initialCache?.plants ?? [],
+  );
+  const [liveBrands, setLiveBrands] = useState<SolarBrand[]>(
+    () => initialCache?.liveBrands ?? [],
+  );
+  const [hasSyncedOnce, setHasSyncedOnce] = useState<boolean>(
+    () => Boolean(initialCache && initialCache.plants.length > 0),
+  );
+  const [syncing, setSyncing] = useState<boolean>(true);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>('overview');
   const [selectedBrand, setSelectedBrand] = useState<SolarBrand | 'all'>('all');
@@ -59,17 +67,15 @@ const MonitoramentoPage: React.FC = () => {
     setSyncError(null);
     try {
       const response = await syncServerConnectors();
-      if (response.liveBrands.length > 0) {
-        setLiveBrands(response.liveBrands);
-        setPlants((prev) =>
-          mergeExternalPlantsIntoPortfolio(
-            prev,
-            response.plants,
-            response.liveBrands,
-          ),
-        );
-      } else {
-        setPlants((prev) => refreshPreviewTelemetry(prev));
+      const realPlants = convertExternalPlantsToPortfolio(response.plants);
+      setLiveBrands(response.liveBrands);
+      setPlants(realPlants);
+      if (response.liveBrands.length > 0 && realPlants.length > 0) {
+        writeCachedRealPortfolio({
+          plants: realPlants,
+          liveBrands: response.liveBrands,
+          syncedAt: response.syncedAt,
+        });
       }
       return response;
     } catch (err) {
@@ -78,10 +84,10 @@ const MonitoramentoPage: React.FC = () => {
           ? err.message
           : 'Não foi possível comunicar com o servidor de monitoramento (/api/connectors/sync).';
       setSyncError(msg);
-      setPlants((prev) => refreshPreviewTelemetry(prev));
       return null;
     } finally {
       setSyncing(false);
+      setHasSyncedOnce(true);
     }
   }, []);
 
@@ -147,10 +153,9 @@ const MonitoramentoPage: React.FC = () => {
   );
 
   const activeBrands = useMemo(() => {
-    const present = BRAND_ORDER.filter(
+    return BRAND_ORDER.filter(
       (b) => liveBrands.includes(b) || plants.some((p) => p.brand === b),
     );
-    return present.length > 0 ? present : BRAND_ORDER;
   }, [liveBrands, plants]);
 
   const handleExportCsv = () => {
@@ -322,7 +327,7 @@ const MonitoramentoPage: React.FC = () => {
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
             <span className="truncate">
-              <strong>Modo demonstração ativo:</strong> {syncError}
+              <strong>Falha na consulta dos portais:</strong> {syncError}
             </span>
           </div>
           <button
@@ -337,40 +342,88 @@ const MonitoramentoPage: React.FC = () => {
 
       {/* Área principal da visualização ativa */}
       <div>
-        {activeView === 'overview' && (
-          <OverviewView
-            plants={plants}
-            liveBrands={liveBrands}
-            onSelectBrand={openBrandView}
-            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
-            onOpenAlerts={() => navigate('alerts')}
-            onOpenClients={() => navigate('clients')}
-          />
-        )}
-        {activeView === 'alerts' && (
-          <AlertsView
-            plants={plants}
-            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
-          />
-        )}
-        {activeView === 'systems' && (
-          <SystemsByBrandView
-            plants={plants}
-            liveBrands={liveBrands}
-            selectedBrand={selectedBrand}
-            onSelectBrand={setSelectedBrand}
-            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
-          />
-        )}
-        {activeView === 'clients' && (
-          <ClientsDirectoryView
-            plants={plants}
-            onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
-            onExportCsv={handleExportCsv}
-          />
-        )}
-        {activeView === 'connectors' && (
+        {activeView === 'connectors' ? (
           <ApiConnectorsView onRunFullSync={syncAll} syncing={syncing} />
+        ) : plants.length === 0 && (syncing || !hasSyncedOnce) ? (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 sm:p-14 flex flex-col items-center justify-center text-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/60 flex items-center justify-center">
+              <RefreshCw className="w-5 h-5 text-amber-600 dark:text-amber-400 animate-spin" />
+            </div>
+            <div>
+              <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
+                Consultando portais dos fabricantes...
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md">
+                Buscando a geração e o status em tempo real das suas usinas conectadas (Growatt, FoxESS, Deye, APsystems e GoodWe).
+              </p>
+            </div>
+          </div>
+        ) : plants.length === 0 ? (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 sm:p-14 flex flex-col items-center justify-center text-center gap-3">
+            <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center">
+              <Plug className="w-5 h-5 text-slate-500 dark:text-slate-400" />
+            </div>
+            <div>
+              <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100">
+                Nenhuma usina sincronizada no momento
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-md">
+                Verifique se as credenciais dos portais estão ativas em APIs dos Portais ou clique em Consultar Portais para tentar novamente.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 mt-1">
+              <button
+                type="button"
+                onClick={syncAll}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-amber-600 hover:bg-slate-800 dark:hover:bg-amber-500 rounded-lg transition-colors cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={() => navigate('connectors')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors cursor-pointer"
+              >
+                Abrir APIs dos Portais
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {activeView === 'overview' && (
+              <OverviewView
+                plants={plants}
+                liveBrands={liveBrands}
+                onSelectBrand={openBrandView}
+                onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+                onOpenAlerts={() => navigate('alerts')}
+                onOpenClients={() => navigate('clients')}
+              />
+            )}
+            {activeView === 'alerts' && (
+              <AlertsView
+                plants={plants}
+                onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+              />
+            )}
+            {activeView === 'systems' && (
+              <SystemsByBrandView
+                plants={plants}
+                liveBrands={liveBrands}
+                selectedBrand={selectedBrand}
+                onSelectBrand={setSelectedBrand}
+                onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+              />
+            )}
+            {activeView === 'clients' && (
+              <ClientsDirectoryView
+                plants={plants}
+                onSelectPlant={(plant) => setSelectedPlantId(plant.id)}
+                onExportCsv={handleExportCsv}
+              />
+            )}
+          </>
         )}
       </div>
 

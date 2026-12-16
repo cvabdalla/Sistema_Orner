@@ -231,20 +231,10 @@ export async function syncServerConnectors(
   return payload;
 }
 
-export function mergeExternalPlantsIntoPortfolio(
-  currentPlants: SolarPlant[],
-  externalPlants: NormalizedExternalPlant[],
-  liveBrands: SolarBrand[]
+export function convertExternalPlantsToPortfolio(
+  externalPlants: NormalizedExternalPlant[]
 ): SolarPlant[] {
-  if (liveBrands.length === 0) {
-    return currentPlants;
-  }
-
-  const liveSet = new Set(liveBrands);
-  // Keep preview plants for brands that do not yet have live API keys configured
-  const keptPlants = currentPlants.filter((p) => !liveSet.has(p.brand));
-
-  const converted: SolarPlant[] = externalPlants.map((ext, idx) => {
+  return externalPlants.map((ext, idx) => {
     const curves = buildCurvesForPlant(
       ext.installedKwp,
       ext.status,
@@ -288,6 +278,15 @@ export function mergeExternalPlantsIntoPortfolio(
       monthlyHistory: curves.monthlyHistory,
     };
   });
+}
 
-  return [...converted, ...keptPlants];
+export function mergeExternalPlantsIntoPortfolio(
+  _currentPlants: SolarPlant[],
+  externalPlants: NormalizedExternalPlant[],
+  liveBrands: SolarBrand[]
+): SolarPlant[] {
+  if (liveBrands.length === 0) {
+    return [];
+  }
+  return convertExternalPlantsToPortfolio(externalPlants);
 }
