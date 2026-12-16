@@ -22,6 +22,9 @@ import {
 } from '../src/modules/monitoramento/services/connectorApi';
 import { buildPlantsCsv } from '../src/modules/monitoramento/services/solarRepository';
 import {
+  FailedConnectorNotice,
+  isCacheFresh,
+  mergeSyncedPortfolio,
   readCachedRealPortfolio,
   writeCachedRealPortfolio,
 } from '../src/modules/monitoramento/services/monitoringCache';
@@ -45,6 +48,8 @@ function downloadBlob(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
+const MONITORAMENTO_AUTO_SYNC_TTL_MS = 5 * 60_000; // 5 min auto-refresh cooldown (manual button always syncs)
+
 const MonitoramentoPage: React.FC = () => {
   const initialCache = useMemo(() => readCachedRealPortfolio(), []);
   const [plants, setPlants] = useState<SolarPlant[]>(
@@ -53,10 +58,15 @@ const MonitoramentoPage: React.FC = () => {
   const [liveBrands, setLiveBrands] = useState<SolarBrand[]>(
     () => initialCache?.liveBrands ?? [],
   );
+  const [failedConnectors, setFailedConnectors] = useState<FailedConnectorNotice[]>(
+    () => initialCache?.failedConnectors ?? [],
+  );
   const [hasSyncedOnce, setHasSyncedOnce] = useState<boolean>(
     () => Boolean(initialCache && initialCache.plants.length > 0),
   );
-  const [syncing, setSyncing] = useState<boolean>(true);
+  const [syncing, setSyncing] = useState<boolean>(
+    () => !isCacheFresh(initialCache, MONITORAMENTO_AUTO_SYNC_TTL_MS),
+  );
   const [syncError, setSyncError] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>('overview');
   const [selectedBrand, setSelectedBrand] = useState<SolarBrand | 'all'>('all');
@@ -67,15 +77,14 @@ const MonitoramentoPage: React.FC = () => {
     setSyncError(null);
     try {
       const response = await syncServerConnectors();
-      const realPlants = convertExternalPlantsToPortfolio(response.plants);
-      setLiveBrands(response.liveBrands);
-      setPlants(realPlants);
-      if (response.liveBrands.length > 0 && realPlants.length > 0) {
-        writeCachedRealPortfolio({
-          plants: realPlants,
-          liveBrands: response.liveBrands,
-          syncedAt: response.syncedAt,
-        });
+      const freshPlants = convertExternalPlantsToPortfolio(response.plants);
+      const prevCache = readCachedRealPortfolio();
+      const merged = mergeSyncedPortfolio(prevCache, response, freshPlants);
+      setLiveBrands(merged.liveBrands);
+      setPlants(merged.plants);
+      setFailedConnectors(merged.failedConnectors ?? []);
+      if (merged.liveBrands.length > 0 && merged.plants.length > 0) {
+        writeCachedRealPortfolio(merged);
       }
       return response;
     } catch (err) {
@@ -92,8 +101,10 @@ const MonitoramentoPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void syncAll();
-  }, [syncAll]);
+    if (!isCacheFresh(initialCache, MONITORAMENTO_AUTO_SYNC_TTL_MS)) {
+      void syncAll();
+    }
+  }, [initialCache, syncAll]);
 
   const selectedPlant = useMemo(
     () => plants.find((p) => p.id === selectedPlantId) ?? null,
@@ -336,6 +347,30 @@ const MonitoramentoPage: React.FC = () => {
             className="font-semibold text-amber-800 dark:text-amber-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
           >
             Verificar APIs dos Portais →
+          </button>
+        </div>
+      )}
+
+      {/* Aviso diagnóstico caso algum portal específico tenha falhado (ex: limite de cota APsystems cód. 2005) */}
+      {!syncError && failedConnectors.length > 0 && (
+        <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              {failedConnectors.map((fc) => (
+                <p key={fc.brand} className="leading-snug">
+                  <strong>{BRAND_CATALOG[fc.brand]?.name ?? fc.brand}:</strong>{' '}
+                  {fc.message}
+                </p>
+              ))}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('connectors')}
+            className="font-semibold text-amber-800 dark:text-amber-300 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Ver APIs dos Portais →
           </button>
         </div>
       )}

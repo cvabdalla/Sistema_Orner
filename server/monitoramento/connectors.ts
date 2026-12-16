@@ -1327,13 +1327,27 @@ async function syncApSystems(): Promise<ConnectorSyncResult> {
       const apiCode = safeNumber(data.code, -1);
       if (status >= 400 || apiCode !== 0) {
         if (page === 1) {
+          // If we already have a previous in-memory snapshot and hit quota/rate limit (2005), preserve it
+          if (apSystemsCache && apSystemsCache.result.plants.length > 0) {
+            return {
+              ...apSystemsCache.result,
+              message:
+                apiCode === 2005
+                  ? `Limite da API APsystems atingido (cód. 2005) — exibindo última leitura salva (${apSystemsCache.result.plants.length} usinas).`
+                  : apSystemsCache.result.message,
+            };
+          }
+          const friendlyMessage =
+            apiCode === 2005
+              ? 'Limite de requisições da conta APsystems OpenAPI excedido (código 2005 — cota mensal do plano Lv0). As usinas voltam automaticamente quando a cota reiniciar.'
+              : `APsystems OpenAPI retornou código ${apiCode} (HTTP ${status}).`;
           return {
             brand: 'apsystems',
             configured: true,
             ok: false,
             plants: [],
             syncedAt,
-            message: `APsystems OpenAPI retornou código ${apiCode} (HTTP ${status}).`,
+            message: friendlyMessage,
           };
         }
         break;
@@ -1354,9 +1368,12 @@ async function syncApSystems(): Promise<ConnectorSyncResult> {
       }
     }
 
-    // Fetch real energy summary (today/month/lifetime) for up to 50 systems (cached 45 min to protect Lv0 quota)
+    // By default use ONLY 1 API call (/systems) to protect APsystems Lv0 1,000 calls/month quota.
+    // Detailed per-plant summary is fetched on demand when opening a plant drawer (or opt-in via APSYSTEMS_FETCH_BULK_SUMMARY=true).
     const summaryMap = new Map<string, Record<string, unknown>>();
-    if (rawList.length > 0 && rawList.length <= 50) {
+    const fetchBulkSummary =
+      getEnv('APSYSTEMS_FETCH_BULK_SUMMARY').toLowerCase() === 'true';
+    if (fetchBulkSummary && rawList.length > 0 && rawList.length <= 50) {
       await Promise.all(
         rawList.map(async (sys) => {
           const sid = safeString(sys.sid);
