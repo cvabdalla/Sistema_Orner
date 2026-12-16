@@ -3001,13 +3001,7 @@ export function DimensioningView({
                 PR efetivo{' '}
                 <span className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
                   {formatNumber(result.effectivePr * 100, 1)}%
-                </span>
-                {isMicro && (
-                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                    {' '}
-                    (+5% microinversor)
-                  </span>
-                )}{' '}
+                </span>{' '}
                 · Produtividade{' '}
                 <span className="font-medium text-slate-800 dark:text-slate-200 tabular-nums">
                   {formatNumber(result.specificYieldMonthly, 1)} kWh/kWp/mês
@@ -3022,7 +3016,8 @@ export function DimensioningView({
                   orientation: 'norte',
                   roofTiltDeg: undefined,
                   shadingLevel: 'nenhum',
-                  performanceRatioPct: 80,
+                  performanceRatioPct: 78.5,
+                  performanceRatioCustomized: false,
                 }))
               }
               className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
@@ -3182,6 +3177,94 @@ export function DimensioningView({
                 >
                   {activeShading.description}
                 </p>
+              </div>
+            </div>
+
+            {/* Desempenho base (PR %) e Fator de Geração */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label
+                    htmlFor="pr-base-pct"
+                    className="text-[11px] font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Desempenho base do sistema (PR)
+                  </label>
+                  {Math.abs(formState.performanceRatioPct - 78.5) > 0.05 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChange((prev) => ({
+                          ...prev,
+                          performanceRatioPct: 78.5,
+                          performanceRatioCustomized: false,
+                        }))
+                      }
+                      className="text-[11px] font-medium text-orange-700 dark:text-orange-400 hover:underline whitespace-nowrap"
+                    >
+                      Usar 78,5%
+                    </button>
+                  )}
+                </div>
+                <div className="relative">
+                  <input
+                    id="pr-base-pct"
+                    type="number"
+                    min="55"
+                    max="95"
+                    step="0.5"
+                    value={formState.performanceRatioPct}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      if (raw === '') return;
+                      const parsed = Number(raw);
+                      if (!Number.isFinite(parsed)) return;
+                      onChange((prev) => ({
+                        ...prev,
+                        performanceRatioPct: Math.min(100, Math.max(0, parsed)),
+                        performanceRatioCustomized: true,
+                      }));
+                    }}
+                    onBlur={() => {
+                      onChange((prev) => {
+                        const clamped = Math.min(
+                          95,
+                          Math.max(55, prev.performanceRatioPct || 78.5),
+                        );
+                        return {
+                          ...prev,
+                          performanceRatioPct: clamped,
+                          performanceRatioCustomized: Math.abs(clamped - 78.5) > 0.001,
+                        };
+                      });
+                    }}
+                    className={`${inputBase} pr-8 tabular-nums`}
+                  />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs font-medium text-slate-400">
+                    %
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  Padrão técnico: 78,5% (já inclui perdas térmicas, cabos e inversor).
+                </p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/70 px-3 py-2 flex flex-col justify-center">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Fator de geração resultante
+                </span>
+                <div className="mt-0.5 flex items-baseline gap-1.5">
+                  <span className="text-base font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {formatNumber(result.specificYieldMonthly, 2)}
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    kWh/kWp/mês
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                  PR efetivo: {formatNumber(result.effectivePr * 100, 1)}% ·{' '}
+                  {formatNumber(result.specificYieldAnnual, 0)} kWh/kWp/ano
+                </span>
               </div>
             </div>
 

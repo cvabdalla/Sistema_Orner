@@ -578,7 +578,7 @@ const App: React.FC = () => {
             companyLogo={companyLogo}
           />
           <div className="flex-1 flex flex-col overflow-hidden min-w-0 font-sans">
-            <Header title="Sistema Orner" onMenuClick={() => setSidebarOpen(!isSidebarOpen)} onToggleNavLayout={handleToggleNavLayout} />
+            <Header title="Sistema Orner" onMenuClick={() => setSidebarOpen(!isSidebarOpen)} />
             <main
               ref={mainContentRef}
               className="flex-1 overflow-x-hidden overflow-y-auto p-4 sm:p-6 md:p-8 print:p-0 print:overflow-visible"

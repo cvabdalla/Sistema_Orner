@@ -2242,34 +2242,92 @@ export function EquipmentPricingView({
 
           {/* Seletor visual de tipo de sistema + filtros discretos */}
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-3">
-            <div className="space-y-1.5">
-              <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
-                Tipo de tecnologia do inversor
-              </span>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 rounded-lg bg-slate-200/70 dark:bg-slate-800/80">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Tipo de tecnologia do inversor
+                </span>
+                <span className="text-[11px] font-medium text-orange-700 dark:text-orange-400">
+                  {topology === 'microinversor'
+                    ? 'Microinversor selecionado'
+                    : topology === 'hibrido'
+                      ? 'Híbrido selecionado'
+                      : 'Inversor string selecionado'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 {(
                   [
-                    { id: 'string', label: 'Inversor string', hint: 'On-grid padrão' },
-                    { id: 'microinversor', label: 'Microinversor', hint: 'MLPE · +5% geração' },
-                    { id: 'hibrido', label: 'Inversor híbrido', hint: 'Com bateria' },
+                    {
+                      id: 'string',
+                      label: 'Inversor string',
+                      hint: 'On-grid padrão',
+                      Icon: Cpu,
+                    },
+                    {
+                      id: 'microinversor',
+                      label: 'Microinversor',
+                      hint: 'MLPE · por módulo',
+                      Icon: Sun,
+                    },
+                    {
+                      id: 'hibrido',
+                      label: 'Inversor híbrido',
+                      hint: 'Com bateria',
+                      Icon: BatteryCharging,
+                    },
                   ] as const
-                ).map((opt) => {
-                  const active = topology === opt.id;
+                ).map(({ id, label, hint, Icon }) => {
+                  const active = topology === id;
                   return (
                     <button
-                      key={opt.id}
+                      key={id}
                       type="button"
-                      onClick={() => handleTopologyChange(opt.id)}
-                      className={`px-3 py-2 rounded-md text-left transition-colors ${
+                      aria-pressed={active}
+                      onClick={() => handleTopologyChange(id)}
+                      className={`group relative flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-left transition-all ${
                         active
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                          ? 'bg-orange-50 dark:bg-orange-950/45 border-2 border-orange-600 dark:border-orange-500 shadow-sm ring-2 ring-orange-500/15'
+                          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/80 hover:border-orange-300 dark:hover:border-orange-700 hover:bg-orange-50/30 dark:hover:bg-slate-800/70'
                       }`}
                     >
-                      <div className="text-xs font-semibold leading-tight">{opt.label}</div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        {opt.hint}
+                      <span
+                        className={`w-9 h-9 rounded-lg inline-flex items-center justify-center shrink-0 transition-colors ${
+                          active
+                            ? 'bg-orange-600 text-white shadow-xs'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 group-hover:bg-orange-100/70 group-hover:text-orange-700 dark:group-hover:bg-orange-950/60 dark:group-hover:text-orange-300'
+                        }`}
+                      >
+                        <Icon className="w-4 h-4" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-xs font-bold leading-tight truncate ${
+                            active
+                              ? 'text-orange-950 dark:text-orange-100'
+                              : 'text-slate-800 dark:text-slate-200'
+                          }`}
+                        >
+                          {label}
+                        </div>
+                        <div
+                          className={`text-[11px] mt-0.5 truncate ${
+                            active
+                              ? 'text-orange-800/85 dark:text-orange-300/90 font-medium'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {hint}
+                        </div>
                       </div>
+                      {active ? (
+                        <CheckCircle2 className="w-4 h-4 text-orange-600 dark:text-orange-400 shrink-0" />
+                      ) : (
+                        <span
+                          aria-hidden="true"
+                          className="w-4 h-4 rounded-full border-2 border-slate-300 dark:border-slate-600 shrink-0 group-hover:border-orange-400 transition-colors"
+                        />
+                      )}
                     </button>
                   );
                 })}
@@ -3704,7 +3762,7 @@ export function EquipmentPricingView({
                   <span className="text-slate-500 dark:text-slate-400">Tipo de sistema</span>
                   <span className="font-medium text-slate-900 dark:text-slate-100">
                     {isMicro
-                      ? 'Microinversor (+5%)'
+                      ? 'Microinversor (MLPE)'
                       : isHybrid
                         ? 'Híbrido com bateria'
                         : 'Inversor string'}

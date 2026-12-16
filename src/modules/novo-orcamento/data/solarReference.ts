@@ -1461,6 +1461,22 @@ export const DEFAULT_PAYMENT_CONDITIONS = [
   'Financiamento Bancário',
 ].join('\n');
 
+export const DEFAULT_PERFORMANCE_RATIO_PCT = 78.5;
+
+export function resolvePerformanceRatioPct(
+  rawPr?: number,
+  customized?: boolean,
+): number {
+  if (typeof rawPr !== 'number' || !Number.isFinite(rawPr)) {
+    return DEFAULT_PERFORMANCE_RATIO_PCT;
+  }
+  // Orçamentos antigos salvos antes do PR editável gravavam 80% automaticamente
+  if (!customized && Math.abs(rawPr - 80) < 0.001) {
+    return DEFAULT_PERFORMANCE_RATIO_PCT;
+  }
+  return rawPr;
+}
+
 export function createInitialFormState(
   currentUser: OrnerUser,
   configs: OrnerSystemConfig[] = [],
@@ -1470,6 +1486,9 @@ export function createInitialFormState(
   nextCode = 'ORC-2026-0142',
 ): QuoteFormState {
   const now = new Date().toISOString();
+  const configuredPr = getConfigNumber(configs, 'pr_padrao', DEFAULT_PERFORMANCE_RATIO_PCT);
+  const initialPr =
+    Math.abs(configuredPr - 80) < 0.001 ? DEFAULT_PERFORMANCE_RATIO_PCT : configuredPr;
   return {
     id: nextCode.toLowerCase(),
     code: nextCode,
@@ -1513,7 +1532,8 @@ export function createInitialFormState(
     roofType: 'ceramico',
     shadingLevel: 'nenhum',
     orientation: 'norte',
-    performanceRatioPct: getConfigNumber(configs, 'pr_padrao', 80),
+    performanceRatioPct: initialPr,
+    performanceRatioCustomized: false,
     inverterTopology: 'string',
     moduleId: defaultModuleId,
     autoSelectInverter: true,

@@ -242,9 +242,9 @@ export function calculateSolarQuote(
   const hspScaleRatio = annualHsp / city.hspAnnual;
   const monthlyHsp = city.hspMonthly.map((val) => val * hspScaleRatio);
 
-  // 2. Fatores técnicos do módulo (coeficiente térmico Pmax em ΔT=+25°C típico no Brasil) e topologia
+  // 2. Especificações técnicas do módulo e topologia (sem bônus empilhados sobre o PR configurado)
   const inverterTopology: InverterTopology = formState.inverterTopology ?? 'string';
-  const topologyYieldFactor = inverterTopology === 'microinversor' ? 1.05 : 1.0;
+  const topologyYieldFactor = 1.0;
   const techLower = (selectedModule.technology ?? '').toLowerCase();
   const inferredTempCoeff =
     techLower.includes('hjt')
@@ -256,10 +256,7 @@ export function calculateSolarQuote(
     typeof selectedModule.temp_coeff_pmax === 'number' && selectedModule.temp_coeff_pmax < 0
       ? selectedModule.temp_coeff_pmax
       : inferredTempCoeff;
-  // Referência PERC = -0.35%/°C; ΔT médio de célula em operação no Brasil ≈ +25°C acima de STC (25°C)
-  const moduleThermalFactor = Number(
-    Math.min(1.04, Math.max(0.96, 1 + ((moduleTempCoeffPmax - -0.35) * 25) / 100)).toFixed(4),
-  );
+  const moduleThermalFactor = 1.0;
 
   const idealTiltDeg = getIdealRoofTiltDeg(city.id);
   const appliedTiltDeg =
@@ -276,13 +273,8 @@ export function calculateSolarQuote(
 
   const basePr = Math.min(0.95, Math.max(0.55, formState.performanceRatioPct / 100));
   const preliminaryPr = Math.min(
-    0.93,
-    basePr *
-      orientation.yieldFactor *
-      tiltYieldFactor *
-      shadingYieldFactor *
-      topologyYieldFactor *
-      moduleThermalFactor,
+    0.95,
+    basePr * orientation.yieldFactor * tiltYieldFactor * shadingYieldFactor,
   );
 
   const preliminarySpecificYieldAnnual = monthlyHsp.reduce(
@@ -445,7 +437,7 @@ export function calculateSolarQuote(
     fdiMessage = 'Acima do limite recomendado (> 150%) — selecione inversor maior';
   }
 
-  // 5b. Eficiência real do inversor selecionado ajustando o PR efetivo dos gráficos de geração
+  // 5b. Eficiência nominal do inversor (exibida na ficha técnica; perdas do inversor já estão contempladas no PR base)
   const inverterEfficiencyPct =
     typeof selectedInverter.inverter_efficiency_pct === 'number' &&
     selectedInverter.inverter_efficiency_pct >= 90
@@ -453,14 +445,8 @@ export function calculateSolarQuote(
       : inverterTopology === 'microinversor'
         ? 96.7
         : 98.0;
-  // Normalizado sobre inversor de referência 97.8%
-  const inverterEfficiencyFactor = Number(
-    Math.min(1.02, Math.max(0.94, inverterEfficiencyPct / 97.8)).toFixed(4),
-  );
-  const effectivePr = Math.min(
-    0.93,
-    preliminaryPr * inverterEfficiencyFactor,
-  );
+  const inverterEfficiencyFactor = 1.0;
+  const effectivePr = preliminaryPr;
   const specificYieldAnnual = monthlyHsp.reduce(
     (sum, hsp, idx) => sum + hsp * DAYS_IN_MONTH[idx] * effectivePr,
     0,
@@ -499,11 +485,40 @@ export function calculateSolarQuote(
   const simultaneity = effectiveSimultaneityPct / 100;
   const cip = Math.max(0, formState.financial.cipMonthly);
 
-  const monthlyData: MonthlySimulationPoint[] = MONTH_LABELS.map((month, idx) => {
+  // Simulação com banco de créditos anual ANEEL (regime permanente em 2 passos cíclicos):
+  // excedentes de meses com sobra compensam déficits de meses de maior consumo dentro do ciclo anual.
+  const rawMonthly = MONTH_LABELS.map((month, idx) => {
     const days = DAYS_IN_MONTH[idx];
     const hsp = monthlyHsp[idx];
     const generationKwh = installedPowerKwp * hsp * days * effectivePr;
     const consumptionKwh = monthlyConsumptions[idx];
+    const instantConsumedKwh = Math.min(consumptionKwh, generationKwh * simultaneity);
+    const gridConsumedKwh = Math.max(0, consumptionKwh - instantConsumedKwh);
+    const injectedKwh = Math.max(0, generationKwh - instantConsumedKwh);
+    return {
+      month,
+      days,
+      hsp,
+      generationKwh,
+      consumptionKwh,
+      gridConsumedKwh,
+      injectedKwh,
+    };
+  });
+
+  let carryOverCreditBankKwh = 0;
+  for (const item of rawMonthly) {
+    if (item.consumptionKwh <= 0 && item.generationKwh <= 0) continue;
+    const directCompensated = Math.min(item.gridConsumedKwh, item.injectedKwh);
+    const monthlySurplus = Math.max(0, item.injectedKwh - directCompensated);
+    const monthlyDeficit = Math.max(0, item.gridConsumedKwh - directCompensated);
+    const usedFromBank = Math.min(monthlyDeficit, carryOverCreditBankKwh);
+    carryOverCreditBankKwh = carryOverCreditBankKwh - usedFromBank + monthlySurplus;
+  }
+
+  let creditBankKwh = carryOverCreditBankKwh;
+  const monthlyData: MonthlySimulationPoint[] = rawMonthly.map((item) => {
+    const { month, days, hsp, generationKwh, consumptionKwh, gridConsumedKwh, injectedKwh } = item;
     const balanceKwh = generationKwh - consumptionKwh;
 
     if (consumptionKwh <= 0 && generationKwh <= 0) {
@@ -522,10 +537,14 @@ export function calculateSolarQuote(
 
     const billWithoutSolar = Math.max(consumptionKwh, availabilityCostKwh) * tariff + cip;
 
-    const instantConsumedKwh = Math.min(consumptionKwh, generationKwh * simultaneity);
-    const gridConsumedKwh = Math.max(0, consumptionKwh - instantConsumedKwh);
-    const injectedKwh = Math.max(0, generationKwh - instantConsumedKwh);
-    const compensatedKwh = Math.min(gridConsumedKwh, injectedKwh);
+    const directCompensatedKwh = Math.min(gridConsumedKwh, injectedKwh);
+    const monthlySurplusKwh = Math.max(0, injectedKwh - directCompensatedKwh);
+    const monthlyDeficitKwh = Math.max(0, gridConsumedKwh - directCompensatedKwh);
+
+    const bankCompensatedKwh = Math.min(monthlyDeficitKwh, creditBankKwh);
+    creditBankKwh = creditBankKwh - bankCompensatedKwh + monthlySurplusKwh;
+
+    const compensatedKwh = directCompensatedKwh + bankCompensatedKwh;
     const remainingGridKwh = Math.max(0, gridConsumedKwh - compensatedKwh);
 
     const energyChargeWithSolar =

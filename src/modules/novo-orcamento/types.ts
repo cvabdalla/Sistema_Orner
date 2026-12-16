@@ -436,6 +436,7 @@ export interface QuoteFormState {
   shadingLevel?: ShadingLevel;
   orientation: OrientationId;
   performanceRatioPct: number;
+  performanceRatioCustomized?: boolean;
   inverterTopology: InverterTopology;
   moduleId: string;
   autoSelectInverter: boolean;

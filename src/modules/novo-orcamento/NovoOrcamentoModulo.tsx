@@ -38,6 +38,7 @@ import {
   FALLBACK_INVERTERS,
   FALLBACK_MODULES,
   createInitialFormState,
+  resolvePerformanceRatioPct,
   getConfigNumber,
   getConfigString,
   getDefaultGridVoltageForPhase,
@@ -309,6 +310,11 @@ export function NovoOrcamentoModulo({
             connectionPhase: phase,
             gridVoltage: rawForm.gridVoltage ?? getDefaultGridVoltageForPhase(phase),
             shadingLevel: rawForm.shadingLevel ?? 'nenhum',
+            performanceRatioPct: resolvePerformanceRatioPct(
+              rawForm.performanceRatioPct,
+              rawForm.performanceRatioCustomized,
+            ),
+            performanceRatioCustomized: Boolean(rawForm.performanceRatioCustomized),
             inverterTopology: rawForm.inverterTopology ?? 'string',
             batteryId: rawForm.batteryId ?? FALLBACK_BATTERIES[0].id,
             batteryQty: rawForm.batteryQty ?? 1,
@@ -860,7 +866,15 @@ export function NovoOrcamentoModulo({
     if (solarControlRef) {
       solarControlRef.current = {
         getFormState: () => formState,
-        setFormState: (next: QuoteFormState) => setFormState(next),
+        setFormState: (next: QuoteFormState) =>
+          setFormState({
+            ...next,
+            performanceRatioPct: resolvePerformanceRatioPct(
+              next.performanceRatioPct,
+              next.performanceRatioCustomized,
+            ),
+            performanceRatioCustomized: Boolean(next.performanceRatioCustomized),
+          }),
         getResult: () => result,
         setActiveTab: (tab: ActiveTab) => setActiveTab(tab),
         triggerSave: handleSaveQuote,
@@ -975,6 +989,11 @@ export function NovoOrcamentoModulo({
       connectionPhase: phase,
       gridVoltage: quote.formState.gridVoltage ?? getDefaultGridVoltageForPhase(phase),
       shadingLevel: quote.formState.shadingLevel ?? 'nenhum',
+      performanceRatioPct: resolvePerformanceRatioPct(
+        quote.formState.performanceRatioPct,
+        quote.formState.performanceRatioCustomized,
+      ),
+      performanceRatioCustomized: Boolean(quote.formState.performanceRatioCustomized),
       inverterTopology: quote.formState.inverterTopology ?? 'string',
       batteryId: quote.formState.batteryId ?? FALLBACK_BATTERIES[0].id,
       batteryQty: quote.formState.batteryQty ?? 1,
