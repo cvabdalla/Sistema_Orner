@@ -7,6 +7,7 @@ export const ALLOWED_BRANDS: readonly ServerSolarBrand[] = [
   'deye',
   'apsystems',
   'goodwe',
+  'intelbras',
 ];
 
 export const ALLOWED_PERIODS: readonly HistoryPeriod[] = [

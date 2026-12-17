@@ -1,3 +1,4 @@
+import { authService } from '../../../../services/authService';
 import { buildCurvesForPlant } from '../data/initialSolarData';
 import {
   BRAND_CATALOG,
@@ -15,6 +16,26 @@ export interface ConnectorStatusItem {
   missingEnvVars: string[];
   optionalEnvVars: string[];
   authMethod: string;
+  authMode?: 'direct_login' | 'openapi';
+  availableAuthModes?: Array<'direct_login' | 'openapi'>;
+  accountLabel?: string;
+  supportsCredentialForm?: boolean;
+  credentialSource?: 'vault' | 'env';
+  credentialUsername?: string;
+  credentialUpdatedAt?: string;
+}
+
+export interface SavePortalCredentialResponse {
+  ok: boolean;
+  saved?: boolean;
+  persisted?: boolean;
+  brand?: SolarBrand;
+  username?: string;
+  updatedAt?: string;
+  plantCount?: number;
+  syncedAt?: string;
+  message?: string;
+  error?: string;
 }
 
 export interface ConnectorStatusResponse {
@@ -83,15 +104,81 @@ export async function fetchConnectorStatuses(): Promise<ConnectorStatusResponse>
 }
 
 export async function testBrandConnector(
-  brand: SolarBrand
+  brand: SolarBrand,
+  signal?: AbortSignal
 ): Promise<ConnectorTestResponse> {
   const res = await fetch(`/api/connectors/test/${encodeURIComponent(brand)}`, {
     method: 'POST',
     headers: { Accept: 'application/json' },
+    signal,
   });
   const payload = (await res.json()) as ConnectorTestResponse;
   if (!res.ok && !payload.message) {
     throw new Error(payload.error || `Erro HTTP ${res.status}`);
+  }
+  return payload;
+}
+
+function getCallerAuthHeaders(): Record<string, string> {
+  const session = authService.getSession();
+  if (!session?.id || !session?.email) return {};
+  return {
+    'x-orner-user-id': String(session.id),
+    'x-orner-user-email': String(session.email),
+  };
+}
+
+export async function savePortalCredentialApi(params: {
+  brand: SolarBrand;
+  username: string;
+  password: string;
+}): Promise<SavePortalCredentialResponse> {
+  const res = await fetch('/api/connectors/credentials', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...getCallerAuthHeaders(),
+    },
+    body: JSON.stringify({
+      brand: params.brand,
+      username: params.username.trim(),
+      password: params.password,
+    }),
+  });
+  const payload = (await res.json()) as SavePortalCredentialResponse;
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: payload.error || `Falha ao salvar credencial (HTTP ${res.status})`,
+    };
+  }
+  return payload;
+}
+
+export async function deletePortalCredentialApi(
+  brand: SolarBrand,
+): Promise<{ ok: boolean; message?: string; error?: string }> {
+  const res = await fetch(
+    `/api/connectors/credentials?brand=${encodeURIComponent(brand)}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Accept: 'application/json',
+        ...getCallerAuthHeaders(),
+      },
+    },
+  );
+  const payload = (await res.json()) as {
+    ok: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: payload.error || `Falha ao remover credencial (HTTP ${res.status})`,
+    };
   }
   return payload;
 }
@@ -214,15 +301,20 @@ export async function fetchPlantArchitectureApi(params: {
 }
 
 export async function syncServerConnectors(
-  brands?: SolarBrand[]
+  brands?: SolarBrand[],
+  options?: { forceApSystems?: boolean }
 ): Promise<ConnectorSyncResponse> {
+  const body: Record<string, unknown> = {};
+  if (brands) body.brands = brands;
+  if (options?.forceApSystems) body.forceApSystems = true;
+
   const res = await fetch('/api/connectors/sync', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify(brands ? { brands } : {}),
+    body: JSON.stringify(body),
   });
   const payload = (await res.json()) as ConnectorSyncResponse;
   if (!res.ok) {

@@ -23,6 +23,7 @@ interface DashboardPageProps {
 }
 
 const DashboardPage: React.FC<DashboardPageProps> = ({ setCurrentPage, userPermissions }) => {
+  const isAdmin = Boolean(userPermissions?.includes('ALL'));
   const canAccessMonitoring =
     !userPermissions ||
     userPermissions.includes('ALL') ||
@@ -496,7 +497,7 @@ const DashboardPage: React.FC<DashboardPageProps> = ({ setCurrentPage, userPermi
             </div>
             {canAccessMonitoring && (
               <div className="lg:col-span-5 xl:col-span-4">
-                <PlantsStatusPieChart onNavigate={setCurrentPage} />
+                <PlantsStatusPieChart onNavigate={setCurrentPage} isAdmin={isAdmin} />
               </div>
             )}
           </div>

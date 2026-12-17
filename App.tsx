@@ -26,6 +26,7 @@ import CadastroInstaladorPage from './pages/CadastroInstaladorPage';
 import CatalogoSolarPage from './pages/CatalogoSolarPage';
 import ClientesPage from './pages/ClientesPage';
 import MonitoramentoPage from './pages/MonitoramentoPage';
+import IntegracoesMonitoramentoPage from './pages/IntegracoesMonitoramentoPage';
 import RelatorioEconomiaPage from './pages/RelatorioEconomiaPage';
 import { LockClosedIcon, ExclamationTriangleIcon } from './assets/icons';
 import type { Page, SavedOrcamento, ExpenseReport, User, UserProfile } from './types';
@@ -35,6 +36,7 @@ import { accessLogService } from './services/accessLogService';
 import { testSupabaseConnection } from './supabaseClient';
 import { MOCK_PROFILES } from './constants';
 import Modal from './components/Modal';
+import { triggerDailyAdminApSystemsPrefetchIfNeeded } from './src/modules/monitoramento/services/monitoringCache';
 
 const getMissingProfileFields = (user: User | null): { key: 'name' | 'email' | 'whatsapp'; label: string }[] => {
   if (!user) return [];
@@ -199,6 +201,15 @@ const App: React.FC = () => {
       });
     }
   }, [currentPage, currentUser]);
+
+  const isAdmin = userPermissions.includes('ALL');
+
+  // Atualiza APsystems no máximo 1x por dia na primeira abertura do sistema por um Administrador
+  useEffect(() => {
+    if (currentUser && currentUser.active && isAdmin) {
+      void triggerDailyAdminApSystemsPrefetchIfNeeded(true);
+    }
+  }, [currentUser, isAdmin]);
 
   // Garante que toda tela (incluindo Orçamento Solar V2) abra sempre no topo
   useEffect(() => {
@@ -431,7 +442,10 @@ const App: React.FC = () => {
               userPermissions.includes('NOVO_ORCAMENTO')
           );
       }
-      if (page === 'MONITORAMENTO_RELATORIO' && userPermissions.includes('MONITORAMENTO')) {
+      if (
+          (page === 'MONITORAMENTO_RELATORIO' || page === 'MONITORAMENTO_INTEGRACOES') &&
+          userPermissions.includes('MONITORAMENTO')
+      ) {
           return true;
       }
       return userPermissions.includes(page);
@@ -499,7 +513,8 @@ const App: React.FC = () => {
       case 'LOGIN_ACESSO': return <LoginAcessoPage currentUser={currentUser} />;
       case 'CADASTRO_INSTALADOR': return <CadastroInstaladorPage currentUser={currentUser} />;
       case 'CATALOGO_SOLAR': return <CatalogoSolarPage currentUser={currentUser} setCurrentPage={handleSetCurrentPage} />;
-      case 'MONITORAMENTO': return <MonitoramentoPage />;
+      case 'MONITORAMENTO': return <MonitoramentoPage isAdmin={isAdmin} />;
+      case 'MONITORAMENTO_INTEGRACOES': return <IntegracoesMonitoramentoPage isAdmin={isAdmin} onOpenMyPlants={() => handleSetCurrentPage('MONITORAMENTO')} />;
       case 'MONITORAMENTO_RELATORIO': return <RelatorioEconomiaPage companyLogo={companyLogo} />;
       default: return <DashboardPage setCurrentPage={handleSetCurrentPage} userPermissions={userPermissions} />;
     }

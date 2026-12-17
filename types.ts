@@ -35,6 +35,7 @@ export type Page =
   | 'CADASTRO_INSTALADOR'
   | 'CATALOGO_SOLAR'
   | 'MONITORAMENTO'
+  | 'MONITORAMENTO_INTEGRACOES'
   | 'MONITORAMENTO_RELATORIO';
 
 export interface Instalador {

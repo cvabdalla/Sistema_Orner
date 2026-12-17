@@ -22,12 +22,8 @@ import {
 } from 'recharts';
 import { BrandLogo } from '../../src/modules/monitoramento/components/BrandLogo';
 import {
-  convertExternalPlantsToPortfolio,
-  syncServerConnectors,
-} from '../../src/modules/monitoramento/services/connectorApi';
-import {
   readCachedRealPortfolio,
-  writeCachedRealPortfolio,
+  syncPortfolioSmart,
 } from '../../src/modules/monitoramento/services/monitoringCache';
 import {
   BRAND_CATALOG,
@@ -39,6 +35,7 @@ import type { Page } from '../../types';
 
 interface MonitoringSummaryCardProps {
   onNavigate?: (page: Page) => void;
+  isAdmin?: boolean;
 }
 
 const STATUS_COLORS = {
@@ -65,6 +62,7 @@ const formatSyncTime = (iso?: string): string => {
 
 export const MonitoringSummaryCard: React.FC<MonitoringSummaryCardProps> = ({
   onNavigate,
+  isAdmin = false,
 }) => {
   const initialCache = useMemo(() => readCachedRealPortfolio(), []);
   const [plants, setPlants] = useState<SolarPlant[]>(
@@ -86,18 +84,10 @@ export const MonitoringSummaryCard: React.FC<MonitoringSummaryCardProps> = ({
     setSyncing(true);
     setSyncError(null);
     try {
-      const response = await syncServerConnectors();
-      const realPlants = convertExternalPlantsToPortfolio(response.plants);
-      setLiveBrands(response.liveBrands);
-      setPlants(realPlants);
-      setSyncedAt(response.syncedAt);
-      if (response.liveBrands.length > 0 && realPlants.length > 0) {
-        writeCachedRealPortfolio({
-          plants: realPlants,
-          liveBrands: response.liveBrands,
-          syncedAt: response.syncedAt,
-        });
-      }
+      const { portfolio } = await syncPortfolioSmart({ isAdmin });
+      setLiveBrands(portfolio.liveBrands);
+      setPlants(portfolio.plants);
+      setSyncedAt(portfolio.syncedAt);
     } catch (err) {
       setSyncError(
         err instanceof Error
@@ -108,7 +98,7 @@ export const MonitoringSummaryCard: React.FC<MonitoringSummaryCardProps> = ({
       setSyncing(false);
       setHasSyncedOnce(true);
     }
-  }, []);
+  }, [isAdmin]);
 
   useEffect(() => {
     void syncNow();

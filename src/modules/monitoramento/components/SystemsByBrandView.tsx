@@ -61,6 +61,7 @@ export function SystemsByBrandView({
       foxess: [],
       deye: [],
       apsystems: [],
+      intelbras: [],
       goodwe: [],
     };
 

@@ -12,15 +12,12 @@ import {
 import { Cell, Pie, PieChart, ResponsiveContainer, Tooltip } from 'recharts';
 import { BrandLogo } from '../src/modules/monitoramento/components/BrandLogo';
 import {
-  convertExternalPlantsToPortfolio,
-  syncServerConnectors,
-} from '../src/modules/monitoramento/services/connectorApi';
-import {
   FailedConnectorNotice,
+  MONITORING_CACHE_UPDATED_EVENT,
+  hydrateApSystemsIntoLocalCache,
   isCacheFresh,
-  mergeSyncedPortfolio,
   readCachedRealPortfolio,
-  writeCachedRealPortfolio,
+  syncPortfolioSmart,
 } from '../src/modules/monitoramento/services/monitoringCache';
 import {
   BRAND_CATALOG,
@@ -31,6 +28,7 @@ import type { Page } from '../types';
 
 interface PlantsStatusPieChartProps {
   onNavigate?: (page: Page) => void;
+  isAdmin?: boolean;
 }
 
 type ModalFilter = 'issues' | 'offline' | 'warning' | 'online';
@@ -99,6 +97,7 @@ const DASHBOARD_AUTO_SYNC_TTL_MS = 15 * 60_000; // 15 min cooldown on Dashboard 
 
 const PlantsStatusPieChart: React.FC<PlantsStatusPieChartProps> = ({
   onNavigate,
+  isAdmin = false,
 }) => {
   const initialCache = useMemo(() => readCachedRealPortfolio(), []);
   const [plants, setPlants] = useState<SolarPlant[]>(
@@ -125,21 +124,27 @@ const PlantsStatusPieChart: React.FC<PlantsStatusPieChartProps> = ({
   const [modalFilter, setModalFilter] = useState<ModalFilter | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
 
+  const applyCacheToState = useCallback(() => {
+    const cached = readCachedRealPortfolio();
+    if (!cached) return;
+    setLiveBrands(cached.liveBrands);
+    setPlants(cached.plants);
+    setSyncedAt(cached.syncedAt);
+    setFailedConnectors(cached.failedConnectors ?? []);
+    if (cached.plants.length > 0) {
+      setHasSyncedOnce(true);
+    }
+  }, []);
+
   const syncNow = useCallback(async () => {
     setSyncing(true);
     setSyncError(null);
     try {
-      const response = await syncServerConnectors();
-      const freshPlants = convertExternalPlantsToPortfolio(response.plants);
-      const prevCache = readCachedRealPortfolio();
-      const merged = mergeSyncedPortfolio(prevCache, response, freshPlants);
-      setLiveBrands(merged.liveBrands);
-      setPlants(merged.plants);
-      setSyncedAt(merged.syncedAt);
-      setFailedConnectors(merged.failedConnectors ?? []);
-      if (merged.liveBrands.length > 0 && merged.plants.length > 0) {
-        writeCachedRealPortfolio(merged);
-      }
+      const { portfolio } = await syncPortfolioSmart({ isAdmin });
+      setLiveBrands(portfolio.liveBrands);
+      setPlants(portfolio.plants);
+      setSyncedAt(portfolio.syncedAt);
+      setFailedConnectors(portfolio.failedConnectors ?? []);
     } catch (err) {
       setSyncError(
         err instanceof Error
@@ -150,13 +155,22 @@ const PlantsStatusPieChart: React.FC<PlantsStatusPieChartProps> = ({
       setSyncing(false);
       setHasSyncedOnce(true);
     }
-  }, []);
+  }, [isAdmin]);
+
+  useEffect(() => {
+    const handleCacheUpdate = () => applyCacheToState();
+    window.addEventListener(MONITORING_CACHE_UPDATED_EVENT, handleCacheUpdate);
+    return () =>
+      window.removeEventListener(MONITORING_CACHE_UPDATED_EVENT, handleCacheUpdate);
+  }, [applyCacheToState]);
 
   useEffect(() => {
     if (!isCacheFresh(initialCache, DASHBOARD_AUTO_SYNC_TTL_MS)) {
       void syncNow();
+    } else {
+      void hydrateApSystemsIntoLocalCache().then(() => applyCacheToState());
     }
-  }, [initialCache, syncNow]);
+  }, [initialCache, syncNow, applyCacheToState]);
 
   useEffect(() => {
     if (!modalFilter) return;

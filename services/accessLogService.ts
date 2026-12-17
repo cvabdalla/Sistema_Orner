@@ -32,6 +32,7 @@ class AccessLogService {
             'CATALOGO_SOLAR': 'Catálogo Solar',
             'CLIENTES': 'Clientes',
             'MONITORAMENTO': 'Monitoramento — Minhas Usinas',
+            'MONITORAMENTO_INTEGRACOES': 'Monitoramento — Integrações',
             'MONITORAMENTO_RELATORIO': 'Monitoramento — Relatório de Economia',
             'INSTALACAO_LAVAGEM_SOLIC': 'Instalações / Lavagens',
             'INSTALACOES_CALENDARIO': 'Agenda de Serviços',

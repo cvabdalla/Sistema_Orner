@@ -3,7 +3,8 @@ export type SolarBrand =
   | 'foxess'
   | 'deye'
   | 'apsystems'
-  | 'goodwe';
+  | 'goodwe'
+  | 'intelbras';
 
 export type PlantStatus = 'online' | 'warning' | 'offline';
 
@@ -143,6 +144,16 @@ export const BRAND_CATALOG: Record<SolarBrand, BrandMeta> = {
     accentText: 'text-red-700 dark:text-red-400',
     accentBg: 'bg-red-600',
   },
+  intelbras: {
+    id: 'intelbras',
+    name: 'Intelbras Solar',
+    portal: 'Intelbras Solar Monitoramento',
+    apiProtocol: 'Portal Intelbras Solar (Login Direto)',
+    architecture: 'Inversores On-Grid e Microinversores Intelbras',
+    chartColor: '#00A335',
+    accentText: 'text-emerald-700 dark:text-emerald-400',
+    accentBg: 'bg-emerald-600',
+  },
 };
 
 export const BRAND_ORDER: SolarBrand[] = [
@@ -151,4 +162,5 @@ export const BRAND_ORDER: SolarBrand[] = [
   'deye',
   'apsystems',
   'goodwe',
+  'intelbras',
 ];

@@ -37,6 +37,8 @@ const TINT_CLASSES: Record<SolarBrand, string> = {
     'bg-white dark:bg-slate-900 border-orange-200/80 dark:border-orange-800/70',
   goodwe:
     'bg-white dark:bg-slate-900 border-red-200/80 dark:border-red-800/70',
+  intelbras:
+    'bg-white dark:bg-slate-900 border-emerald-200/80 dark:border-emerald-800/70',
 };
 
 function BrandSymbolSvg({ brand, className }: { brand: SolarBrand; className: string }) {
@@ -89,6 +91,20 @@ function BrandSymbolSvg({ brand, className }: { brand: SolarBrand; className: st
           referrerPolicy="no-referrer"
           className={`${className} object-contain`}
         />
+      );
+
+    case 'intelbras':
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          className={className}
+          aria-hidden="true"
+        >
+          <rect width="24" height="24" rx="5" fill="#00A335" />
+          <circle cx="12" cy="7.2" r="2" fill="#FFFFFF" />
+          <rect x="10.4" y="10.6" width="3.2" height="7.6" rx="1.2" fill="#FFFFFF" />
+        </svg>
       );
   }
 }

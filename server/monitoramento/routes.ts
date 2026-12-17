@@ -1,9 +1,16 @@
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
+  clearBrandCaches,
   getAllConnectorStatuses,
   syncBrandFromServer,
 } from './connectors.ts';
 import type { ServerSolarBrand } from './connectors.ts';
+import {
+  deletePortalCredential,
+  isDirectLoginBrand,
+  savePortalCredential,
+  verifyPortalCredentialCaller,
+} from './credentialStore.ts';
 import {
   fetchPlantArchitecture,
   fetchPlantHistory,
@@ -35,17 +42,137 @@ function connectorRateLimit(
 }
 
 export function registerMonitoringRoutes(app: Express): void {
-  // 1. Check which server-side OpenAPI connectors have Secrets configured
-  app.get('/api/connectors/status', (_req: Request, res: Response) => {
-    const connectors = getAllConnectorStatuses();
-    const configuredCount = connectors.filter((c) => c.configured).length;
-    res.json({
-      ok: true,
-      configuredCount,
-      totalCount: connectors.length,
-      connectors,
-    });
+  // 1. Check which server-side connectors are active (vault + Secrets)
+  app.get('/api/connectors/status', async (_req: Request, res: Response) => {
+    try {
+      const connectors = await getAllConnectorStatuses();
+      const configuredCount = connectors.filter((c) => c.configured).length;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        configuredCount,
+        totalCount: connectors.length,
+        connectors,
+      });
+    } catch (err) {
+      console.error('[monitoramento/status]', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Erro interno ao consultar status das integrações.',
+      });
+    }
   });
+
+  // 1b. Save & test direct-login portal credentials (APsystems EMA, SOLARMAN, GoodWe SEMS)
+  app.post(
+    '/api/connectors/credentials',
+    connectorRateLimit,
+    async (req: Request, res: Response) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store');
+        const caller = await verifyPortalCredentialCaller(req.headers);
+        if (!caller.ok) {
+          res.status(caller.status).json({ ok: false, error: caller.error });
+          return;
+        }
+
+        const body = (req.body ?? {}) as {
+          brand?: unknown;
+          username?: unknown;
+          password?: unknown;
+        };
+
+        if (!isDirectLoginBrand(body.brand)) {
+          res.status(400).json({
+            ok: false,
+            error:
+              'Esta integração utiliza chave de servidor e não aceita login direto por usuário e senha.',
+          });
+          return;
+        }
+
+        const username =
+          typeof body.username === 'string' ? body.username.trim() : '';
+        const password =
+          typeof body.password === 'string' ? body.password : '';
+
+        const saved = await savePortalCredential(body.brand, {
+          username,
+          password,
+          updatedBy: caller.email,
+        });
+
+        if (!saved.ok) {
+          res.status(400).json({ ok: false, error: saved.error });
+          return;
+        }
+
+        clearBrandCaches(body.brand);
+        const syncResult = await syncBrandFromServer(body.brand, {
+          force: true,
+        });
+
+        res.json({
+          ok: syncResult.ok,
+          saved: true,
+          persisted: saved.persisted,
+          brand: body.brand,
+          username: saved.username,
+          updatedAt: saved.updatedAt,
+          plantCount: syncResult.plants.length,
+          syncedAt: syncResult.syncedAt,
+          message: syncResult.message,
+        });
+      } catch (err) {
+        console.error('[monitoramento/credentials/save]', err);
+        res.status(500).json({
+          ok: false,
+          error: 'Erro interno ao salvar e validar a credencial do portal.',
+        });
+      }
+    },
+  );
+
+  // 1c. Remove a saved direct-login portal credential (supports both ?brand= and /:brand)
+  const handleDeleteCredential = async (req: Request, res: Response): Promise<void> => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const caller = await verifyPortalCredentialCaller(req.headers);
+      if (!caller.ok) {
+        res.status(caller.status).json({ ok: false, error: caller.error });
+        return;
+      }
+
+      const brandParam =
+        req.params.brand ??
+        (typeof req.query.brand === 'string' ? req.query.brand : undefined);
+      if (!isDirectLoginBrand(brandParam)) {
+        res.status(400).json({
+          ok: false,
+          error: 'Integração inválida para remoção de credencial.',
+        });
+        return;
+      }
+
+      await deletePortalCredential(brandParam);
+      clearBrandCaches(brandParam);
+
+      res.json({
+        ok: true,
+        brand: brandParam,
+        message: 'Credencial removida do cofre com sucesso.',
+      });
+    } catch (err) {
+      console.error('[monitoramento/credentials/delete]', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Erro interno ao remover credencial.',
+      });
+    }
+  };
+
+  app.delete('/api/connectors/credentials', connectorRateLimit, handleDeleteCredential);
+  app.delete('/api/connectors/credentials/:brand', connectorRateLimit, handleDeleteCredential);
 
   // 2. Test a single manufacturer OpenAPI connection from the server
   app.post(
@@ -58,7 +185,7 @@ export function registerMonitoringRoutes(app: Express): void {
           res.status(400).json({
             ok: false,
             error:
-              'Fabricante inválido. Use growatt, foxess, deye, apsystems ou goodwe.',
+              'Fabricante inválido. Use growatt, foxess, deye, apsystems, intelbras ou goodwe.',
           });
           return;
         }
@@ -93,8 +220,13 @@ export function registerMonitoringRoutes(app: Express): void {
         const targets: ServerSolarBrand[] =
           requested.length > 0 ? requested : [...ALLOWED_BRANDS];
 
+        const forceApSystems = Boolean(req.body?.forceApSystems);
         const results = await Promise.all(
-          targets.map((brand) => syncBrandFromServer(brand)),
+          targets.map((brand) =>
+            syncBrandFromServer(brand, {
+              force: brand === 'apsystems' ? forceApSystems : false,
+            }),
+          ),
         );
         const plants = results.flatMap((r) => r.plants);
         const liveBrands = results

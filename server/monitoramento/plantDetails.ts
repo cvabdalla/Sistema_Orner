@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getResolvedPortalLogin } from './credentialStore.ts';
 import {
   APSYSTEMS_BASE_URL,
   DEYE_REGIONAL_HOSTS,
@@ -7,10 +8,13 @@ import {
   SOLARMAN_BASE_URL,
   buildApSystemsHeaders,
   buildFoxEssHeaders,
+  fetchApSystemsPortal,
   fetchJsonWithTimeout,
   getEnv,
   getGoodWeSemsPlusSession,
+  getSolarmanLogin,
   obtainDeyeToken,
+  obtainSolarmanWebSession,
   safeNumber,
   safeString,
 } from './connectors.ts';
@@ -199,12 +203,23 @@ const architectureCache = new Map<
 >();
 
 const CACHE_TTL_BY_BRAND: Record<ServerSolarBrand, number> = {
-  apsystems: 15 * 60_000, // Protect Lv0 1,000 calls/month quota
+  apsystems: 120 * 60_000, // Fallback 2h cache ONLY when using OpenAPI Lv0 (1,000 calls/month quota)
   growatt: 6 * 60_000, // Respect 5-minute Growatt OpenAPI rate limit
   foxess: 3 * 60_000,
   goodwe: 3 * 60_000,
   deye: 3 * 60_000,
+  intelbras: 3 * 60_000,
 };
+
+async function getEffectiveCacheTtlMs(brand: ServerSolarBrand): Promise<number> {
+  if (brand === 'apsystems') {
+    const directLogin = await getResolvedPortalLogin('apsystems');
+    if (directLogin?.username && directLogin?.password) {
+      return 3 * 60_000; // Direct EMA login has no API credit quota — match 3 min refresh
+    }
+  }
+  return CACHE_TTL_BY_BRAND[brand];
+}
 
 function getBrazilDateParts(dateInput?: string): {
   year: number;
@@ -308,14 +323,295 @@ function summarizePoints(
 }
 
 // ===========================================================================
-// 1. APSYSTEMS OPENAPI V2 — HISTORY & MICROINVERTER/PANEL ARCHITECTURE
+// 1. APSYSTEMS — DIRECT EMA PORTAL (ZERO CREDITS) + OPENAPI V2 FALLBACK
 // ===========================================================================
+
+interface ApSystemsViewOption {
+  vid: string;
+  iid: string;
+  viewType: string;
+  ecuId: string;
+}
+
+interface ApSystemsCachedViewMeta {
+  expiresAt: number;
+  views: ApSystemsViewOption[];
+  deviceModels: Map<string, { model: string; ecuId: string }>;
+}
+
+const apSystemsViewMetaCache = new Map<string, ApSystemsCachedViewMeta>();
+const APSYSTEMS_VIEW_META_TTL_MS = 6 * 60 * 60 * 1000;
+let apSystemsSessionSelectChain: Promise<void> = Promise.resolve();
+
+function serializeApSystemsSelect<T>(task: () => Promise<T>): Promise<T> {
+  const next = apSystemsSessionSelectChain.then(task, task);
+  apSystemsSessionSelectChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+async function postApSystemsEmaForm(
+  path: string,
+  params: Record<string, string>
+): Promise<{ ok: boolean; status: number; text: string; json: unknown }> {
+  const resp = await fetchApSystemsPortal(path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: new URLSearchParams(params).toString(),
+  });
+  let json: unknown = null;
+  if (resp.ok && resp.text) {
+    try {
+      json = JSON.parse(resp.text);
+    } catch {
+      json = null;
+    }
+  }
+  return { ok: resp.ok, status: resp.status, text: resp.text, json };
+}
+
+function apSystemsChinaEpochToIso(tsMs: number): string {
+  // APsystems EMA timestamps represent midnight UTC+8 (China Standard Time)
+  const d = new Date(tsMs + 8 * 3600 * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+function daysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function explainApSystemsOpenApiCode(code: number, httpStatus: number): string {
+  if (code === 2005) {
+    return 'Limite mensal de créditos da APsystems OpenAPI atingido (código 2005). Use o login direto por Usuário e Senha em Monitoramento → Integrações para consultar sem limite de créditos.';
+  }
+  return `APsystems retornou código ${code} (HTTP ${httpStatus})`;
+}
+
+async function queryApSystemsWebDailyMap(
+  sid: string,
+  startIso: string,
+  endIso: string
+): Promise<{ map: Map<string, number>; totalKwh: number }> {
+  const resp = await postApSystemsEmaForm(
+    '/ema/ajax/getReportApiAjax/getDailyEnergyInPeriodForUserAjax',
+    {
+      start: startIso.replace(/-/g, ''),
+      end: endIso.replace(/-/g, ''),
+      selectedValue: '1',
+      systemId: sid,
+      userId: sid,
+    }
+  );
+  if (!resp.ok || !resp.json || typeof resp.json !== 'object') {
+    throw new Error(
+      `Portal APsystems EMA indisponível para histórico diário (HTTP ${resp.status}).`
+    );
+  }
+
+  const root = resp.json as Record<string, unknown>;
+  const payload =
+    (root[sid] && typeof root[sid] === 'object'
+      ? (root[sid] as Record<string, unknown>)
+      : (Object.values(root).find(
+          (v) => v && typeof v === 'object' && Array.isArray((v as Record<string, unknown>).energy)
+        ) as Record<string, unknown> | undefined)) ?? {};
+
+  const times = Array.isArray(payload.time) ? payload.time : [];
+  const energies = Array.isArray(payload.energy) ? payload.energy : [];
+  const map = new Map<string, number>();
+
+  for (let i = 0; i < Math.min(times.length, energies.length); i += 1) {
+    const ts = Number(times[i]);
+    const val = round2(safeNumber(energies[i], 0));
+    if (Number.isFinite(ts) && ts > 0) {
+      map.set(apSystemsChinaEpochToIso(ts), val);
+    }
+  }
+
+  return {
+    map,
+    totalKwh: round2(safeNumber(payload.total, 0)),
+  };
+}
+
+async function fetchApSystemsWebHistory(
+  sid: string,
+  period: HistoryPeriod,
+  dateInput: string | undefined,
+  fetchedAt: string
+): Promise<PlantHistoryResult> {
+  const dp = getBrazilDateParts(dateInput);
+  const source = 'Portal APsystems EMA (Login direto)';
+
+  try {
+    if (period === 'day') {
+      const resp = await postApSystemsEmaForm(
+        '/ema/ajax/getReportApiAjax/getUserHourlyEnergyInDayAjax',
+        {
+          selectedValue: '1',
+          queryDate: dp.isoDate.replace(/-/g, ''),
+          systemId: sid,
+          userId: sid,
+        }
+      );
+      if (!resp.ok || !resp.json || typeof resp.json !== 'object') {
+        throw new Error(
+          `Portal APsystems EMA indisponível para curva horária (HTTP ${resp.status}).`
+        );
+      }
+      const list = Array.isArray((resp.json as Record<string, unknown>).list)
+        ? ((resp.json as Record<string, unknown>).list as unknown[])
+        : [];
+      const hourly = Array.from({ length: 24 }, (_, h) =>
+        round2(safeNumber(list[h], 0))
+      );
+      const points: HistoryDataPoint[] = hourly
+        .map((val, hour) => ({
+          label: `${String(hour).padStart(2, '0')}h`,
+          value: val,
+          sublabel: `${dp.brDate} · ${String(hour).padStart(2, '0')}:00`,
+        }))
+        .filter((_, hour) => hour >= 5 && hour <= 20);
+
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'apsystems',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source,
+        dateLabel: `Dia ${dp.brDate}`,
+        fetchedAt,
+      };
+    }
+
+    if (period === 'week') {
+      const startIso = shiftIsoDate(dp.isoDate, -6);
+      const { map } = await queryApSystemsWebDailyMap(sid, startIso, dp.isoDate);
+      const points: HistoryDataPoint[] = [];
+      for (let i = -6; i <= 0; i += 1) {
+        const dIso = shiftIsoDate(dp.isoDate, i);
+        points.push({
+          label: formatWeekdayLabel(dIso),
+          value: map.get(dIso) ?? 0,
+          sublabel: dIso.split('-').reverse().join('/'),
+        });
+      }
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'apsystems',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source,
+        dateLabel: `Últimos 7 dias (até ${dp.brDate})`,
+        fetchedAt,
+      };
+    }
+
+    if (period === 'month') {
+      const lastDay = daysInMonth(dp.year, dp.month);
+      const startIso = `${dp.yearMonth}-01`;
+      const endIso = `${dp.yearMonth}-${String(lastDay).padStart(2, '0')}`;
+      const { map } = await queryApSystemsWebDailyMap(sid, startIso, endIso);
+      const points: HistoryDataPoint[] = [];
+      for (let d = 1; d <= lastDay; d += 1) {
+        const dayStr = String(d).padStart(2, '0');
+        const iso = `${dp.yearMonth}-${dayStr}`;
+        points.push({
+          label: dayStr,
+          value: map.get(iso) ?? 0,
+          sublabel: `${dayStr}/${String(dp.month).padStart(2, '0')}/${dp.year}`,
+        });
+      }
+      const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+      return {
+        ok: true,
+        brand: 'apsystems',
+        period,
+        unit: 'kWh',
+        totalKwh,
+        peakValue,
+        points,
+        source,
+        dateLabel: `${MONTH_NAMES[dp.month - 1]} ${dp.year}`,
+        fetchedAt,
+      };
+    }
+
+    // period === 'year' — stateless aggregation of daily generation over the requested year
+    const startIso = `${dp.yearStr}-01-01`;
+    const endIso = `${dp.yearStr}-12-31`;
+    const { map } = await queryApSystemsWebDailyMap(sid, startIso, endIso);
+    const monthlyTotals = Array.from({ length: 12 }, () => 0);
+    for (const [iso, val] of map.entries()) {
+      if (!iso.startsWith(`${dp.yearStr}-`)) continue;
+      const mIdx = Number(iso.slice(5, 7)) - 1;
+      if (mIdx >= 0 && mIdx < 12) {
+        monthlyTotals[mIdx] = round2(monthlyTotals[mIdx] + val);
+      }
+    }
+    const points: HistoryDataPoint[] = MONTH_ABBR.map((abbr, idx) => ({
+      label: abbr,
+      value: monthlyTotals[idx] ?? 0,
+      sublabel: `${MONTH_NAMES[idx]} ${dp.year}`,
+    }));
+    const { totalKwh, peakValue } = summarizePoints(points, 'kWh');
+    return {
+      ok: true,
+      brand: 'apsystems',
+      period,
+      unit: 'kWh',
+      totalKwh,
+      peakValue,
+      points,
+      source,
+      dateLabel: `Ano ${dp.year}`,
+      fetchedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'apsystems',
+      period,
+      unit: 'kWh',
+      totalKwh: 0,
+      peakValue: 0,
+      points: [],
+      source,
+      dateLabel: dp.brDate,
+      fetchedAt,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar histórico no portal APsystems EMA.',
+    };
+  }
+}
+
 async function fetchApSystemsHistory(
   sid: string,
   period: HistoryPeriod,
   dateInput: string | undefined,
   fetchedAt: string
 ): Promise<PlantHistoryResult> {
+  // Prefer direct EMA portal login (zero OpenAPI credits!) whenever configured
+  const directLogin = await getResolvedPortalLogin('apsystems');
+  if (directLogin?.username && directLogin?.password) {
+    return fetchApSystemsWebHistory(sid, period, dateInput, fetchedAt);
+  }
+
   const appId = getEnv('APSYSTEMS_APP_ID');
   const appSecret = getEnv('APSYSTEMS_APP_SECRET');
   if (!appId || !appSecret) {
@@ -346,7 +642,7 @@ async function fetchApSystemsHistory(
     });
     const code = safeNumber(resp.data.code, -1);
     if (resp.status >= 400 || code !== 0) {
-      throw new Error(`APsystems retornou código ${code} (HTTP ${resp.status})`);
+      throw new Error(explainApSystemsOpenApiCode(code, resp.status));
     }
     return Array.isArray(resp.data.data)
       ? (resp.data.data as unknown[]).map((v) => round2(safeNumber(v, 0)))
@@ -483,10 +779,339 @@ async function fetchApSystemsHistory(
   }
 }
 
-async function fetchApSystemsArchitecture(
+function parseHtmlAttr(tag: string, attrName: string): string {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = tag.match(re);
+  return (m?.[1] ?? m?.[2] ?? '').trim();
+}
+
+async function resolveApSystemsViewMeta(
   sid: string,
+  ecuIdHint?: string
+): Promise<ApSystemsCachedViewMeta> {
+  const cached = apSystemsViewMetaCache.get(sid);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached;
+  }
+
+  return serializeApSystemsSelect(async () => {
+    const again = apSystemsViewMetaCache.get(sid);
+    if (again && Date.now() < again.expiresAt) {
+      return again;
+    }
+
+    const selectUrl = `/ema/security/optmainmenu/intoViewSingleCustomerBelowInstaller.action?userId=${encodeURIComponent(
+      sid
+    )}&ecuId=${encodeURIComponent(ecuIdHint || '')}&Ecuremark=1&viewDirectFlag=&viewPartnerFlag=&clickFlag=3`;
+    await fetchApSystemsPortal(selectUrl, { method: 'GET' });
+
+    const modPage = await fetchApSystemsPortal(
+      '/ema/security/optsecondmenu/intoViewOptModule.action',
+      { method: 'GET' }
+    );
+
+    const views: ApSystemsViewOption[] = [];
+    const selectMatch = modPage.text.match(
+      /<select[^>]*id=["']viewname["'][^>]*>([\s\S]*?)<\/select>/i
+    );
+    if (selectMatch) {
+      const optionRegex = /<option\b[^>]*>/gi;
+      let optMatch: RegExpExecArray | null;
+      while ((optMatch = optionRegex.exec(selectMatch[1])) !== null) {
+        const tag = optMatch[0];
+        const vid = parseHtmlAttr(tag, 'value');
+        if (!vid) continue;
+        views.push({
+          vid,
+          iid: parseHtmlAttr(tag, 'iid'),
+          viewType: parseHtmlAttr(tag, 'viewType') || '0',
+          ecuId:
+            parseHtmlAttr(tag, 'en') ||
+            parseHtmlAttr(tag, 'ecuIdList').split(',')[0] ||
+            ecuIdHint ||
+            'ECU',
+        });
+      }
+    }
+
+    const deviceModels = new Map<string, { model: string; ecuId: string }>();
+    const dcMatch =
+      modPage.text.match(/id=["']dcSubTypeList["'][^>]*value='([^']*)'/i) ||
+      modPage.text.match(/id=["']dcSubTypeList["'][^>]*value="([^"]*)"/i);
+    if (dcMatch?.[1]) {
+      try {
+        const parsed = JSON.parse(dcMatch[1].replace(/&quot;/g, '"'));
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (!item || typeof item !== 'object') continue;
+            const rec = item as Record<string, unknown>;
+            const deviceNo = safeString(rec.deviceNo);
+            const dcSubName = safeString(rec.dcSubName, 'Microinversor');
+            const ecuDevId = safeString(rec.ecuDevId, ecuIdHint || 'ECU');
+            if (deviceNo) {
+              deviceModels.set(deviceNo, { model: dcSubName, ecuId: ecuDevId });
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed dcSubTypeList JSON
+      }
+    }
+
+    const meta: ApSystemsCachedViewMeta = {
+      expiresAt: Date.now() + APSYSTEMS_VIEW_META_TTL_MS,
+      views,
+      deviceModels,
+    };
+    if (views.length > 0 || deviceModels.size > 0) {
+      apSystemsViewMetaCache.set(sid, meta);
+    }
+    return meta;
+  });
+}
+
+function inferApSystemsModelFromTypeCode(typeCode: string): string {
+  switch (typeCode) {
+    case '15':
+    case '14':
+      return 'DS3D';
+    case '13':
+    case '12':
+      return 'DS3';
+    case '16':
+    case '17':
+      return 'QT2';
+    case '18':
+      return 'QT2D';
+    case '05':
+    case '06':
+      return 'QS1';
+    case '04':
+      return 'YC600';
+    case '03':
+      return 'YC1000';
+    default:
+      return 'Microinversor';
+  }
+}
+
+async function fetchApSystemsWebArchitecture(
+  sid: string,
+  ecuIdHint: string | undefined,
   fetchedAt: string
 ): Promise<PlantArchitectureResult> {
+  const dp = getBrazilDateParts();
+  const todayYmd = dp.isoDate.replace(/-/g, '');
+  const yesterdayIso = shiftIsoDate(dp.isoDate, -1);
+  const yesterdayYmd = yesterdayIso.replace(/-/g, '');
+  const monthStartIso = `${dp.yearMonth}-01`;
+  const monthEndIso = `${dp.yearMonth}-${String(daysInMonth(dp.year, dp.month)).padStart(2, '0')}`;
+
+  try {
+    const [meta, monthSummary] = await Promise.all([
+      resolveApSystemsViewMeta(sid, ecuIdHint),
+      queryApSystemsWebDailyMap(sid, monthStartIso, monthEndIso).catch(() => ({
+        map: new Map<string, number>(),
+        totalKwh: 0,
+      })),
+    ]);
+
+    const energyByUidChannel = new Map<string, number>();
+    const powerByUidChannel = new Map<string, number>();
+    const ecuInverterMap = new Map<
+      string,
+      Map<string, { uid: string; type: string }>
+    >();
+
+    const registerInverter = (ecuId: string, uid: string, model: string) => {
+      const normalizedEcu = ecuId || ecuIdHint || 'ECU';
+      let map = ecuInverterMap.get(normalizedEcu);
+      if (!map) {
+        map = new Map();
+        ecuInverterMap.set(normalizedEcu, map);
+      }
+      if (!map.has(uid)) {
+        map.set(uid, { uid, type: model });
+      }
+    };
+
+    // Pre-register every device from dcSubTypeList so we never miss a microinverter
+    for (const [uid, info] of meta.deviceModels.entries()) {
+      registerInverter(info.ecuId, uid, info.model);
+    }
+
+    await Promise.all(
+      meta.views.slice(0, 4).map(async (view) => {
+        const viewPath =
+          view.viewType === '0'
+            ? '/ema/ajax/getViewAjax/getViewByViewIdAndSystemIdAjax'
+            : '/ema/ajax/getViewAjax/getViewByViewIdAndSystemIdAutoAjax';
+
+        const [viewResp, powerResp, energyResp] = await Promise.all([
+          postApSystemsEmaForm(viewPath, {
+            vid: view.vid,
+            sid,
+            iid: view.iid,
+          }),
+          postApSystemsEmaForm('/ema/ajax/getViewAjax/getViewPowerByViewAjax', {
+            sid,
+            vid: view.vid,
+            iid: view.iid,
+            date: todayYmd,
+          }),
+          postApSystemsEmaForm('/ema/ajax/getViewAjax/getViewEnergyByViewAjax', {
+            sid,
+            vid: view.vid,
+            iid: view.iid,
+            start: yesterdayYmd,
+            end: todayYmd,
+          }),
+        ]);
+
+        const iiiToUidChannel = new Map<string, { uid: string; ch: string }>();
+        if (viewResp.ok && viewResp.text) {
+          const rawLayout = viewResp.text.split('appendModule')[0].trim();
+          const recordLen = 155;
+          const count = Math.floor(rawLayout.length / recordLen);
+          for (let i = 0; i < count; i += 1) {
+            const rec = rawLayout.slice(i * recordLen, (i + 1) * recordLen);
+            const uid = rec.slice(0, 12).trim();
+            const ch = rec.slice(12, 13).trim() || '1';
+            const typeCode = rec.slice(13, 15).trim();
+            const iii = rec.slice(15, 47).trim();
+            if (!uid || !iii) continue;
+            iiiToUidChannel.set(iii, { uid, ch });
+            const known = meta.deviceModels.get(uid);
+            registerInverter(
+              known?.ecuId || view.ecuId || ecuIdHint || 'ECU',
+              uid,
+              known?.model || inferApSystemsModelFromTypeCode(typeCode)
+            );
+          }
+        }
+
+        // Parse per-channel latest power (W)
+        if (powerResp.ok && powerResp.json && typeof powerResp.json === 'object') {
+          const detail = safeString((powerResp.json as Record<string, unknown>).detail);
+          if (detail) {
+            for (const segment of detail.split('&')) {
+              const slashIdx = segment.indexOf('/');
+              if (slashIdx <= 0) continue;
+              const iii = segment.slice(0, slashIdx).trim();
+              const mapped = iiiToUidChannel.get(iii);
+              if (!mapped) continue;
+              const series = segment.slice(slashIdx + 1).split(',');
+              let latestW: number | undefined;
+              for (let i = series.length - 1; i >= 0; i -= 1) {
+                const rawVal = series[i].trim();
+                if (!rawVal) continue;
+                const num = Number(rawVal);
+                if (Number.isFinite(num)) {
+                  latestW = Math.round(num);
+                  break;
+                }
+              }
+              if (latestW !== undefined) {
+                powerByUidChannel.set(`${mapped.uid}::${mapped.ch}`, latestW);
+              }
+            }
+          }
+        }
+
+        // Parse per-channel daily energy (kWh) for today
+        if (energyResp.ok && energyResp.json && typeof energyResp.json === 'object') {
+          const payload = energyResp.json as Record<string, unknown>;
+          const detail = safeString(payload.detail);
+          const timeStr = safeString(payload.time);
+          const timeList = timeStr ? timeStr.split(',').map((t) => Number(t.trim())) : [];
+          let todayIdx = -1;
+          for (let i = 0; i < timeList.length; i += 1) {
+            if (Number.isFinite(timeList[i]) && apSystemsChinaEpochToIso(timeList[i]) === dp.isoDate) {
+              todayIdx = i;
+              break;
+            }
+          }
+
+          if (detail) {
+            for (const segment of detail.split('&')) {
+              const slashIdx = segment.indexOf('/');
+              if (slashIdx <= 0) continue;
+              const iii = segment.slice(0, slashIdx).trim();
+              const mapped = iiiToUidChannel.get(iii);
+              if (!mapped) continue;
+              const vals = segment.slice(slashIdx + 1).split(',');
+              const chosenRaw =
+                todayIdx >= 0 && todayIdx < vals.length
+                  ? vals[todayIdx]
+                  : vals[vals.length - 1];
+              const kwh = round2(safeNumber(chosenRaw, 0));
+              energyByUidChannel.set(`${mapped.uid}::${mapped.ch}`, kwh);
+            }
+          }
+        }
+      })
+    );
+
+    const ecuEntries: Record<string, unknown>[] = Array.from(
+      ecuInverterMap.entries()
+    ).map(([eid, invMap]) => ({
+      eid,
+      inverter: Array.from(invMap.values()),
+    }));
+
+    if (ecuEntries.length === 0) {
+      return {
+        ok: false,
+        brand: 'apsystems',
+        architectureType: 'microinverter',
+        summaryText: '',
+        devices: [],
+        fetchedAt,
+        message:
+          'Nenhum microinversor encontrado na visualização de módulos desta usina no portal APsystems EMA.',
+      };
+    }
+
+    const summaryToday = monthSummary.map.get(dp.isoDate) ?? 0;
+    const summaryMonth = monthSummary.totalKwh;
+
+    return buildApSystemsArchitectureResult({
+      ecuEntries,
+      energyByUidChannel,
+      powerByUidChannel,
+      summaryToday,
+      summaryMonth,
+      summaryLifetime: 0,
+      sourceLabel: 'portal APsystems EMA (login direto · sem limite de créditos)',
+      fetchedAt,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      brand: 'apsystems',
+      architectureType: 'microinverter',
+      summaryText: '',
+      devices: [],
+      fetchedAt,
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Erro ao consultar microinversores no portal APsystems EMA.',
+    };
+  }
+}
+
+async function fetchApSystemsArchitecture(
+  sid: string,
+  ecuIdHint: string | undefined,
+  fetchedAt: string
+): Promise<PlantArchitectureResult> {
+  // Prefer direct EMA portal login (zero OpenAPI credits!) whenever configured
+  const directLogin = await getResolvedPortalLogin('apsystems');
+  if (directLogin?.username && directLogin?.password) {
+    return fetchApSystemsWebArchitecture(sid, ecuIdHint, fetchedAt);
+  }
+
   const appId = getEnv('APSYSTEMS_APP_ID');
   const appSecret = getEnv('APSYSTEMS_APP_SECRET');
   if (!appId || !appSecret) {
@@ -530,7 +1155,10 @@ async function fetchApSystemsArchitecture(
         summaryText: '',
         devices: [],
         fetchedAt,
-        message: `APsystems OpenAPI retornou código ${code} ao listar microinversores.`,
+        message:
+          code === 2005
+            ? 'Limite mensal de créditos da APsystems OpenAPI atingido (código 2005). Ative o login direto por Usuário e Senha em Monitoramento → Integrações para listar os microinversores sem limite.'
+            : `APsystems OpenAPI retornou código ${code} ao listar microinversores.`,
       };
     }
 
@@ -625,162 +1253,6 @@ async function fetchApSystemsArchitecture(
       })
     );
 
-    const inferApSystemsTopology = (
-      model: string
-    ): { channels: number; panelsPerChannel: number } => {
-      const m = model.toUpperCase();
-      // DS3D connects 2 panels in series per MPPT channel (2 channels x 2 = 4 panels)
-      if (m.includes('DS3D')) return { channels: 2, panelsPerChannel: 2 };
-      // QT2D connects 2 panels in series per MPPT channel (4 channels x 2 = 8 panels)
-      if (m.includes('QT2D')) return { channels: 4, panelsPerChannel: 2 };
-      if (m.includes('QT2') || m.includes('QS1') || m.includes('YC1000')) {
-        return { channels: 4, panelsPerChannel: 1 };
-      }
-      if (
-        m.includes('DS3') ||
-        m.includes('YC600') ||
-        m.includes('YC500') ||
-        m.includes('EZ1')
-      ) {
-        return { channels: 2, panelsPerChannel: 1 };
-      }
-      return { channels: 2, panelsPerChannel: 1 };
-    };
-
-    const devices: DeviceArchitectureNode[] = [];
-    const perPanelEnergies: number[] = [];
-    const perPanelPowers: number[] = [];
-    const uidHasTelemetry = new Set<string>();
-    let totalPanels = 0;
-    let hasSeriesPairedPanels = false;
-
-    // First pass: build expanded panel entries (normalized to per-panel energy/power)
-    for (const ecu of ecuEntries) {
-      const eid = safeString(ecu.eid, 'ECU');
-      const inverters = Array.isArray(ecu.inverter)
-        ? (ecu.inverter as Record<string, unknown>[])
-        : [];
-
-      for (const inv of inverters) {
-        const uid = safeString(inv.uid);
-        if (!uid) continue;
-        const model = safeString(inv.type, 'Microinversor');
-        const topology = inferApSystemsTopology(model);
-        if (topology.panelsPerChannel > 1) {
-          hasSeriesPairedPanels = true;
-        }
-
-        // Collect all hardware channels discovered from batch telemetry or model default
-        const discoveredChannels = new Set<string>();
-        for (const key of energyByUidChannel.keys()) {
-          if (key.startsWith(`${uid}::`)) {
-            discoveredChannels.add(key.split('::')[1]);
-            uidHasTelemetry.add(uid);
-          }
-        }
-        for (const key of powerByUidChannel.keys()) {
-          if (key.startsWith(`${uid}::`)) {
-            discoveredChannels.add(key.split('::')[1]);
-            uidHasTelemetry.add(uid);
-          }
-        }
-
-        for (let c = 1; c <= topology.channels; c += 1) {
-          discoveredChannels.add(String(c));
-        }
-
-        const sortedChannelNums = Array.from(discoveredChannels).sort(
-          (a, b) => Number(a) - Number(b)
-        );
-
-        const channels: ModuleChannelInfo[] = [];
-        let panelIdx = 1;
-        for (const ch of sortedChannelNums) {
-          const rawKwh = energyByUidChannel.get(`${uid}::${ch}`) ?? 0;
-          const rawPowerW = powerByUidChannel.get(`${uid}::${ch}`);
-          const splitCount = topology.panelsPerChannel;
-          const panelKwh = round2(rawKwh / splitCount);
-          const panelPowerW =
-            rawPowerW !== undefined ? Math.round(rawPowerW / splitCount) : undefined;
-
-          for (let s = 0; s < splitCount; s += 1) {
-            if (panelKwh > 0.05) perPanelEnergies.push(panelKwh);
-            if (panelPowerW !== undefined && panelPowerW > 20) {
-              perPanelPowers.push(panelPowerW);
-            }
-            channels.push({
-              channel: `Placa ${panelIdx}`,
-              sublabel:
-                splitCount > 1 ? `CH${ch} · par em série` : `Canal CH${ch}`,
-              todayKwh: panelKwh,
-              powerW: panelPowerW,
-              status: 'online',
-            });
-            panelIdx += 1;
-          }
-        }
-
-        totalPanels += channels.length;
-        devices.push({
-          id: uid,
-          name: `Microinversor ${model}`,
-          model,
-          role: 'microinverter',
-          parentId: eid,
-          status: 'online',
-          channels,
-        });
-      }
-    }
-
-    // Second pass: evaluate panel health using per-panel medians (comparable across DS3D & QS1A)
-    perPanelEnergies.sort((a, b) => a - b);
-    perPanelPowers.sort((a, b) => a - b);
-    const medianKwh =
-      perPanelEnergies.length > 0
-        ? perPanelEnergies[Math.floor(perPanelEnergies.length / 2)]
-        : 0;
-    const medianPowerW =
-      perPanelPowers.length > 0
-        ? perPanelPowers[Math.floor(perPanelPowers.length / 2)]
-        : 0;
-
-    for (const dev of devices) {
-      const hasTelemetry = uidHasTelemetry.has(dev.id);
-      for (const ch of dev.channels) {
-        const kwh = ch.todayKwh ?? 0;
-        const pW = ch.powerW ?? 0;
-        if (!hasTelemetry) {
-          ch.status = 'offline';
-        } else if (
-          (medianKwh > 0.15 || medianPowerW > 30) &&
-          kwh === 0 &&
-          pW === 0
-        ) {
-          ch.status = 'offline';
-        } else if (
-          medianKwh > 0.15 &&
-          kwh < medianKwh * 0.45 &&
-          (medianPowerW <= 30 || pW < medianPowerW * 0.45)
-        ) {
-          ch.status = 'warning';
-        } else {
-          ch.status = 'online';
-        }
-      }
-
-      const hasOffline = dev.channels.some((c) => c.status === 'offline');
-      const allOffline =
-        dev.channels.length > 0 &&
-        dev.channels.every((c) => c.status === 'offline');
-      const hasWarning = dev.channels.some((c) => c.status === 'warning');
-      dev.status = allOffline
-        ? 'offline'
-        : hasOffline || hasWarning
-          ? 'warning'
-          : 'online';
-    }
-
     const summaryData =
       summaryResp.status < 400 &&
       safeNumber(summaryResp.data.code, -1) === 0 &&
@@ -789,45 +1261,16 @@ async function fetchApSystemsArchitecture(
         ? (summaryResp.data.data as Record<string, unknown>)
         : {};
 
-    let totalPowerW = 0;
-    let sumPanelTodayKwh = 0;
-    for (const dev of devices) {
-      for (const ch of dev.channels) {
-        if (typeof ch.powerW === 'number' && ch.powerW > 0) {
-          totalPowerW += ch.powerW;
-        }
-        if (typeof ch.todayKwh === 'number' && ch.todayKwh > 0) {
-          sumPanelTodayKwh += ch.todayKwh;
-        }
-      }
-    }
-
-    const summaryToday = safeNumber(summaryData.today, 0);
-    const summaryMonth = safeNumber(summaryData.month, 0);
-    const summaryLifetime = safeNumber(summaryData.lifetime, 0);
-
-    const liveMetrics: PlantLiveMetrics = {
-      currentPowerKw: round2(totalPowerW / 1000),
-      todayEnergyKwh: Number(
-        (summaryToday > 0 ? summaryToday : sumPanelTodayKwh).toFixed(1)
-      ),
-      monthEnergyKwh: summaryMonth > 0 ? Math.round(summaryMonth) : undefined,
-      totalEnergyMwh:
-        summaryLifetime > 0 ? round2(summaryLifetime / 1000) : undefined,
-    };
-
-    return {
-      ok: true,
-      brand: 'apsystems',
-      architectureType: 'microinverter',
-      summaryText: `${ecuEntries.length} ECU · ${devices.length} microinversor(es) · ${totalPanels} placa(s) monitorada(s)`,
-      note: hasSeriesPairedPanels
-        ? 'Telemetria real por placa via APsystems OpenAPI v2. Nos modelos DS3D/QT2D, cada canal MPPT opera com 2 placas em série (valores divididos igualmente como no portal EMA).'
-        : 'Telemetria real por placa via APsystems OpenAPI v2.',
-      devices,
-      liveMetrics,
+    return buildApSystemsArchitectureResult({
+      ecuEntries,
+      energyByUidChannel,
+      powerByUidChannel,
+      summaryToday: safeNumber(summaryData.today, 0),
+      summaryMonth: safeNumber(summaryData.month, 0),
+      summaryLifetime: safeNumber(summaryData.lifetime, 0),
+      sourceLabel: 'APsystems OpenAPI v2',
       fetchedAt,
-    };
+    });
   } catch (err) {
     return {
       ok: false,
@@ -842,6 +1285,220 @@ async function fetchApSystemsArchitecture(
           : 'Erro ao consultar microinversores na APsystems.',
     };
   }
+}
+
+function buildApSystemsArchitectureResult(input: {
+  ecuEntries: Record<string, unknown>[];
+  energyByUidChannel: Map<string, number>;
+  powerByUidChannel: Map<string, number>;
+  summaryToday: number;
+  summaryMonth: number;
+  summaryLifetime: number;
+  sourceLabel: string;
+  fetchedAt: string;
+}): PlantArchitectureResult {
+  const {
+    ecuEntries,
+    energyByUidChannel,
+    powerByUidChannel,
+    summaryToday,
+    summaryMonth,
+    summaryLifetime,
+    sourceLabel,
+    fetchedAt,
+  } = input;
+
+  const inferApSystemsTopology = (
+    model: string
+  ): { channels: number; panelsPerChannel: number } => {
+    const m = model.toUpperCase();
+    // DS3D connects 2 panels in series per MPPT channel (2 channels x 2 = 4 panels)
+    if (m.includes('DS3D')) return { channels: 2, panelsPerChannel: 2 };
+    // QT2D connects 2 panels in series per MPPT channel (4 channels x 2 = 8 panels)
+    if (m.includes('QT2D')) return { channels: 4, panelsPerChannel: 2 };
+    if (m.includes('QT2') || m.includes('QS1') || m.includes('YC1000')) {
+      return { channels: 4, panelsPerChannel: 1 };
+    }
+    if (
+      m.includes('DS3') ||
+      m.includes('YC600') ||
+      m.includes('YC500') ||
+      m.includes('EZ1')
+    ) {
+      return { channels: 2, panelsPerChannel: 1 };
+    }
+    return { channels: 2, panelsPerChannel: 1 };
+  };
+
+  const devices: DeviceArchitectureNode[] = [];
+  const perPanelEnergies: number[] = [];
+  const perPanelPowers: number[] = [];
+  const uidHasTelemetry = new Set<string>();
+  let totalPanels = 0;
+  let hasSeriesPairedPanels = false;
+
+  // First pass: build expanded panel entries (normalized to per-panel energy/power)
+  for (const ecu of ecuEntries) {
+    const eid = safeString(ecu.eid, 'ECU');
+    const inverters = Array.isArray(ecu.inverter)
+      ? (ecu.inverter as Record<string, unknown>[])
+      : [];
+
+    for (const inv of inverters) {
+      const uid = safeString(inv.uid);
+      if (!uid) continue;
+      const model = safeString(inv.type, 'Microinversor');
+      const topology = inferApSystemsTopology(model);
+      if (topology.panelsPerChannel > 1) {
+        hasSeriesPairedPanels = true;
+      }
+
+      // Collect all hardware channels discovered from batch telemetry or model default
+      const discoveredChannels = new Set<string>();
+      for (const key of energyByUidChannel.keys()) {
+        if (key.startsWith(`${uid}::`)) {
+          discoveredChannels.add(key.split('::')[1]);
+          uidHasTelemetry.add(uid);
+        }
+      }
+      for (const key of powerByUidChannel.keys()) {
+        if (key.startsWith(`${uid}::`)) {
+          discoveredChannels.add(key.split('::')[1]);
+          uidHasTelemetry.add(uid);
+        }
+      }
+
+      for (let c = 1; c <= topology.channels; c += 1) {
+        discoveredChannels.add(String(c));
+      }
+
+      const sortedChannelNums = Array.from(discoveredChannels).sort(
+        (a, b) => Number(a) - Number(b)
+      );
+
+      const channels: ModuleChannelInfo[] = [];
+      let panelIdx = 1;
+      for (const ch of sortedChannelNums) {
+        const rawKwh = energyByUidChannel.get(`${uid}::${ch}`) ?? 0;
+        const rawPowerW = powerByUidChannel.get(`${uid}::${ch}`);
+        const splitCount = topology.panelsPerChannel;
+        const panelKwh = round2(rawKwh / splitCount);
+        const panelPowerW =
+          rawPowerW !== undefined ? Math.round(rawPowerW / splitCount) : undefined;
+
+        for (let s = 0; s < splitCount; s += 1) {
+          if (panelKwh > 0.05) perPanelEnergies.push(panelKwh);
+          if (panelPowerW !== undefined && panelPowerW > 20) {
+            perPanelPowers.push(panelPowerW);
+          }
+          channels.push({
+            channel: `Placa ${panelIdx}`,
+            sublabel:
+              splitCount > 1 ? `CH${ch} · par em série` : `Canal CH${ch}`,
+            todayKwh: panelKwh,
+            powerW: panelPowerW,
+            status: 'online',
+          });
+          panelIdx += 1;
+        }
+      }
+
+      totalPanels += channels.length;
+      devices.push({
+        id: uid,
+        name: `Microinversor ${model}`,
+        model,
+        role: 'microinverter',
+        parentId: eid,
+        status: 'online',
+        channels,
+      });
+    }
+  }
+
+  // Second pass: evaluate panel health using per-panel medians (comparable across DS3D & QS1A)
+  perPanelEnergies.sort((a, b) => a - b);
+  perPanelPowers.sort((a, b) => a - b);
+  const medianKwh =
+    perPanelEnergies.length > 0
+      ? perPanelEnergies[Math.floor(perPanelEnergies.length / 2)]
+      : 0;
+  const medianPowerW =
+    perPanelPowers.length > 0
+      ? perPanelPowers[Math.floor(perPanelPowers.length / 2)]
+      : 0;
+
+  for (const dev of devices) {
+    const hasTelemetry = uidHasTelemetry.has(dev.id);
+    for (const ch of dev.channels) {
+      const kwh = ch.todayKwh ?? 0;
+      const pW = ch.powerW ?? 0;
+      if (!hasTelemetry) {
+        ch.status = 'offline';
+      } else if (
+        (medianKwh > 0.15 || medianPowerW > 30) &&
+        kwh === 0 &&
+        pW === 0
+      ) {
+        ch.status = 'offline';
+      } else if (
+        medianKwh > 0.15 &&
+        kwh < medianKwh * 0.45 &&
+        (medianPowerW <= 30 || pW < medianPowerW * 0.45)
+      ) {
+        ch.status = 'warning';
+      } else {
+        ch.status = 'online';
+      }
+    }
+
+    const hasOffline = dev.channels.some((c) => c.status === 'offline');
+    const allOffline =
+      dev.channels.length > 0 &&
+      dev.channels.every((c) => c.status === 'offline');
+    const hasWarning = dev.channels.some((c) => c.status === 'warning');
+    dev.status = allOffline
+      ? 'offline'
+      : hasOffline || hasWarning
+        ? 'warning'
+        : 'online';
+  }
+
+  let totalPowerW = 0;
+  let sumPanelTodayKwh = 0;
+  for (const dev of devices) {
+    for (const ch of dev.channels) {
+      if (typeof ch.powerW === 'number' && ch.powerW > 0) {
+        totalPowerW += ch.powerW;
+      }
+      if (typeof ch.todayKwh === 'number' && ch.todayKwh > 0) {
+        sumPanelTodayKwh += ch.todayKwh;
+      }
+    }
+  }
+
+  const liveMetrics: PlantLiveMetrics = {
+    currentPowerKw: round2(totalPowerW / 1000),
+    todayEnergyKwh: Number(
+      (summaryToday > 0 ? summaryToday : sumPanelTodayKwh).toFixed(1)
+    ),
+    monthEnergyKwh: summaryMonth > 0 ? Math.round(summaryMonth) : undefined,
+    totalEnergyMwh:
+      summaryLifetime > 0 ? round2(summaryLifetime / 1000) : undefined,
+  };
+
+  return {
+    ok: true,
+    brand: 'apsystems',
+    architectureType: 'microinverter',
+    summaryText: `${ecuEntries.length} ECU · ${devices.length} microinversor(es) · ${totalPanels} placa(s) monitorada(s)`,
+    note: hasSeriesPairedPanels
+      ? `Telemetria real por placa via ${sourceLabel}. Nos modelos DS3D/QT2D, cada canal MPPT opera com 2 placas em série (valores divididos igualmente como no portal EMA).`
+      : `Telemetria real por placa via ${sourceLabel}.`,
+    devices,
+    liveMetrics,
+    fetchedAt,
+  };
 }
 
 // ===========================================================================
@@ -2838,8 +3495,9 @@ async function fetchDeyeHistory(
   const dp = getBrazilDateParts(dateInput);
   const slmAppId = getEnv('SOLARMAN_APP_ID');
   const slmSecret = getEnv('SOLARMAN_APP_SECRET');
-  const slmEmail = getEnv('SOLARMAN_EMAIL');
-  const slmPass = getEnv('SOLARMAN_PASSWORD');
+  const slmResolved = await getResolvedPortalLogin('deye');
+  const slmEmail = slmResolved?.username || getSolarmanLogin();
+  const slmPass = slmResolved?.password || getEnv('SOLARMAN_PASSWORD');
 
   try {
     if (slmAppId && slmSecret && slmEmail && slmPass) {
@@ -2848,6 +3506,13 @@ async function fetchDeyeHistory(
         .update(slmPass, 'utf8')
         .digest('hex')
         .toLowerCase();
+      const tokenBody: Record<string, unknown> = {
+        appSecret: slmSecret,
+        password: passwordHash,
+      };
+      if (slmEmail.includes('@')) tokenBody.email = slmEmail;
+      else tokenBody.username = slmEmail;
+
       const tokenResp = await fetchJsonWithTimeout(
         `${SOLARMAN_BASE_URL}/account/v1.0/token?appId=${encodeURIComponent(
           slmAppId
@@ -2855,11 +3520,7 @@ async function fetchDeyeHistory(
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({
-            appSecret: slmSecret,
-            email: slmEmail,
-            password: passwordHash,
-          }),
+          body: JSON.stringify(tokenBody),
         }
       );
       const accessToken = safeString(
@@ -2931,6 +3592,78 @@ async function fetchDeyeHistory(
         peakValue,
         points,
         source: 'SOLARMAN Business',
+        dateLabel: dp.brDate,
+        fetchedAt,
+      };
+    }
+
+    if (slmEmail && slmPass) {
+      const auth = await obtainSolarmanWebSession();
+      if (!auth.session) {
+        throw new Error(auth.error || 'Falha ao autenticar no portal SOLARMAN.');
+      }
+      const { host, accessToken, portalLabel } = auth.session;
+      const statsPath =
+        period === 'day'
+          ? `/maintain-s/history/power/${encodeURIComponent(stationId)}/stats/day?year=${dp.year}&month=${dp.month}&day=${dp.day}`
+          : period === 'year'
+            ? `/maintain-s/history/power/${encodeURIComponent(stationId)}/stats/year?year=${dp.year}`
+            : `/maintain-s/history/power/${encodeURIComponent(stationId)}/stats/month?year=${dp.year}&month=${dp.month}`;
+
+      const histResp = await fetchJsonWithTimeout(`${host}${statsPath}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `bearer ${accessToken}`,
+          Accept: 'application/json',
+          Origin: host,
+          Referer: `${host}/`,
+        },
+      });
+
+      const rawList = Array.isArray(histResp.data)
+        ? (histResp.data as unknown as Record<string, unknown>[])
+        : Array.isArray(histResp.data.records)
+          ? (histResp.data.records as Record<string, unknown>[])
+          : Array.isArray(histResp.data.data)
+            ? (histResp.data.data as Record<string, unknown>[])
+            : Array.isArray(histResp.data.stationDataItems)
+              ? (histResp.data.stationDataItems as Record<string, unknown>[])
+              : [];
+
+      const sliced = period === 'week' ? rawList.slice(-7) : rawList;
+      const points: HistoryDataPoint[] = sliced.map((it, idx) => {
+        const rawPower = safeNumber(it.generationPower ?? it.power, 0);
+        const rawEnergy = safeNumber(
+          it.generationValue ?? it.generation ?? it.energy ?? it.value,
+          0
+        );
+        const val =
+          period === 'day'
+            ? round2(rawPower > 200 ? rawPower / 1000 : rawPower)
+            : round2(rawEnergy);
+        const label =
+          period === 'day'
+            ? it.hour !== undefined
+              ? `${String(safeNumber(it.hour, idx)).padStart(2, '0')}h`
+              : safeString(it.dateTime || it.time, `${String(idx).padStart(2, '0')}h`).slice(-5)
+            : period === 'year'
+              ? MONTH_ABBR[Math.max(0, safeNumber(it.month, idx + 1) - 1)] ?? ''
+              : `${String(safeNumber(it.day, idx + 1)).padStart(2, '0')}/${String(
+                  safeNumber(it.month, dp.month)
+                ).padStart(2, '0')}`;
+        return { label, value: val };
+      });
+      const unit = period === 'day' ? 'kW' : 'kWh';
+      const { totalKwh, peakValue } = summarizePoints(points, unit);
+      return {
+        ok: true,
+        brand: 'deye',
+        period,
+        unit,
+        totalKwh,
+        peakValue,
+        points,
+        source: portalLabel,
         dateLabel: dp.brDate,
         fetchedAt,
       };
@@ -3035,8 +3768,9 @@ async function fetchDeyeArchitecture(
 ): Promise<PlantArchitectureResult> {
   const slmAppId = getEnv('SOLARMAN_APP_ID');
   const slmSecret = getEnv('SOLARMAN_APP_SECRET');
-  const slmEmail = getEnv('SOLARMAN_EMAIL');
-  const slmPass = getEnv('SOLARMAN_PASSWORD');
+  const slmResolved = await getResolvedPortalLogin('deye');
+  const slmEmail = slmResolved?.username || getSolarmanLogin();
+  const slmPass = slmResolved?.password || getEnv('SOLARMAN_PASSWORD');
 
   const parseDeyeDataList = (
     items: Record<string, unknown>[]
@@ -3103,6 +3837,13 @@ async function fetchDeyeArchitecture(
         .update(slmPass, 'utf8')
         .digest('hex')
         .toLowerCase();
+      const tokenBody: Record<string, unknown> = {
+        appSecret: slmSecret,
+        password: passwordHash,
+      };
+      if (slmEmail.includes('@')) tokenBody.email = slmEmail;
+      else tokenBody.username = slmEmail;
+
       const tokenResp = await fetchJsonWithTimeout(
         `${SOLARMAN_BASE_URL}/account/v1.0/token?appId=${encodeURIComponent(
           slmAppId
@@ -3110,11 +3851,7 @@ async function fetchDeyeArchitecture(
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({
-            appSecret: slmSecret,
-            email: slmEmail,
-            password: passwordHash,
-          }),
+          body: JSON.stringify(tokenBody),
         }
       );
       const accessToken = safeString(
@@ -3227,6 +3964,95 @@ async function fetchDeyeArchitecture(
         note: isMicroPlant
           ? 'Telemetria real por placa via SOLARMAN Business (microinversores Deye).'
           : 'Inversores string/híbridos Deye monitoram por entrada MPPT (PV1–PV4), sem leitura placa a placa.',
+        devices,
+        fetchedAt,
+      };
+    }
+
+    if (slmEmail && slmPass) {
+      const auth = await obtainSolarmanWebSession();
+      if (!auth.session) {
+        throw new Error(auth.error || 'Falha ao autenticar no portal SOLARMAN.');
+      }
+      const { host, accessToken, portalLabel } = auth.session;
+      const devResp = await fetchJsonWithTimeout(
+        `${host}/maintain-s/operating/device/search?page=1&size=50`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Origin: host,
+            Referer: `${host}/`,
+          },
+          body: JSON.stringify({
+            stationId: Number.isFinite(Number(stationId))
+              ? Number(stationId)
+              : stationId,
+          }),
+        }
+      );
+
+      const rawDevs = Array.isArray(devResp.data)
+        ? (devResp.data as unknown as Record<string, unknown>[])
+        : Array.isArray(devResp.data.data)
+          ? (devResp.data.data as Record<string, unknown>[])
+          : Array.isArray(devResp.data.records)
+            ? (devResp.data.records as Record<string, unknown>[])
+            : Array.isArray(devResp.data.deviceListItems)
+              ? (devResp.data.deviceListItems as Record<string, unknown>[])
+              : [];
+
+      const inverters = rawDevs.filter((d) =>
+        /INVERTER|MICRO/i.test(safeString(d.deviceType || d.type, 'INVERTER'))
+      );
+
+      let microCount = 0;
+      const devices: DeviceArchitectureNode[] = (
+        inverters.length > 0 ? inverters : rawDevs
+      )
+        .slice(0, 12)
+        .map((dev, idx) => {
+          const sn = safeString(
+            dev.deviceSn || dev.sn || dev.id,
+            `DEYE-${idx + 1}`
+          );
+          const model = safeString(
+            dev.productModel || dev.model || dev.deviceType,
+            'Inversor Deye'
+          );
+          const statusVal = safeString(
+            dev.connectStatus ?? dev.status ?? '1'
+          ).toUpperCase();
+          const isMicro = detectMicroinverterByModelOrVoltage('deye', model, []);
+          if (isMicro) microCount += 1;
+
+          return {
+            id: sn,
+            name: isMicro ? `Microinversor Deye ${sn}` : `Deye ${sn}`,
+            model,
+            role: isMicro ? 'microinverter' : 'inverter',
+            status:
+              statusVal === '1' || statusVal === 'NORMAL' || statusVal === 'ONLINE'
+                ? 'online'
+                : statusVal === '0' || statusVal === 'OFFLINE'
+                  ? 'offline'
+                  : 'warning',
+            channels: [],
+          };
+        });
+
+      const isMicroPlant = microCount > 0 && microCount >= devices.length / 2;
+      return {
+        ok: true,
+        brand: 'deye',
+        architectureType: isMicroPlant ? 'microinverter' : 'string_mppt',
+        summaryText:
+          devices.length > 0
+            ? `${devices.length} ${isMicroPlant ? 'microinversor(es)' : 'inversor(es)'} Deye identificado(s)`
+            : `Usina conectada via ${portalLabel}`,
+        note: `Dispositivos consultados via login direto ${portalLabel}.`,
         devices,
         fetchedAt,
       };
@@ -3420,11 +4246,28 @@ export async function fetchPlantHistory(
     case 'deye':
       result = await fetchDeyeHistory(rawId, period, target.date, fetchedAt);
       break;
+    case 'intelbras':
+      result = {
+        ok: false,
+        brand: 'intelbras',
+        period,
+        unit: period === 'day' ? 'kW' : 'kWh',
+        totalKwh: 0,
+        peakValue: 0,
+        points: [],
+        source: 'Portal Intelbras Solar',
+        dateLabel: target.date || getBrazilDateParts().isoDate,
+        fetchedAt,
+        message:
+          'Geração resumida disponível no cartão da usina; histórico detalhado por curva do portal Intelbras em sincronização.',
+      };
+      break;
   }
 
   if (result.ok) {
+    const ttlMs = await getEffectiveCacheTtlMs(target.brand);
     historyCache.set(cacheKey, {
-      expiresAt: Date.now() + CACHE_TTL_BY_BRAND[target.brand],
+      expiresAt: Date.now() + ttlMs,
       result,
     });
   }
@@ -3448,7 +4291,11 @@ export async function fetchPlantArchitecture(
 
   switch (target.brand) {
     case 'apsystems':
-      result = await fetchApSystemsArchitecture(rawId, fetchedAt);
+      result = await fetchApSystemsArchitecture(
+        rawId,
+        target.dataloggerId || target.serialNumber,
+        fetchedAt
+      );
       break;
     case 'foxess':
       result = await fetchFoxEssArchitecture(rawId, target.serialNumber, fetchedAt);
@@ -3462,11 +4309,24 @@ export async function fetchPlantArchitecture(
     case 'deye':
       result = await fetchDeyeArchitecture(rawId, fetchedAt);
       break;
+    case 'intelbras':
+      result = {
+        ok: false,
+        brand: 'intelbras',
+        architectureType: 'string_mppt',
+        summaryText: 'Inversor Intelbras Solar',
+        devices: [],
+        fetchedAt,
+        message:
+          'Leitura de canais MPPT detalhados indisponível para esta sessão Intelbras Solar.',
+      };
+      break;
   }
 
   if (result.ok) {
+    const ttlMs = await getEffectiveCacheTtlMs(target.brand);
     architectureCache.set(cacheKey, {
-      expiresAt: Date.now() + CACHE_TTL_BY_BRAND[target.brand],
+      expiresAt: Date.now() + ttlMs,
       result,
     });
   }

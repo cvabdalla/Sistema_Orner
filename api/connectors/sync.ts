@@ -39,8 +39,13 @@ export default async function handler(
     const targets: ServerSolarBrand[] =
       requested.length > 0 ? requested : [...ALLOWED_BRANDS];
 
+    const forceApSystems = Boolean(body.forceApSystems);
     const results = await Promise.all(
-      targets.map((brand) => syncBrandFromServer(brand)),
+      targets.map((brand) =>
+        syncBrandFromServer(brand, {
+          force: brand === 'apsystems' ? forceApSystems : false,
+        }),
+      ),
     );
     const plants = results.flatMap((r) => r.plants);
     const liveBrands = results

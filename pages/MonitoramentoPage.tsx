@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Clock,
   Layers,
   LayoutDashboard,
   Plug,
@@ -17,16 +18,19 @@ import { SystemsByBrandView } from '../src/modules/monitoramento/components/Syst
 import {
   ConnectorSyncResponse,
   PlantLiveMetrics,
-  convertExternalPlantsToPortfolio,
-  syncServerConnectors,
 } from '../src/modules/monitoramento/services/connectorApi';
 import { buildPlantsCsv } from '../src/modules/monitoramento/services/solarRepository';
 import {
+  ApSystemsDailySnapshot,
   FailedConnectorNotice,
+  MONITORING_CACHE_UPDATED_EVENT,
+  hydrateApSystemsIntoLocalCache,
+  isApSystemsDirectLoginActive,
+  isApSystemsSnapshotFromToday,
   isCacheFresh,
-  mergeSyncedPortfolio,
   readCachedRealPortfolio,
-  writeCachedRealPortfolio,
+  readLocalApSystemsSnapshot,
+  syncPortfolioSmart,
 } from '../src/modules/monitoramento/services/monitoringCache';
 import {
   ActiveView,
@@ -48,9 +52,25 @@ function downloadBlob(filename: string, content: string, mime: string) {
   URL.revokeObjectURL(url);
 }
 
-const MONITORAMENTO_AUTO_SYNC_TTL_MS = 5 * 60_000; // 5 min auto-refresh cooldown (manual button always syncs)
+const MONITORAMENTO_AUTO_SYNC_TTL_MS = 5 * 60_000; // 5 min auto-refresh cooldown (APsystems protegido em 1x/dia)
 
-const MonitoramentoPage: React.FC = () => {
+interface MonitoramentoPageProps {
+  isAdmin?: boolean;
+}
+
+function formatApSystemsDailyTime(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+const MonitoramentoPage: React.FC<MonitoramentoPageProps> = ({
+  isAdmin = false,
+}) => {
   const initialCache = useMemo(() => readCachedRealPortfolio(), []);
   const [plants, setPlants] = useState<SolarPlant[]>(
     () => initialCache?.plants ?? [],
@@ -61,6 +81,8 @@ const MonitoramentoPage: React.FC = () => {
   const [failedConnectors, setFailedConnectors] = useState<FailedConnectorNotice[]>(
     () => initialCache?.failedConnectors ?? [],
   );
+  const [apSystemsSnapshot, setApSystemsSnapshot] =
+    useState<ApSystemsDailySnapshot | null>(() => readLocalApSystemsSnapshot());
   const [hasSyncedOnce, setHasSyncedOnce] = useState<boolean>(
     () => Boolean(initialCache && initialCache.plants.length > 0),
   );
@@ -68,23 +90,44 @@ const MonitoramentoPage: React.FC = () => {
     () => !isCacheFresh(initialCache, MONITORAMENTO_AUTO_SYNC_TTL_MS),
   );
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [apSystemsDirectLogin, setApSystemsDirectLogin] = useState<boolean | null>(
+    null,
+  );
   const [activeView, setActiveView] = useState<ActiveView>('overview');
   const [selectedBrand, setSelectedBrand] = useState<SolarBrand | 'all'>('all');
   const [selectedPlantId, setSelectedPlantId] = useState<string | null>(null);
+
+  useEffect(() => {
+    void isApSystemsDirectLoginActive().then(setApSystemsDirectLogin);
+  }, []);
+
+  const applyCacheToState = useCallback(() => {
+    const cached = readCachedRealPortfolio();
+    if (cached) {
+      setLiveBrands(cached.liveBrands);
+      setPlants(cached.plants);
+      setFailedConnectors(cached.failedConnectors ?? []);
+      if (cached.plants.length > 0) {
+        setHasSyncedOnce(true);
+      }
+    }
+    const localAp = readLocalApSystemsSnapshot();
+    if (localAp) {
+      setApSystemsSnapshot(localAp);
+    }
+  }, []);
 
   const syncAll = useCallback(async (): Promise<ConnectorSyncResponse | null> => {
     setSyncing(true);
     setSyncError(null);
     try {
-      const response = await syncServerConnectors();
-      const freshPlants = convertExternalPlantsToPortfolio(response.plants);
-      const prevCache = readCachedRealPortfolio();
-      const merged = mergeSyncedPortfolio(prevCache, response, freshPlants);
-      setLiveBrands(merged.liveBrands);
-      setPlants(merged.plants);
-      setFailedConnectors(merged.failedConnectors ?? []);
-      if (merged.liveBrands.length > 0 && merged.plants.length > 0) {
-        writeCachedRealPortfolio(merged);
+      const { portfolio, response, apSystemsSnapshot: nextAp } =
+        await syncPortfolioSmart({ isAdmin });
+      setLiveBrands(portfolio.liveBrands);
+      setPlants(portfolio.plants);
+      setFailedConnectors(portfolio.failedConnectors ?? []);
+      if (nextAp) {
+        setApSystemsSnapshot(nextAp);
       }
       return response;
     } catch (err) {
@@ -98,13 +141,25 @@ const MonitoramentoPage: React.FC = () => {
       setSyncing(false);
       setHasSyncedOnce(true);
     }
-  }, []);
+  }, [isAdmin]);
+
+  useEffect(() => {
+    const handleCacheUpdate = () => applyCacheToState();
+    window.addEventListener(MONITORING_CACHE_UPDATED_EVENT, handleCacheUpdate);
+    return () =>
+      window.removeEventListener(MONITORING_CACHE_UPDATED_EVENT, handleCacheUpdate);
+  }, [applyCacheToState]);
 
   useEffect(() => {
     if (!isCacheFresh(initialCache, MONITORAMENTO_AUTO_SYNC_TTL_MS)) {
       void syncAll();
+    } else {
+      void hydrateApSystemsIntoLocalCache().then((snap) => {
+        if (snap) setApSystemsSnapshot(snap);
+        applyCacheToState();
+      });
     }
-  }, [initialCache, syncAll]);
+  }, [initialCache, syncAll, applyCacheToState]);
 
   const selectedPlant = useMemo(
     () => plants.find((p) => p.id === selectedPlantId) ?? null,
@@ -206,14 +261,14 @@ const MonitoramentoPage: React.FC = () => {
       count: plants.length,
     },
     { id: 'clients', label: 'Carteira de Clientes', icon: Users },
-    { id: 'connectors', label: 'APIs dos Portais', icon: Plug },
+    { id: 'connectors', label: 'Integrações', icon: Plug },
   ];
 
   const breadcrumbLabel = useMemo(() => {
     if (activeView === 'overview') return 'Visão Geral';
     if (activeView === 'alerts') return 'Alertas e Falhas';
     if (activeView === 'clients') return 'Carteira de Clientes';
-    if (activeView === 'connectors') return 'APIs dos Portais';
+    if (activeView === 'connectors') return 'Integrações';
     if (selectedBrand === 'all') return 'Todos os Sistemas';
     return `${BRAND_CATALOG[selectedBrand].name} (${BRAND_CATALOG[selectedBrand].portal})`;
   }, [activeView, selectedBrand]);
@@ -241,18 +296,44 @@ const MonitoramentoPage: React.FC = () => {
             </h1>
           </div>
 
-          <button
-            type="button"
-            onClick={syncAll}
-            disabled={syncing}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-amber-600 hover:bg-slate-800 dark:hover:bg-amber-500 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 shadow-xs"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>{syncing ? 'Consultando...' : 'Consultar Portais'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {apSystemsDirectLogin === false && (
+              <div
+                title="Para economizar créditos da API APsystems OpenAPI Lv0, a consulta roda automaticamente no máximo 1x por dia na primeira abertura do sistema por um Administrador. Configure Usuário e Senha em Integrações para liberar acesso direto sem limite."
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] font-medium text-slate-600 dark:text-slate-300"
+              >
+                <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="whitespace-nowrap">
+                  APsystems 1x/dia:{' '}
+                  <strong className="font-semibold text-slate-800 dark:text-slate-100">
+                    {isApSystemsSnapshotFromToday(apSystemsSnapshot)
+                      ? `hoje às ${formatApSystemsDailyTime(apSystemsSnapshot?.syncedAt) || 'atualizado'}`
+                      : apSystemsSnapshot?.syncedAt
+                        ? 'usando leitura anterior'
+                        : 'aguardando 1º acesso admin'}
+                  </strong>
+                </span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={syncAll}
+              disabled={syncing}
+              title={
+                apSystemsDirectLogin === false
+                  ? 'Atualiza Growatt, FoxESS, Deye, Intelbras e GoodWe agora (APsystems OpenAPI permanece protegido em 1x/dia)'
+                  : 'Atualiza todas as plataformas conectadas agora (incluindo APsystems EMA)'
+              }
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 dark:bg-amber-600 hover:bg-slate-800 dark:hover:bg-amber-500 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 shadow-xs"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{syncing ? 'Consultando...' : 'Consultar Portais'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Abas principais */}
@@ -378,7 +459,13 @@ const MonitoramentoPage: React.FC = () => {
       {/* Área principal da visualização ativa */}
       <div>
         {activeView === 'connectors' ? (
-          <ApiConnectorsView onRunFullSync={syncAll} syncing={syncing} />
+          <ApiConnectorsView
+            onRunFullSync={syncAll}
+            syncing={syncing}
+            plants={plants}
+            failedConnectors={failedConnectors}
+            onOpenBrandPlants={openBrandView}
+          />
         ) : plants.length === 0 && (syncing || !hasSyncedOnce) ? (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 sm:p-14 flex flex-col items-center justify-center text-center gap-3">
             <div className="w-11 h-11 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/60 flex items-center justify-center">

@@ -1,11 +1,16 @@
 import crypto from 'node:crypto';
+import {
+  getResolvedPortalLogin,
+  getSafePortalCredentialMeta,
+} from './credentialStore.ts';
 
 export type ServerSolarBrand =
   | 'growatt'
   | 'foxess'
   | 'deye'
   | 'apsystems'
-  | 'goodwe';
+  | 'goodwe'
+  | 'intelbras';
 export type ServerPlantStatus = 'online' | 'warning' | 'offline';
 
 export interface NormalizedExternalPlant {
@@ -38,6 +43,13 @@ export interface ConnectorStatusInfo {
   missingEnvVars: string[];
   optionalEnvVars: string[];
   authMethod: string;
+  authMode?: 'direct_login' | 'openapi';
+  availableAuthModes?: Array<'direct_login' | 'openapi'>;
+  accountLabel?: string;
+  supportsCredentialForm?: boolean;
+  credentialSource?: 'vault' | 'env';
+  credentialUsername?: string;
+  credentialUpdatedAt?: string;
 }
 
 export interface ConnectorSyncResult {
@@ -52,9 +64,14 @@ export interface ConnectorSyncResult {
 const REQUEST_TIMEOUT_MS = 12_000;
 
 export const GROWATT_BASE_URL = 'https://openapi.growatt.com';
+export const GROWATT_WEB_URL = 'https://server.growatt.com';
+export const INTELBRAS_WEB_URL = 'http://solar-monitoramento.intelbras.com.br';
 export const FOXESS_BASE_URL = 'https://www.foxesscloud.com';
 export const APSYSTEMS_BASE_URL = 'https://api.apsystemsema.com:9282';
+export const APSYSTEMS_WEB_URL = 'https://www.apsystemsema.com';
 export const SOLARMAN_BASE_URL = 'https://globalapi.solarmanpv.com';
+export const SOLARMAN_WEB_PRO_URL = 'https://globalpro.solarmanpv.com';
+export const SOLARMAN_WEB_HOME_URL = 'https://home.solarmanpv.com';
 export const GOODWE_SEMSPLUS_LOGIN_URL =
   'https://semsplus.goodwe.com/web/sems/sems-user/api/v1/auth/cross-login';
 
@@ -124,7 +141,16 @@ export async function fetchJsonWithTimeout(
   return { status: response.status, data: parsed };
 }
 
-export function getAllConnectorStatuses(): ConnectorStatusInfo[] {
+export async function getAllConnectorStatuses(): Promise<ConnectorStatusInfo[]> {
+  const [deyeMeta, apSystemsMeta, goodWeMeta, intelbrasMeta, growattMeta] =
+    await Promise.all([
+      getSafePortalCredentialMeta('deye'),
+      getSafePortalCredentialMeta('apsystems'),
+      getSafePortalCredentialMeta('goodwe'),
+      getSafePortalCredentialMeta('intelbras'),
+      getSafePortalCredentialMeta('growatt'),
+    ]);
+
   const definitions: Array<{
     brand: ServerSolarBrand;
     name: string;
@@ -138,8 +164,8 @@ export function getAllConnectorStatuses(): ConnectorStatusInfo[] {
       name: 'Growatt',
       portalName: 'ShineServer / OpenAPI v1',
       requiredEnvVars: ['GROWATT_API_TOKEN'],
-      optionalEnvVars: [],
-      authMethod: 'Header token (Growatt OpenAPI v1)',
+      optionalEnvVars: ['GROWATT_USERNAME', 'GROWATT_PASSWORD'],
+      authMethod: 'Login direto ShineServer (Usuário + Senha) ou Token OpenAPI v1',
     },
     {
       brand: 'foxess',
@@ -152,28 +178,22 @@ export function getAllConnectorStatuses(): ConnectorStatusInfo[] {
     {
       brand: 'deye',
       name: 'Deye',
-      portalName: 'SOLARMAN Business / DeyeCloud',
-      requiredEnvVars: [
-        'SOLARMAN_APP_ID',
-        'SOLARMAN_APP_SECRET',
-        'SOLARMAN_EMAIL',
-        'SOLARMAN_PASSWORD',
-      ],
+      portalName: 'SOLARMAN Business / Smart',
+      requiredEnvVars: ['SOLARMAN_USERNAME', 'SOLARMAN_PASSWORD'],
       optionalEnvVars: [
+        'SOLARMAN_EMAIL',
         'SOLARMAN_ORG_ID',
-        'DEYE_APP_ID',
-        'DEYE_APP_SECRET',
-        'DEYE_REGION',
+        'SOLARMAN_PORTAL',
       ],
-      authMethod: 'OAuth2 Bearer (SOLARMAN Business ou DeyeCloud)',
+      authMethod: 'Login direto SOLARMAN (Nome de Usuário ou E-mail + Senha)',
     },
     {
       brand: 'apsystems',
       name: 'APsystems',
-      portalName: 'EMA Manager OpenAPI v2',
-      requiredEnvVars: ['APSYSTEMS_APP_ID', 'APSYSTEMS_APP_SECRET'],
-      optionalEnvVars: ['APSYSTEMS_API_SCOPE'],
-      authMethod: 'Assinatura HMAC-SHA256 Base64 (Headers X-CA-*)',
+      portalName: 'APsystems EMA',
+      requiredEnvVars: ['APSYSTEMS_USERNAME', 'APSYSTEMS_PASSWORD'],
+      optionalEnvVars: ['APSYSTEMS_APP_ID', 'APSYSTEMS_APP_SECRET'],
+      authMethod: 'Login direto no portal APsystems EMA (Usuário + Senha · sem limite de créditos)',
     },
     {
       brand: 'goodwe',
@@ -181,28 +201,159 @@ export function getAllConnectorStatuses(): ConnectorStatusInfo[] {
       portalName: 'SEMS Portal',
       requiredEnvVars: ['GOODWE_ACCOUNT', 'GOODWE_PASSWORD'],
       optionalEnvVars: [],
-      authMethod: 'Sessão CrossLogin (SEMS Portal API v2)',
+      authMethod: 'Login direto no portal GoodWe SEMS (E-mail + Senha)',
+    },
+    {
+      brand: 'intelbras',
+      name: 'Intelbras Solar',
+      portalName: 'Intelbras Solar Monitoramento',
+      requiredEnvVars: ['INTELBRAS_USERNAME', 'INTELBRAS_PASSWORD'],
+      optionalEnvVars: [],
+      authMethod: 'Login direto no portal Intelbras Solar (Usuário ou E-mail + Senha)',
     },
   ];
 
   return definitions.map((def) => {
-    if (def.brand === 'deye') {
-      const solarmanMissing = def.requiredEnvVars.filter((key) => !getEnv(key));
-      const deyeCloudConfigured = Boolean(
-        getEnv('DEYE_APP_ID') && getEnv('DEYE_APP_SECRET')
-      );
-      const configured = solarmanMissing.length === 0 || deyeCloudConfigured;
+    if (def.brand === 'growatt') {
+      const hasDirect = growattMeta.configured;
+      const hasToken = Boolean(getEnv('GROWATT_API_TOKEN'));
+      const configured = hasDirect || hasToken;
       return {
         ...def,
         configured,
-        missingEnvVars: configured ? [] : solarmanMissing,
+        missingEnvVars: configured ? [] : ['GROWATT_API_TOKEN'],
+        authMode: hasDirect ? 'direct_login' : 'openapi',
+        availableAuthModes: ['direct_login', 'openapi'],
+        accountLabel: hasDirect
+          ? growattMeta.username
+          : hasToken
+            ? 'Token OpenAPI v1 ativo no servidor'
+            : undefined,
+        supportsCredentialForm: true,
+        credentialSource: growattMeta.source,
+        credentialUsername: growattMeta.username,
+        credentialUpdatedAt: growattMeta.updatedAt,
       };
     }
+
+    if (def.brand === 'deye') {
+      const hasDirect = deyeMeta.configured;
+      const deyeCloudConfigured = Boolean(
+        getEnv('DEYE_APP_ID') && getEnv('DEYE_APP_SECRET')
+      );
+      const configured = hasDirect || deyeCloudConfigured;
+      return {
+        ...def,
+        configured,
+        missingEnvVars: configured ? [] : ['SOLARMAN_USERNAME', 'SOLARMAN_PASSWORD'],
+        authMode: hasDirect ? 'direct_login' : 'openapi',
+        availableAuthModes: ['direct_login', 'openapi'],
+        accountLabel: deyeMeta.username,
+        supportsCredentialForm: true,
+        credentialSource: deyeMeta.source,
+        credentialUsername: deyeMeta.username,
+        credentialUpdatedAt: deyeMeta.updatedAt,
+      };
+    }
+
+    if (def.brand === 'apsystems') {
+      const hasDirectLogin = apSystemsMeta.configured;
+      const hasOpenApi = Boolean(
+        getEnv('APSYSTEMS_APP_ID') && getEnv('APSYSTEMS_APP_SECRET')
+      );
+
+      if (hasDirectLogin) {
+        return {
+          ...def,
+          portalName: 'APsystems EMA',
+          configured: true,
+          requiredEnvVars: ['APSYSTEMS_USERNAME', 'APSYSTEMS_PASSWORD'],
+          missingEnvVars: [],
+          optionalEnvVars: ['APSYSTEMS_APP_ID', 'APSYSTEMS_APP_SECRET'],
+          authMethod:
+            'Login direto no portal APsystems EMA (Usuário + Senha · sem limite de créditos)',
+          authMode: 'direct_login',
+          availableAuthModes: ['direct_login', 'openapi'],
+          accountLabel: apSystemsMeta.username,
+          supportsCredentialForm: true,
+          credentialSource: apSystemsMeta.source,
+          credentialUsername: apSystemsMeta.username,
+          credentialUpdatedAt: apSystemsMeta.updatedAt,
+        };
+      }
+
+      if (hasOpenApi) {
+        return {
+          ...def,
+          portalName: 'APsystems EMA',
+          configured: true,
+          requiredEnvVars: ['APSYSTEMS_APP_ID', 'APSYSTEMS_APP_SECRET'],
+          missingEnvVars: [],
+          optionalEnvVars: ['APSYSTEMS_USERNAME', 'APSYSTEMS_PASSWORD'],
+          authMethod:
+            'Usando API legada (limite 1.000/mês) — informe seu Usuário e Senha do portal APsystems EMA para liberar acesso ilimitado',
+          authMode: 'openapi',
+          availableAuthModes: ['direct_login', 'openapi'],
+          accountLabel: 'Conexão via API no servidor',
+          supportsCredentialForm: true,
+        };
+      }
+
+      return {
+        ...def,
+        portalName: 'APsystems EMA',
+        configured: false,
+        requiredEnvVars: ['APSYSTEMS_USERNAME', 'APSYSTEMS_PASSWORD'],
+        missingEnvVars: ['APSYSTEMS_USERNAME', 'APSYSTEMS_PASSWORD'],
+        optionalEnvVars: ['APSYSTEMS_APP_ID', 'APSYSTEMS_APP_SECRET'],
+        authMode: 'direct_login',
+        availableAuthModes: ['direct_login', 'openapi'],
+        supportsCredentialForm: true,
+      };
+    }
+
+    if (def.brand === 'goodwe') {
+      return {
+        ...def,
+        configured: goodWeMeta.configured,
+        missingEnvVars: goodWeMeta.configured
+          ? []
+          : ['GOODWE_ACCOUNT', 'GOODWE_PASSWORD'],
+        authMode: 'direct_login',
+        availableAuthModes: ['direct_login'],
+        accountLabel: goodWeMeta.username,
+        supportsCredentialForm: true,
+        credentialSource: goodWeMeta.source,
+        credentialUsername: goodWeMeta.username,
+        credentialUpdatedAt: goodWeMeta.updatedAt,
+      };
+    }
+
+    if (def.brand === 'intelbras') {
+      return {
+        ...def,
+        configured: intelbrasMeta.configured,
+        missingEnvVars: intelbrasMeta.configured
+          ? []
+          : ['INTELBRAS_USERNAME', 'INTELBRAS_PASSWORD'],
+        authMode: 'direct_login',
+        availableAuthModes: ['direct_login'],
+        accountLabel: intelbrasMeta.username,
+        supportsCredentialForm: true,
+        credentialSource: intelbrasMeta.source,
+        credentialUsername: intelbrasMeta.username,
+        credentialUpdatedAt: intelbrasMeta.updatedAt,
+      };
+    }
+
     const missingEnvVars = def.requiredEnvVars.filter((key) => !getEnv(key));
     return {
       ...def,
       configured: missingEnvVars.length === 0,
       missingEnvVars,
+      authMode: 'openapi',
+      availableAuthModes: ['openapi'],
+      supportsCredentialForm: false,
     };
   });
 }
@@ -215,7 +366,24 @@ const GROWATT_CACHE_TTL_MS = 310_000; // Growatt OpenAPI v1 allows ~1 query ever
 
 async function syncGrowatt(): Promise<ConnectorSyncResult> {
   const syncedAt = new Date().toISOString();
+  const directLogin = await getResolvedPortalLogin('growatt');
   const token = getEnv('GROWATT_API_TOKEN');
+
+  // If the user explicitly saved Growatt Server direct login credentials, prefer them
+  if (directLogin?.username && directLogin?.password) {
+    const webRes = await syncShineServerWebPortal({
+      brand: 'growatt',
+      baseUrl: GROWATT_WEB_URL,
+      portalLabel: 'Growatt Server',
+      username: directLogin.username,
+      password: directLogin.password,
+      syncedAt,
+    });
+    if (webRes.ok || directLogin.source === 'vault' || !token) {
+      return webRes;
+    }
+  }
+
   if (!token) {
     return {
       brand: 'growatt',
@@ -223,7 +391,8 @@ async function syncGrowatt(): Promise<ConnectorSyncResult> {
       ok: false,
       plants: [],
       syncedAt,
-      message: 'Defina GROWATT_API_TOKEN nos Secrets do servidor para ativar.',
+      message:
+        'Configure seu Usuário e Senha do Growatt Server em Integrações ou defina GROWATT_API_TOKEN no servidor.',
     };
   }
 
@@ -946,6 +1115,10 @@ export async function obtainDeyeToken(
 let solarmanCache: { expiresAt: number; result: ConnectorSyncResult } | null = null;
 const SOLARMAN_CACHE_TTL_MS = 180_000;
 
+export function getSolarmanLogin(): string {
+  return getEnv('SOLARMAN_USERNAME') || getEnv('SOLARMAN_EMAIL');
+}
+
 async function syncSolarmanBusiness(syncedAt: string): Promise<ConnectorSyncResult> {
   if (solarmanCache && Date.now() < solarmanCache.expiresAt) {
     return solarmanCache.result;
@@ -953,8 +1126,9 @@ async function syncSolarmanBusiness(syncedAt: string): Promise<ConnectorSyncResu
 
   const appId = getEnv('SOLARMAN_APP_ID');
   const appSecret = getEnv('SOLARMAN_APP_SECRET');
-  const email = getEnv('SOLARMAN_EMAIL');
-  const password = getEnv('SOLARMAN_PASSWORD');
+  const resolved = await getResolvedPortalLogin('deye');
+  const login = resolved?.username || getSolarmanLogin();
+  const password = resolved?.password || getEnv('SOLARMAN_PASSWORD');
   const orgId = getEnv('SOLARMAN_ORG_ID');
 
   try {
@@ -966,9 +1140,13 @@ async function syncSolarmanBusiness(syncedAt: string): Promise<ConnectorSyncResu
 
     const tokenBody: Record<string, unknown> = {
       appSecret,
-      email,
       password: passwordHash,
     };
+    if (login.includes('@')) {
+      tokenBody.email = login;
+    } else {
+      tokenBody.username = login;
+    }
     if (orgId) {
       tokenBody.orgId = Number.isFinite(Number(orgId)) ? Number(orgId) : orgId;
     }
@@ -1099,19 +1277,681 @@ async function syncSolarmanBusiness(syncedAt: string): Promise<ConnectorSyncResu
   }
 }
 
+export interface SolarmanWebSession {
+  host: string;
+  portalLabel: string;
+  accessToken: string;
+  orgId?: string;
+  expiresAt: number;
+}
+
+let solarmanWebSessionCache: SolarmanWebSession | null = null;
+const SOLARMAN_WEB_SESSION_TTL_MS = 30 * 60_000;
+const SOLARMAN_WEB_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+function extractSolarmanArray(raw: unknown): Record<string, unknown>[] {
+  if (Array.isArray(raw)) {
+    return raw.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object')
+    );
+  }
+  if (!raw || typeof raw !== 'object') return [];
+  const obj = raw as Record<string, unknown>;
+  const dataObj =
+    obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : undefined;
+  const candidates = [
+    obj.data,
+    obj.stationList,
+    obj.systemList,
+    obj.plantList,
+    obj.records,
+    obj.list,
+    obj.items,
+    obj.rows,
+    obj.content,
+    obj.orgList,
+    obj.orgInfoList,
+    obj.companyList,
+    dataObj?.records,
+    dataObj?.stationList,
+    dataObj?.systemList,
+    dataObj?.plantList,
+    dataObj?.list,
+    dataObj?.items,
+    dataObj?.rows,
+    dataObj?.content,
+    dataObj?.data,
+    dataObj?.orgList,
+    dataObj?.orgInfoList,
+    dataObj?.companyList,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      return candidate.filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item && typeof item === 'object')
+      );
+    }
+  }
+  return [];
+}
+
+async function requestSolarmanWebToken(params: {
+  host: string;
+  email: string;
+  password: string;
+  orgId?: string;
+  existingAccessToken?: string;
+}): Promise<{
+  accessToken: string | null;
+  error?: string;
+  code?: string;
+  rawOrgId?: string;
+}> {
+  const { host, email: login, password, orgId, existingAccessToken } = params;
+  const passwordHash = crypto
+    .createHash('sha256')
+    .update(password, 'utf8')
+    .digest('hex')
+    .toLowerCase();
+
+  // Official SOLARMAN Business/Smart identity_type mapping:
+  // 1 = mobile, 2 = eMail, 3 = username
+  const identityType = login.includes('@')
+    ? '2'
+    : /^\+?\d{8,}$/.test(login.replace(/[\s-]/g, ''))
+      ? '1'
+      : '3';
+
+  const form = new URLSearchParams({
+    grant_type: 'password',
+    identity_type: identityType,
+    username: login,
+    password: passwordHash,
+    client_id: 'test',
+    system: 'SOLARMAN',
+  });
+  if (orgId) {
+    form.set('org_id', orgId);
+  }
+  if (existingAccessToken) {
+    form.set('access_token', existingAccessToken);
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Accept: 'application/json',
+    Authorization: 'Basic dGVzdDp0ZXN0',
+    Origin: host,
+    Referer: `${host}/login`,
+    'log-scene': 'LOGIN',
+    'User-Agent': SOLARMAN_WEB_USER_AGENT,
+  };
+
+  // /oauth-s/oauth/token is SOLARMAN's mobile/API OAuth endpoint (does not enforce web Turnstile AUTH_SLIDE_ERROR).
+  // Fall back to /oauth2-s/oauth/token only if /oauth-s returns 404.
+  let resp = await fetchJsonWithTimeout(`${host}/oauth-s/oauth/token`, {
+    method: 'POST',
+    headers,
+    body: form.toString(),
+  });
+
+  if (resp.status === 404) {
+    resp = await fetchJsonWithTimeout(`${host}/oauth2-s/oauth/token`, {
+      method: 'POST',
+      headers,
+      body: form.toString(),
+    });
+  }
+
+  const { status, data } = resp;
+  const accessToken = safeString(data.access_token || data.accessToken);
+  if (status < 400 && accessToken) {
+    const rawOrgId = safeString(data.org_id || data.orgId || data.companyId);
+    return { accessToken, rawOrgId: rawOrgId || undefined };
+  }
+
+  const code = safeString(data.code || data.error);
+  const error = safeString(
+    data.error_description || data.msg || data.message,
+    code || `HTTP ${status}`
+  );
+
+  return {
+    accessToken: null,
+    code,
+    error: error || 'Credenciais recusadas pelo portal SOLARMAN',
+  };
+}
+
+async function discoverSolarmanWebOrgId(
+  host: string,
+  accessToken: string
+): Promise<{ orgId?: string; debug?: string }> {
+  const endpoints = [
+    '/user-s/acc/org/my?language=en',
+    '/user-s/acc/org?language=en&version=1.0',
+    '/user-s/acc/org/list',
+    '/user-s/acc/user/info',
+  ];
+  const notes: string[] = [];
+
+  for (const ep of endpoints) {
+    try {
+      const { status, data } = await fetchJsonWithTimeout(`${host}${ep}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `bearer ${accessToken}`,
+          Accept: 'application/json',
+          Origin: host,
+          Referer: `${host}/`,
+          'User-Agent': SOLARMAN_WEB_USER_AGENT,
+        },
+      });
+      const keys = Array.isArray(data)
+        ? `arr(${data.length})`
+        : Object.keys(data || {}).slice(0, 8).join(',');
+      notes.push(`${ep}:${status}[${keys}]`);
+      if (status >= 400) continue;
+
+      const directOrgObj =
+        data && typeof data === 'object' && !Array.isArray(data)
+          ? ((data.org || data.organization || data.company) as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+      const directOrg = safeString(
+        data.orgId ||
+          data.org_id ||
+          data.companyId ||
+          directOrgObj?.id ||
+          directOrgObj?.orgId ||
+          directOrgObj?.companyId ||
+          (data.data as Record<string, unknown> | undefined)?.orgId ||
+          (data.data as Record<string, unknown> | undefined)?.companyId
+      );
+      if (directOrg) return { orgId: directOrg, debug: notes.join(';') };
+
+      const orgs = extractSolarmanArray(data);
+      for (const item of orgs) {
+        const nestedOrg =
+          item.org && typeof item.org === 'object'
+            ? (item.org as Record<string, unknown>)
+            : item.organization && typeof item.organization === 'object'
+              ? (item.organization as Record<string, unknown>)
+              : item.company && typeof item.company === 'object'
+                ? (item.company as Record<string, unknown>)
+                : undefined;
+        const id = safeString(
+          nestedOrg?.id ||
+            nestedOrg?.orgId ||
+            nestedOrg?.companyId ||
+            item.orgId ||
+            item.companyId ||
+            item.org_id ||
+            item.id
+        );
+        if (id) return { orgId: id, debug: notes.join(';') };
+      }
+      if (orgs.length > 0) {
+        notes.push(`item0[${Object.keys(orgs[0]).slice(0, 10).join(',')}]`);
+      }
+    } catch {
+      notes.push(`${ep}:err`);
+    }
+  }
+  return { debug: notes.join(';') };
+}
+
+export async function obtainSolarmanWebSession(
+  forceRefresh = false
+): Promise<{ session: SolarmanWebSession | null; error?: string; debug?: string }> {
+  const resolved = await getResolvedPortalLogin('deye');
+  const email = resolved?.username || '';
+  const password = resolved?.password || '';
+  const configuredOrgId = getEnv('SOLARMAN_ORG_ID');
+  const preferredPortal = getEnv('SOLARMAN_PORTAL').toLowerCase();
+
+  if (!email || !password) {
+    return {
+      session: null,
+      error:
+        'Cadastre seu Usuário e Senha da SOLARMAN em Monitoramento → Integrações.',
+    };
+  }
+
+  if (
+    !forceRefresh &&
+    solarmanWebSessionCache &&
+    Date.now() < solarmanWebSessionCache.expiresAt
+  ) {
+    return { session: solarmanWebSessionCache };
+  }
+
+  const targets: Array<{ host: string; portalLabel: string; isPro: boolean }> =
+    preferredPortal === 'home' || preferredPortal === 'smart'
+      ? [
+          { host: SOLARMAN_WEB_HOME_URL, portalLabel: 'SOLARMAN Smart', isPro: false },
+          { host: SOLARMAN_WEB_PRO_URL, portalLabel: 'SOLARMAN Business', isPro: true },
+        ]
+      : [
+          { host: SOLARMAN_WEB_PRO_URL, portalLabel: 'SOLARMAN Business', isPro: true },
+          { host: SOLARMAN_WEB_HOME_URL, portalLabel: 'SOLARMAN Smart', isPro: false },
+        ];
+
+  const errors: string[] = [];
+
+  for (const target of targets) {
+    try {
+      const firstAuth = await requestSolarmanWebToken({
+        host: target.host,
+        email,
+        password,
+        orgId: target.isPro && configuredOrgId ? configuredOrgId : undefined,
+      });
+
+      if (!firstAuth.accessToken) {
+        if (
+          (firstAuth.code || '').toUpperCase().includes('IP_LOCKED') ||
+          (firstAuth.error || '').toUpperCase().includes('IP_LOCKED')
+        ) {
+          return {
+            session: null,
+            error:
+              'A SOLARMAN bloqueou temporariamente este IP por excesso de tentativas (IP_LOCKED). Aguarde cerca de 10 minutos e clique em Testar Conexão novamente.',
+          };
+        }
+        errors.push(`${target.portalLabel}: ${firstAuth.error || 'falha no login'}`);
+        continue;
+      }
+
+      let finalToken = firstAuth.accessToken;
+      let resolvedOrgId = target.isPro
+        ? configuredOrgId || firstAuth.rawOrgId || undefined
+        : undefined;
+      let orgDebug = '';
+
+      // On SOLARMAN Business (Pro), discover merchant org_id via /user-s/acc/org/my and scope the token
+      if (target.isPro && !resolvedOrgId) {
+        const discovered = await discoverSolarmanWebOrgId(
+          target.host,
+          firstAuth.accessToken
+        );
+        orgDebug = discovered.debug || '';
+        if (discovered.orgId) {
+          resolvedOrgId = discovered.orgId;
+          const scopedAuth = await requestSolarmanWebToken({
+            host: target.host,
+            email,
+            password,
+            orgId: discovered.orgId,
+            existingAccessToken: firstAuth.accessToken,
+          }).catch(() => ({ accessToken: null }));
+          if (scopedAuth.accessToken) {
+            finalToken = scopedAuth.accessToken;
+          }
+        }
+      }
+
+      const session: SolarmanWebSession = {
+        host: target.host,
+        portalLabel: target.portalLabel,
+        accessToken: finalToken,
+        orgId: resolvedOrgId,
+        expiresAt: Date.now() + SOLARMAN_WEB_SESSION_TTL_MS,
+      };
+      solarmanWebSessionCache = session;
+      return { session, debug: `orgId=${resolvedOrgId || 'none'} ${orgDebug}` };
+    } catch (err) {
+      errors.push(
+        `${target.portalLabel}: ${err instanceof Error ? err.message : 'erro de rede'}`
+      );
+    }
+  }
+
+  return {
+    session: null,
+    error: errors.join(' | ') || 'Não foi possível autenticar no portal SOLARMAN.',
+  };
+}
+
+async function fetchSolarmanWebStations(
+  session: SolarmanWebSession
+): Promise<{ stations: Record<string, unknown>[]; error?: string; debug?: string }> {
+  const endpoints = [
+    '/maintain-s/operating/station/v2/search',
+    '/maintain-s/operating/station/stationView/v2/search',
+    '/maintain-s/operating/station/search',
+    '/maintain-s/operating/system/search',
+  ];
+
+  const headers: Record<string, string> = {
+    Authorization: `bearer ${session.accessToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    Origin: session.host,
+    Referer: `${session.host}/`,
+    'User-Agent': SOLARMAN_WEB_USER_AGENT,
+  };
+  if (session.orgId) {
+    headers['orgId'] = session.orgId;
+  }
+
+  let lastError = '';
+  let sawSuccessfulEmpty = false;
+  const debugParts: string[] = [];
+
+  for (const endpoint of endpoints) {
+    const collected: Record<string, unknown>[] = [];
+    let endpointFailed = false;
+
+    for (let page = 1; page <= 5; page += 1) {
+      try {
+        const url = `${session.host}${endpoint}?page=${page}&size=100&order.direction=DESC&order.property=id`;
+        const { status, data } = await fetchJsonWithTimeout(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({}),
+        });
+
+        if (page === 1) {
+          const shape = Array.isArray(data)
+            ? `arr(${data.length})`
+            : `obj(${Object.keys(data || {}).slice(0, 8).join(',')}|total=${String(data.total ?? '')}|len=${extractSolarmanArray(data).length})`;
+          debugParts.push(`${endpoint}:${status}:${shape}`);
+        }
+
+        if (status >= 400 || data.success === false) {
+          lastError = safeString(
+            data.msg || data.message || data.error_description || data.error,
+            `HTTP ${status}`
+          );
+          endpointFailed = true;
+          break;
+        }
+
+        const pageItems = extractSolarmanArray(data);
+        collected.push(...pageItems);
+
+        const total = safeNumber(
+          data.total ??
+            (data.data as Record<string, unknown> | undefined)?.total,
+          collected.length
+        );
+        if (pageItems.length < 100 || collected.length >= total) {
+          break;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Falha de rede';
+        endpointFailed = true;
+        break;
+      }
+    }
+
+    if (!endpointFailed && collected.length > 0) {
+      return { stations: collected, debug: debugParts.join(' | ') };
+    }
+    if (!endpointFailed) {
+      sawSuccessfulEmpty = true;
+    }
+  }
+
+  if (sawSuccessfulEmpty) {
+    return { stations: [], debug: debugParts.join(' | ') };
+  }
+  return {
+    stations: [],
+    error: lastError || 'Nenhuma estação retornada.',
+    debug: debugParts.join(' | '),
+  };
+}
+
+function normalizeSolarmanWebPlant(
+  rawItem: Record<string, unknown>,
+  idx: number,
+  portalLabel: string,
+  syncedAt: string
+): NormalizedExternalPlant {
+  const nested =
+    rawItem.station && typeof rawItem.station === 'object'
+      ? (rawItem.station as Record<string, unknown>)
+      : rawItem.system && typeof rawItem.system === 'object'
+        ? (rawItem.system as Record<string, unknown>)
+        : null;
+  const st: Record<string, unknown> = nested ? { ...rawItem, ...nested } : rawItem;
+
+  const stationId = safeString(
+    st.id ?? st.stationId ?? st.systemId,
+    `slm-${idx + 1}`
+  );
+  const rawStatusVal =
+    st.networkStatus ?? st.connectionStatus ?? st.systemStatus ?? st.status;
+  const statusStr = safeString(rawStatusVal).toUpperCase();
+
+  let plantStatus: ServerPlantStatus;
+  if (
+    statusStr === 'NORMAL' ||
+    statusStr === 'ONLINE' ||
+    statusStr === '1'
+  ) {
+    plantStatus = 'online';
+  } else if (
+    statusStr === 'PARTIAL_OFFLINE' ||
+    statusStr === 'ALERT' ||
+    statusStr === 'WARNING' ||
+    statusStr === 'ALARM' ||
+    statusStr === 'FAULT' ||
+    statusStr === '2'
+  ) {
+    plantStatus = 'warning';
+  } else {
+    plantStatus = 'offline';
+  }
+
+  const alarmCount = safeNumber(
+    st.alertCount ?? st.alarmCount ?? st.warningCount,
+    0
+  );
+  if (plantStatus === 'online' && alarmCount > 0) {
+    plantStatus = 'warning';
+  }
+
+  const rawCapacity = safeNumber(
+    st.installedCapacity ?? st.capacity ?? st.installedPower,
+    0
+  );
+  const installedKwp =
+    rawCapacity > 2000
+      ? Number((rawCapacity / 1000).toFixed(2))
+      : Number(rawCapacity.toFixed(2));
+
+  const rawPower = safeNumber(
+    st.generationPower ?? st.power ?? st.currentPower,
+    0
+  );
+  const powerInKw =
+    rawPower > 200 || (installedKwp > 0 && rawPower > installedKwp * 2)
+      ? rawPower / 1000
+      : rawPower;
+  const currentPowerKw = Number(powerInKw.toFixed(2));
+
+  const todayEnergyKwh = Number(
+    safeNumber(
+      st.generationValue ?? st.dayGeneration ?? st.todayEnergy ?? st.generationToday,
+      0
+    ).toFixed(1)
+  );
+  const rawMonthEnergy = safeNumber(
+    st.generationMonth ?? st.monthGeneration ?? st.monthEnergy,
+    0
+  );
+  const monthEnergyKwh = Math.round(
+    rawMonthEnergy > 0 ? rawMonthEnergy : todayEnergyKwh
+  );
+  const totalEnergyMwh = Number(
+    (
+      safeNumber(
+        st.generationTotal ?? st.totalGeneration ?? st.totalEnergy,
+        0
+      ) / 1000
+    ).toFixed(2)
+  );
+
+  const stationName = safeString(
+    st.name ?? st.stationName ?? st.systemName,
+    `Usina Deye #${stationId}`
+  );
+
+  return {
+    externalPlantId: `deye-${stationId}`,
+    clientName: safeString(st.ownerName ?? st.customerName, stationName),
+    plantName: stationName,
+    city: safeString(
+      st.locationAddress ?? st.city ?? st.address ?? st.regionName,
+      portalLabel
+    ),
+    state: 'BR',
+    brand: 'deye',
+    inverterModel: `Inversor Deye (${portalLabel})`,
+    serialNumber: safeString(st.deviceSn ?? st.inverterSn, `SLM-${stationId}`),
+    dataloggerId: safeString(st.collectorSn ?? st.loggerSn, `LSW-${stationId}`),
+    installedKwp: installedKwp > 0 ? installedKwp : 5,
+    currentPowerKw: plantStatus === 'offline' ? 0 : currentPowerKw,
+    todayEnergyKwh,
+    monthEnergyKwh,
+    totalEnergyMwh,
+    status: plantStatus,
+    faultCode:
+      plantStatus === 'online' ? undefined : statusStr || 'SLM-OFFLINE',
+    faultMessage:
+      plantStatus === 'offline'
+        ? `Usina desligada ou sem comunicação no ${portalLabel}`
+        : plantStatus === 'warning'
+          ? `Usina parcialmente offline ou com alerta no ${portalLabel}`
+          : undefined,
+    lastSyncAt: syncedAt,
+  };
+}
+
+async function syncSolarmanWebPortal(
+  syncedAt: string
+): Promise<ConnectorSyncResult> {
+  if (solarmanCache && Date.now() < solarmanCache.expiresAt) {
+    return solarmanCache.result;
+  }
+
+  const auth = await obtainSolarmanWebSession();
+  if (!auth.session) {
+    return {
+      brand: 'deye',
+      configured: true,
+      ok: false,
+      plants: [],
+      syncedAt,
+      message: auth.error || 'Não foi possível entrar no portal SOLARMAN.',
+    };
+  }
+
+  let activeSession = auth.session;
+  let fetched = await fetchSolarmanWebStations(activeSession);
+
+  // Only fall back to SOLARMAN Smart if Business had no orgId AND returned 0 stations
+  const preferredPortal = getEnv('SOLARMAN_PORTAL').toLowerCase();
+  if (
+    fetched.stations.length === 0 &&
+    !preferredPortal &&
+    activeSession.host === SOLARMAN_WEB_PRO_URL &&
+    !activeSession.orgId
+  ) {
+    const resolvedHome = await getResolvedPortalLogin('deye');
+    const email = resolvedHome?.username || '';
+    const password = resolvedHome?.password || '';
+    const homeAuth = await requestSolarmanWebToken({
+      host: SOLARMAN_WEB_HOME_URL,
+      email,
+      password,
+    }).catch(() => ({ accessToken: null }));
+
+    if (homeAuth.accessToken) {
+      const homeSession: SolarmanWebSession = {
+        host: SOLARMAN_WEB_HOME_URL,
+        portalLabel: 'SOLARMAN Smart',
+        accessToken: homeAuth.accessToken,
+        expiresAt: Date.now() + SOLARMAN_WEB_SESSION_TTL_MS,
+      };
+      const homeFetched = await fetchSolarmanWebStations(homeSession);
+      if (homeFetched.stations.length > 0) {
+        activeSession = homeSession;
+        solarmanWebSessionCache = homeSession;
+        fetched = homeFetched;
+      }
+    }
+  }
+
+  if (fetched.error && fetched.stations.length === 0) {
+    solarmanWebSessionCache = null;
+    return {
+      brand: 'deye',
+      configured: true,
+      ok: false,
+      plants: [],
+      syncedAt,
+      message: `${activeSession.portalLabel} autenticou, mas falhou ao listar usinas: ${fetched.error}`,
+    };
+  }
+
+  const plants = fetched.stations.map((st, idx) =>
+    normalizeSolarmanWebPlant(st, idx, activeSession.portalLabel, syncedAt)
+  );
+
+  const result: ConnectorSyncResult = {
+    brand: 'deye',
+    configured: true,
+    ok: true,
+    plants,
+    syncedAt,
+    message:
+      plants.length > 0
+        ? `${plants.length} usina(s) sincronizada(s) via login direto ${activeSession.portalLabel}.`
+        : `Nenhuma usina encontrada na conta conectada ao ${activeSession.portalLabel}.`,
+  };
+
+  if (plants.length > 0) {
+    solarmanCache = {
+      expiresAt: Date.now() + SOLARMAN_CACHE_TTL_MS,
+      result,
+    };
+  }
+
+  return result;
+}
+
 async function syncDeye(): Promise<ConnectorSyncResult> {
   const syncedAt = new Date().toISOString();
+  const resolved = await getResolvedPortalLogin('deye');
+  const solarmanLogin = resolved?.username || '';
+  const solarmanPass = resolved?.password || '';
 
-  // Prefer SOLARMAN Business when its secrets are configured
+  // 1. Prefer SOLARMAN OpenAPI when AppID + AppSecret + Login + Password are all configured
   if (
     getEnv('SOLARMAN_APP_ID') &&
     getEnv('SOLARMAN_APP_SECRET') &&
-    getEnv('SOLARMAN_EMAIL') &&
-    getEnv('SOLARMAN_PASSWORD')
+    solarmanLogin &&
+    solarmanPass
   ) {
     return syncSolarmanBusiness(syncedAt);
   }
 
+  // 2. Direct SOLARMAN Business / Smart login using Usuário (ou E-mail) + Senha
+  if (solarmanLogin && solarmanPass) {
+    return syncSolarmanWebPortal(syncedAt);
+  }
+
+  // 3. Fallback to DeyeCloud Developer OpenAPI
   const appId = getEnv('DEYE_APP_ID');
   const appSecret = getEnv('DEYE_APP_SECRET');
   if (!appId || !appSecret) {
@@ -1122,7 +1962,7 @@ async function syncDeye(): Promise<ConnectorSyncResult> {
       plants: [],
       syncedAt,
       message:
-        'Defina SOLARMAN_APP_ID/SOLARMAN_APP_SECRET/SOLARMAN_EMAIL/SOLARMAN_PASSWORD (ou DEYE_APP_ID/DEYE_APP_SECRET) nos Secrets.',
+        'Cadastre seu Usuário e Senha da SOLARMAN em Monitoramento → Integrações para sincronizar suas usinas.',
     };
   }
 
@@ -1278,13 +2118,939 @@ export function buildApSystemsHeaders(
   return headers;
 }
 
-let apSystemsCache: { expiresAt: number; result: ConnectorSyncResult } | null = null;
-const APSYSTEMS_CACHE_TTL_MS = 2_700_000; // 45 min cache to protect APsystems Lv0 1,000 calls/month quota
+function getBrazilDateKey(date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
 
-async function syncApSystems(): Promise<ConnectorSyncResult> {
+// ---------------------------------------------------------------------------
+// 4A. APSYSTEMS DIRECT EMA WEB PORTAL LOGIN (NO LV0 1,000-CALL CREDIT LIMIT)
+// ---------------------------------------------------------------------------
+const APSYSTEMS_EMA_RSA_PUBLIC_KEY_B64 =
+  'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAgdwBhVodMQ84lYZhDSGOUDQAks+NMa7WQ83mR1OyHiIWtZ1wWAh4H7fclkdNS3lWCmDH9ldF7Kf6JlEvZTc0Textv+YMLXO2gdDIoBvg7vlhY4HxOjXUIFQ+s7cWRrmEIgVVnTBLZU1GMC8zld7WH9v9EYCAqK7rvGJP0STZ/g6BP8RGJKhdpY6b+ndMXRUBYwkqy8m1SDJHm1FeHSLQWTaWbP5pz1yrGkkwvx+pib6wli+WE70/uPHp0zXZK5iUwmRQfOkTjDOGJyEE1dqkfHDTqne5ED81M4fCIEFYhyvnr1rifVJKHCDRGYQpJ0CiffjjH1ZOGSIN4JPG1EEIjQIDAQAB';
+
+const APSYSTEMS_EMA_ALLOWED_HOSTS = new Set([
+  'www.apsystemsema.com',
+  'apsystemsema.com',
+  'www.apsystemsema.cn',
+  'apsystemsema.cn',
+]);
+
+interface ApSystemsWebSession {
+  baseUrl: string;
+  cookieHeader: string;
+  landedUrl: string;
+  landedHtml: string;
+  expiresAt: number;
+}
+
+let apSystemsWebSessionCache: ApSystemsWebSession | null = null;
+let apSystemsWebCache: { expiresAt: number; result: ConnectorSyncResult } | null = null;
+const APSYSTEMS_WEB_SESSION_TTL_MS = 25 * 60_000;
+const APSYSTEMS_WEB_CACHE_TTL_MS = 10 * 60_000;
+
+function encryptApSystemsEmaCredentials(username: string, password: string): {
+  username: string;
+  password: string;
+  key: string;
+  version: string;
+} {
+  const aesKey = crypto.randomBytes(8).toString('hex'); // 16 ASCII chars (AES-128)
+  const aesIv = Array.from({ length: 16 }, () =>
+    Math.floor(Math.random() * 10)
+  ).join('');
+
+  const encryptAesZeroPadHex = (plain: string): string => {
+    const raw = Buffer.from(plain, 'utf8');
+    const rem = raw.length % 16;
+    const padded =
+      rem === 0 ? raw : Buffer.concat([raw, Buffer.alloc(16 - rem, 0)]);
+    const cipher = crypto.createCipheriv(
+      'aes-128-cbc',
+      Buffer.from(aesKey, 'utf8'),
+      Buffer.from(aesIv, 'utf8')
+    );
+    cipher.setAutoPadding(false);
+    return Buffer.concat([cipher.update(padded), cipher.final()]).toString('hex');
+  };
+
+  const pemLines =
+    APSYSTEMS_EMA_RSA_PUBLIC_KEY_B64.match(/.{1,64}/g)?.join('\n') ??
+    APSYSTEMS_EMA_RSA_PUBLIC_KEY_B64;
+  const publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${pemLines}\n-----END PUBLIC KEY-----`;
+
+  const encryptRsaBase64 = (plain: string): string =>
+    crypto
+      .publicEncrypt(
+        {
+          key: publicKeyPem,
+          padding: crypto.constants.RSA_PKCS1_PADDING,
+        },
+        Buffer.from(plain, 'utf8')
+      )
+      .toString('base64');
+
+  return {
+    username: encryptAesZeroPadHex(username),
+    password: encryptAesZeroPadHex(password),
+    key: encryptRsaBase64(aesKey),
+    version: encryptRsaBase64(aesIv),
+  };
+}
+
+function mergeCookiesFromResponse(
+  jar: Map<string, string>,
+  res: Response
+): void {
+  const headersWithGetSetCookie = res.headers as Headers & {
+    getSetCookie?: () => string[];
+  };
+  const rawList =
+    typeof headersWithGetSetCookie.getSetCookie === 'function'
+      ? headersWithGetSetCookie.getSetCookie()
+      : res.headers.get('set-cookie')
+        ? [res.headers.get('set-cookie') as string]
+        : [];
+
+  for (const cookieStr of rawList) {
+    const firstPart = cookieStr.split(';')[0]?.trim();
+    if (!firstPart) continue;
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = firstPart.slice(0, eqIdx).trim();
+    const val = firstPart.slice(eqIdx + 1).trim();
+    if (!val || val.toLowerCase() === 'deleteme') {
+      jar.delete(name);
+    } else {
+      jar.set(name, val);
+    }
+  }
+}
+
+function serializeCookieJar(jar: Map<string, string>): string {
+  return Array.from(jar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+function resolveSafeApSystemsUrl(rawLocation: string, currentUrl: string): string | null {
+  try {
+    const resolved = new URL(rawLocation, currentUrl);
+    if (
+      resolved.protocol === 'https:' &&
+      APSYSTEMS_EMA_ALLOWED_HOSTS.has(resolved.hostname.toLowerCase())
+    ) {
+      return resolved.toString();
+    }
+  } catch {
+    // invalid redirect URL
+  }
+  return null;
+}
+
+function formatApSystemsTodayTimestamp(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+async function fetchApSystemsRaw(
+  url: string,
+  jar: Map<string, string>,
+  init: RequestInit = {}
+): Promise<{ status: number; url: string; location: string | null; text: string }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const cookieHeader = serializeCookieJar(jar);
+    const headers: Record<string, string> = {
+      'User-Agent': SOLARMAN_WEB_USER_AGENT,
+      Accept:
+        'text/html,application/xhtml+xml,application/json,application/xml;q=0.9,*/*;q=0.8',
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (cookieHeader) {
+      headers['Cookie'] = cookieHeader;
+    }
+
+    const res = await fetch(url, {
+      ...init,
+      headers,
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    mergeCookiesFromResponse(jar, res);
+    const text = await res.text();
+    return {
+      status: res.status,
+      url,
+      location: res.headers.get('location'),
+      text,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function explainApSystemsLoginException(locationOrHtml: string): string | null {
+  const codeMatch =
+    locationOrHtml.match(/loginExceptionCode['"]?\s*(?:value=|=)\s*['"]?(\d+)/i) ||
+    locationOrHtml.match(/[?&]code=(\d+)/i) ||
+    locationOrHtml.match(/exceptionIndex\.action.*?(\d+)/i);
+  const code = codeMatch?.[1];
+  if (!code && !locationOrHtml.includes('exceptionIndex.action')) {
+    return null;
+  }
+  switch (code) {
+    case '3':
+      return 'Usuário ou senha do portal APsystems EMA incorretos. Clique em Editar credencial para conferir os dados.';
+    case '4':
+      return 'Conta APsystems EMA inativa ou sem permissão de acesso.';
+    case '6':
+      return 'O portal APsystems EMA solicitou verificação adicional (captcha) para este IP. Tente novamente em alguns minutos.';
+    case '8':
+      return 'A APsystems bloqueou temporariamente novas tentativas por 10 minutos (excesso de erros de senha).';
+    case '9':
+      return 'Conta APsystems EMA bloqueada pelo portal.';
+    case '10':
+      return 'O portal APsystems EMA exige atualização de senha no navegador antes de permitir login.';
+    default:
+      return 'Não foi possível concluir o login direto no portal APsystems EMA. Confira usuário e senha em Editar credencial.';
+  }
+}
+
+export async function obtainApSystemsWebSession(
+  forceRefresh = false
+): Promise<{ session: ApSystemsWebSession | null; error?: string }> {
+  const resolved = await getResolvedPortalLogin('apsystems');
+  const username = resolved?.username || '';
+  const password = resolved?.password || '';
+  if (!username || !password) {
+    return {
+      session: null,
+      error:
+        'Informe seu Nome de Usuário e Senha do portal APsystems EMA em Monitoramento → Integrações.',
+    };
+  }
+
+  if (
+    !forceRefresh &&
+    apSystemsWebSessionCache &&
+    Date.now() < apSystemsWebSessionCache.expiresAt
+  ) {
+    return { session: apSystemsWebSessionCache };
+  }
+
+  const jar = new Map<string, string>();
+  const indexUrl = `${APSYSTEMS_WEB_URL}/ema/index.action`;
+
+  // 1. Initialize JSESSIONID cookie
+  await fetchApSystemsRaw(indexUrl, jar, { method: 'GET' });
+
+  // 2. Encrypt credentials identically to apsystemsema.com login.js + util.js
+  const encrypted = encryptApSystemsEmaCredentials(username, password);
+  const form = new URLSearchParams({
+    today: formatApSystemsTodayTimestamp(),
+    code: '',
+    humanVerifyFlag: '',
+    userId: '',
+    username: encodeURIComponent(encrypted.username),
+    password: encodeURIComponent(encrypted.password),
+    key: encodeURIComponent(encrypted.key),
+    version: encodeURIComponent(encrypted.version),
+    verifyCode: ' ',
+  });
+
+  const loginUrl = `${APSYSTEMS_WEB_URL}/ema/loginEMA.action`;
+  let resp = await fetchApSystemsRaw(loginUrl, jar, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: APSYSTEMS_WEB_URL,
+      Referer: indexUrl,
+    },
+    body: form.toString(),
+  });
+
+  let currentUrl = loginUrl;
+  for (let hop = 0; hop < 6 && resp.status >= 300 && resp.status < 400 && resp.location; hop += 1) {
+    const errMsg = explainApSystemsLoginException(resp.location);
+    if (errMsg) {
+      return { session: null, error: errMsg };
+    }
+    const nextUrl = resolveSafeApSystemsUrl(resp.location, currentUrl);
+    if (!nextUrl) break;
+    currentUrl = nextUrl;
+    resp = await fetchApSystemsRaw(nextUrl, jar, {
+      method: 'GET',
+      headers: { Referer: loginUrl },
+    });
+  }
+
+  const bodyErr = explainApSystemsLoginException(resp.text);
+  if (bodyErr) {
+    return { session: null, error: bodyErr };
+  }
+
+  if (
+    currentUrl.includes('index.action') ||
+    (resp.text.includes('loginEMA.action') && resp.text.includes('name="loginForm"'))
+  ) {
+    return {
+      session: null,
+      error:
+        'O portal APsystems EMA recusou o login direto. Confira seu Nome de Usuário e Senha em Editar credencial.',
+    };
+  }
+
+  const baseOrigin = new URL(currentUrl).origin;
+  const session: ApSystemsWebSession = {
+    baseUrl: baseOrigin,
+    cookieHeader: serializeCookieJar(jar),
+    landedUrl: currentUrl,
+    landedHtml: resp.text,
+    expiresAt: Date.now() + APSYSTEMS_WEB_SESSION_TTL_MS,
+  };
+  apSystemsWebSessionCache = session;
+  return { session };
+}
+
+export async function fetchApSystemsPortal(
+  pathOrUrl: string,
+  init: RequestInit = {},
+  retryOnAuthLoss = true
+): Promise<{
+  ok: boolean;
+  status: number;
+  text: string;
+  baseUrl?: string;
+  error?: string;
+}> {
+  const auth = await obtainApSystemsWebSession(false);
+  if (!auth.session) {
+    return { ok: false, status: 401, text: '', error: auth.error };
+  }
+
+  const doFetch = async (session: ApSystemsWebSession) => {
+    const targetUrl = resolveSafeApSystemsUrl(pathOrUrl, session.landedUrl);
+    if (!targetUrl) {
+      return { ok: false, status: 400, text: '', baseUrl: session.baseUrl, error: 'URL inválida.' };
+    }
+    const jar = new Map<string, string>();
+    for (const part of session.cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx > 0) jar.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+    }
+    const resp = await fetchApSystemsRaw(targetUrl, jar, {
+      ...init,
+      headers: {
+        Referer: session.landedUrl,
+        Origin: session.baseUrl,
+        ...(init.headers as Record<string, string> | undefined),
+      },
+    });
+    // Persist any updated cookies back to cached session
+    const nextCookieHeader = serializeCookieJar(jar);
+    if (nextCookieHeader && apSystemsWebSessionCache === session) {
+      apSystemsWebSessionCache.cookieHeader = nextCookieHeader;
+    }
+    return {
+      ok: resp.status >= 200 && resp.status < 300,
+      status: resp.status,
+      location: resp.location,
+      text: resp.text,
+      baseUrl: session.baseUrl,
+    };
+  };
+
+  let result = await doFetch(auth.session);
+  const looksLoggedOut =
+    (result.status >= 300 && result.status < 400 && (result.location || '').includes('index.action')) ||
+    result.text.includes('name="loginForm"') ||
+    result.text.includes('loginEMA.action');
+
+  if (looksLoggedOut && retryOnAuthLoss) {
+    const refreshed = await obtainApSystemsWebSession(true);
+    if (refreshed.session) {
+      result = await doFetch(refreshed.session);
+    }
+  }
+
+  return {
+    ok: result.ok,
+    status: result.status,
+    text: result.text,
+    baseUrl: result.baseUrl,
+  };
+}
+
+function stripHtmlTags(raw: string): string {
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseNumericFromText(raw: string): number {
+  const cleaned = raw.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);
+  if (!cleaned) return 0;
+  const num = Number(cleaned[0]);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function parseApSystemsHtmlCustomers(
+  html: string,
+  syncedAt: string
+): NormalizedExternalPlant[] {
+  const plants: NormalizedExternalPlant[] = [];
+  const seenIds = new Set<string>();
+
+  const rowRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRegex.exec(html)) !== null) {
+    const rowHtml = rowMatch[1];
+
+    // Match APsystems EMA classic installer table (`turnToSingleCustomer('SID', 'ECU_ID', ...)`)
+    // as well as older `managementClickCustomer('SID')` / `intoCustomerView` handlers
+    const turnMatch = rowHtml.match(
+      /turnToSingleCustomer\s*\(\s*['"]([A-Za-z0-9_-]{4,})['"]\s*,\s*['"]([A-Za-z0-9_-]*)['"]/i
+    );
+    const fallbackSidMatch =
+      !turnMatch
+        ? rowHtml.match(
+            /managementClickCustomer\s*\(\s*['"]([A-Za-z0-9_-]{4,})['"]/i
+          ) ||
+          rowHtml.match(/clickCustomer\s*\(\s*['"]([A-Za-z0-9_-]{4,})['"]/i) ||
+          rowHtml.match(
+            /intoCustomer(?:View|Summary|Detail)[^'"]*?[?&](?:sid|systemId|userId)=([A-Za-z0-9_-]{4,})/i
+          )
+        : null;
+
+    const sid = (turnMatch?.[1] || fallbackSidMatch?.[1] || '').trim();
+    if (!sid || seenIds.has(sid)) continue;
+    seenIds.add(sid);
+
+    const rawCells: Array<{ html: string; text: string; className: string }> = [];
+    const cellRegex = /<td\b([^>]*)>([\s\S]*?)<\/td>/gi;
+    let cellMatch: RegExpExecArray | null;
+    while ((cellMatch = cellRegex.exec(rowHtml)) !== null) {
+      const attrs = cellMatch[1] || '';
+      const clsMatch = attrs.match(/class\s*=\s*['"]([^'"]*)['"]/i);
+      rawCells.push({
+        html: cellMatch[2],
+        text: stripHtmlTags(cellMatch[2]),
+        className: (clsMatch?.[1] || '').toLowerCase(),
+      });
+    }
+
+    const cells = rawCells.map((c) => c.text);
+
+    // Status extraction: prefer hidden input (`green` / `yellow` / `red` / `grey`) or `system_<color>.png`
+    const statusCellHtml =
+      rawCells.find((c) => c.className.includes('systemstatus'))?.html || rowHtml;
+    const hiddenStatus =
+      statusCellHtml
+        .match(/<input[^>]+type=['"]hidden['"][^>]+value=['"]([a-z]+)['"]/i)?.[1]
+        ?.toLowerCase() || '';
+    const statusLower = `${hiddenStatus} ${statusCellHtml.toLowerCase()}`;
+
+    let plantStatus: ServerPlantStatus = 'online';
+    if (
+      hiddenStatus === 'red' ||
+      hiddenStatus === 'grey' ||
+      hiddenStatus === 'gray' ||
+      statusLower.includes('system_red') ||
+      statusLower.includes('system_grey') ||
+      statusLower.includes('system_gray') ||
+      statusLower.includes('offline') ||
+      statusLower.includes('light3') ||
+      statusLower.includes('light4')
+    ) {
+      plantStatus = 'offline';
+    } else if (
+      hiddenStatus === 'yellow' ||
+      hiddenStatus === 'orange' ||
+      statusLower.includes('system_yellow') ||
+      statusLower.includes('warn') ||
+      statusLower.includes('alarm') ||
+      statusLower.includes('light2')
+    ) {
+      plantStatus = 'warning';
+    } else if (
+      hiddenStatus === 'green' ||
+      statusLower.includes('system_green')
+    ) {
+      plantStatus = 'online';
+    }
+
+    // Standard `intoUserListBelowInstaller.action` column layout:
+    // 0:ID, 1:Account, 2:ECU ID, 3:ECU Name, 4:Name, 5:Company, 6:Country,
+    // 7:State, 8:City, 9:Address, 10:Module Type, 11:Module STC, 12:Grid Type,
+    // 13:System Size(kW), 14:System Type, 15:Inverter Series, 16:Register Date, 17:Status
+    const isStandardInstallerTable = rawCells.length >= 16 && Boolean(turnMatch);
+
+    const ecuFromTurn = (turnMatch?.[2] || '').trim();
+    const ecuFromCell = isStandardInstallerTable ? cells[2] : '';
+    const ecuRegexMatch = rowHtml.match(/\b(21\d{10}|40\d{10}|20\d{10})\b/);
+    const ecuId =
+      ecuFromTurn ||
+      ecuFromCell ||
+      ecuRegexMatch?.[1] ||
+      `ECU-${sid.slice(0, 8)}`;
+
+    const cleanField = (val: string | undefined): string => {
+      const t = (val || '').trim();
+      return !t || t === '--' || t === '-' ? '' : t;
+    };
+
+    const clientName = isStandardInstallerTable
+      ? cleanField(cells[4]) ||
+        cleanField(cells[3]) ||
+        cleanField(cells[1]) ||
+        `Sistema APsystems ${sid.slice(0, 8)}`
+      : cells.find(
+          (c) =>
+            c.length >= 2 &&
+            !/^\d+(?:\.\d+)?$/.test(c) &&
+            !/^\d{4}-\d{2}-\d{2}/.test(c)
+        ) || `Sistema APsystems ${sid.slice(0, 8)}`;
+
+    const plantName = isStandardInstallerTable
+      ? cleanField(cells[3]) || clientName
+      : clientName;
+
+    const city = isStandardInstallerTable
+      ? cleanField(cells[8]) || 'Brasil'
+      : 'Brasil (EMA)';
+    const stateRaw = isStandardInstallerTable ? cleanField(cells[7]) : '';
+    const state =
+      stateRaw.length === 2
+        ? stateRaw.toUpperCase()
+        : stateRaw || 'BR';
+
+    const capCell = rawCells.find((c) => c.className.includes('capacity'));
+    let capacityKwp = capCell ? parseNumericFromText(capCell.text) : 0;
+    if (capacityKwp <= 0 && isStandardInstallerTable) {
+      capacityKwp = parseNumericFromText(cells[13] || '');
+    }
+
+    const invCell = rawCells.find((c) => c.className.includes('invertertype'));
+    const inverterSeries =
+      cleanField(invCell?.text) ||
+      (isStandardInstallerTable ? cleanField(cells[15]) : '');
+    const inverterModel = inverterSeries
+      ? `APsystems ${inverterSeries}`
+      : 'Microinversores APsystems (EMA)';
+
+    let todayKwh = 0;
+    let totalMwh = 0;
+    if (!isStandardInstallerTable) {
+      const numericCells = cells
+        .map((c) => ({
+          raw: c,
+          lower: c.toLowerCase(),
+          val: parseNumericFromText(c),
+        }))
+        .filter((c) => c.val > 0);
+      for (const c of numericCells) {
+        if (c.lower.includes('mwh')) {
+          totalMwh = Number(c.val.toFixed(2));
+        } else if (c.lower.includes('kwh')) {
+          if (todayKwh === 0 && c.val < 5000) {
+            todayKwh = Number(c.val.toFixed(1));
+          } else if (totalMwh === 0) {
+            totalMwh = Number((c.val / 1000).toFixed(2));
+          }
+        } else if (capacityKwp === 0 && c.val >= 0.5 && c.val <= 500) {
+          capacityKwp = Number(c.val.toFixed(2));
+        }
+      }
+    }
+
+    plants.push({
+      externalPlantId: `apsystems-${sid}`,
+      clientName,
+      plantName,
+      city,
+      state,
+      brand: 'apsystems',
+      inverterModel,
+      serialNumber: ecuId,
+      dataloggerId: ecuId,
+      installedKwp: capacityKwp > 0 ? Number(capacityKwp.toFixed(2)) : 5,
+      currentPowerKw: 0,
+      todayEnergyKwh: todayKwh,
+      monthEnergyKwh: Math.round(todayKwh),
+      totalEnergyMwh: totalMwh,
+      status: plantStatus,
+      faultCode:
+        plantStatus === 'warning'
+          ? 'APS-ALARM'
+          : plantStatus === 'offline'
+            ? 'APS-ECU-OFF'
+            : undefined,
+      faultMessage:
+        plantStatus === 'warning'
+          ? 'Microinversores com alerta no portal APsystems EMA'
+          : plantStatus === 'offline'
+            ? 'ECU sem comunicação no portal APsystems EMA'
+            : undefined,
+      lastSyncAt: syncedAt,
+    });
+  }
+
+  return plants;
+}
+
+function normalizeApSystemsJsonRecords(
+  records: Record<string, unknown>[],
+  syncedAt: string
+): NormalizedExternalPlant[] {
+  const out: NormalizedExternalPlant[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    const sid = safeString(
+      rec.sid ||
+        rec.systemId ||
+        rec.system_id ||
+        rec.userId ||
+        rec.id ||
+        rec.customerId
+    );
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+
+    const name = safeString(
+      rec.customerName ||
+        rec.systemName ||
+        rec.userName ||
+        rec.username ||
+        rec.name ||
+        rec.nickName,
+      `Sistema APsystems ${sid}`
+    );
+
+    const rawLight = safeString(
+      rec.light ?? rec.status ?? rec.ecuStatus ?? rec.systemStatus ?? '1'
+    ).toLowerCase();
+    let plantStatus: ServerPlantStatus = 'online';
+    if (
+      rawLight === '3' ||
+      rawLight === '4' ||
+      rawLight === '0' ||
+      rawLight.includes('red') ||
+      rawLight.includes('grey') ||
+      rawLight.includes('gray') ||
+      rawLight.includes('off')
+    ) {
+      plantStatus = 'offline';
+    } else if (
+      rawLight === '2' ||
+      rawLight.includes('yellow') ||
+      rawLight.includes('warn') ||
+      rawLight.includes('alarm')
+    ) {
+      plantStatus = 'warning';
+    }
+
+    const rawCap = safeNumber(
+      rec.capacity ?? rec.installedCapacity ?? rec.systemSize ?? rec.kwp,
+      0
+    );
+    const installedKwp =
+      rawCap > 1000 ? Number((rawCap / 1000).toFixed(2)) : Number(rawCap.toFixed(2));
+
+    const todayEnergyKwh = Number(
+      safeNumber(
+        rec.todayEnergy ?? rec.today ?? rec.dailyEnergy ?? rec.dayEnergy,
+        0
+      ).toFixed(1)
+    );
+    const monthEnergyKwh = Math.round(
+      safeNumber(
+        rec.monthEnergy ?? rec.month ?? rec.monthlyEnergy,
+        todayEnergyKwh
+      )
+    );
+    const rawLifetime = safeNumber(
+      rec.lifetimeEnergy ?? rec.lifetime ?? rec.totalEnergy ?? rec.total,
+      0
+    );
+    const totalEnergyMwh = Number((rawLifetime / 1000).toFixed(2));
+    const rawPower = safeNumber(
+      rec.currentPower ?? rec.power ?? rec.lastPower,
+      0
+    );
+    const currentPowerKw = Number(
+      (rawPower > 200 ? rawPower / 1000 : rawPower).toFixed(2)
+    );
+    const ecuId = safeString(
+      rec.ecuId || rec.ecu_id || rec.ecu || (Array.isArray(rec.ecus) ? rec.ecus[0] : ''),
+      `ECU-${sid.slice(0, 8)}`
+    );
+
+    out.push({
+      externalPlantId: `apsystems-${sid}`,
+      clientName: name,
+      plantName: name,
+      city: safeString(rec.city || rec.address || rec.country, 'Brasil (EMA)'),
+      state: 'BR',
+      brand: 'apsystems',
+      inverterModel: 'Microinversores APsystems (EMA Direto)',
+      serialNumber: ecuId,
+      dataloggerId: ecuId,
+      installedKwp: installedKwp > 0 ? installedKwp : 5,
+      currentPowerKw: plantStatus === 'offline' ? 0 : currentPowerKw,
+      todayEnergyKwh,
+      monthEnergyKwh,
+      totalEnergyMwh,
+      status: plantStatus,
+      faultCode:
+        plantStatus === 'warning'
+          ? 'APS-ALARM'
+          : plantStatus === 'offline'
+            ? 'APS-ECU-OFF'
+            : undefined,
+      faultMessage:
+        plantStatus === 'warning'
+          ? 'Microinversores com alerta no portal APsystems EMA'
+          : plantStatus === 'offline'
+            ? 'ECU sem comunicação no portal APsystems EMA'
+            : undefined,
+      lastSyncAt: syncedAt,
+    });
+  }
+
+  return out;
+}
+
+async function syncApSystemsWebPortal(
+  syncedAt: string,
+  force = false
+): Promise<ConnectorSyncResult> {
+  if (!force && apSystemsWebCache && Date.now() < apSystemsWebCache.expiresAt) {
+    return apSystemsWebCache.result;
+  }
+
+  try {
+    const auth = await obtainApSystemsWebSession(force);
+    if (!auth.session) {
+      return {
+        brand: 'apsystems',
+        configured: true,
+        ok: false,
+        plants: [],
+        syncedAt,
+        message:
+          auth.error || 'Não foi possível entrar no portal APsystems EMA.',
+      };
+    }
+
+    const session = auth.session;
+    const jar = new Map<string, string>();
+    for (const part of session.cookieHeader.split(';')) {
+      const [k, ...rest] = part.trim().split('=');
+      if (k && rest.length > 0) jar.set(k.trim(), rest.join('=').trim());
+    }
+
+    // 1. Check landed HTML directly
+    let plants = parseApSystemsHtmlCustomers(session.landedHtml, syncedAt);
+
+    // 2. Fetch the official EMA installer customer list (`intoUserListBelowInstaller.action`) with pagination
+    if (plants.length === 0) {
+      const listBasePath =
+        '/ema/security/optmainmenu/intoUserListBelowInstaller.action';
+      const firstPageUrl = resolveSafeApSystemsUrl(
+        `${listBasePath}?pageNow=1&pageSize=50`,
+        session.landedUrl
+      );
+
+      if (firstPageUrl) {
+        try {
+          const firstResp = await fetchApSystemsRaw(firstPageUrl, jar, {
+            method: 'GET',
+            headers: { Referer: session.landedUrl },
+          });
+          if (firstResp.status < 400) {
+            const seenPlantIds = new Set<string>();
+            const collected: NormalizedExternalPlant[] = [];
+            const addUnique = (batch: NormalizedExternalPlant[]) => {
+              for (const p of batch) {
+                if (!seenPlantIds.has(p.externalPlantId)) {
+                  seenPlantIds.add(p.externalPlantId);
+                  collected.push(p);
+                }
+              }
+            };
+
+            addUnique(parseApSystemsHtmlCustomers(firstResp.text, syncedAt));
+
+            const totalPageMatch =
+              firstResp.text.match(/var\s+pCount\s*=\s*parseInt\s*\(\s*['"](\d+)['"]\s*\)/i) ||
+              firstResp.text.match(/Total:\s*(\d+)/i);
+            const totalPages = Math.min(
+              10,
+              Math.max(1, Number(totalPageMatch?.[1] || '1') || 1)
+            );
+
+            for (let page = 2; page <= totalPages; page += 1) {
+              const nextUrl = resolveSafeApSystemsUrl(
+                `${listBasePath}?pageNow=${page}&pageSize=50`,
+                session.landedUrl
+              );
+              if (!nextUrl) break;
+              const pageResp = await fetchApSystemsRaw(nextUrl, jar, {
+                method: 'GET',
+                headers: { Referer: firstPageUrl },
+              });
+              if (pageResp.status >= 400) break;
+              const batch = parseApSystemsHtmlCustomers(pageResp.text, syncedAt);
+              if (batch.length === 0) break;
+              addUnique(batch);
+            }
+
+            if (collected.length > 0) {
+              plants = collected;
+            }
+          }
+        } catch {
+          // fall through to secondary candidates
+        }
+      }
+    }
+
+    // 2b. Secondary fallback paths if installer account uses a different view
+    if (plants.length === 0) {
+      const candidatePaths = new Set<string>([
+        '/ema/security/optmainmenu/intoUserOrInstallerList.action',
+        '/ema/security/optmainmenu/intoEZUserListBelowInstaller.action',
+      ]);
+
+      for (const rawPath of candidatePaths) {
+        const targetUrl = resolveSafeApSystemsUrl(rawPath, session.landedUrl);
+        if (!targetUrl) continue;
+        try {
+          const pageResp = await fetchApSystemsRaw(targetUrl, jar, {
+            method: 'GET',
+            headers: { Referer: session.landedUrl },
+          });
+          if (pageResp.status < 400) {
+            const parsed = parseApSystemsHtmlCustomers(pageResp.text, syncedAt);
+            if (parsed.length > 0) {
+              plants = parsed;
+              break;
+            }
+          }
+        } catch {
+          // continue to next candidate
+        }
+      }
+    }
+
+    // 3. Try APsystems EMA AJAX JSON endpoints for installer customer list
+    if (plants.length === 0) {
+      const ajaxEndpoints = [
+        '/ema/ajax/getUserApiAjax/getCustomerListAjax',
+        '/ema/ajax/getInstallerApiAjax/getCustomerListAjax',
+        '/ema/ajax/optAjax/getCustomerListAjax',
+      ];
+      for (const ep of ajaxEndpoints) {
+        try {
+          const ajaxUrl = `${session.baseUrl}${ep}`;
+          const ajaxResp = await fetchApSystemsRaw(ajaxUrl, jar, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              Origin: session.baseUrl,
+              Referer: session.landedUrl,
+            },
+            body: new URLSearchParams({
+              page: '1',
+              pageSize: '200',
+              rows: '200',
+            }).toString(),
+          });
+          if (ajaxResp.status < 400 && ajaxResp.text.trim().startsWith('{')) {
+            const parsedJson = JSON.parse(ajaxResp.text) as Record<string, unknown>;
+            const arr = extractSolarmanArray(parsedJson);
+            if (arr.length > 0) {
+              plants = normalizeApSystemsJsonRecords(arr, syncedAt);
+              if (plants.length > 0) break;
+            }
+          }
+        } catch {
+          // try next ajax endpoint
+        }
+      }
+    }
+
+    const result: ConnectorSyncResult = {
+      brand: 'apsystems',
+      configured: true,
+      ok: true,
+      plants,
+      syncedAt,
+      message:
+        plants.length > 0
+          ? `${plants.length} usina(s) sincronizada(s) via login direto APsystems EMA (sem limite de créditos).`
+          : 'Login direto APsystems EMA autenticado, mas nenhuma usina foi listada nesta conta.',
+    };
+
+    if (plants.length > 0) {
+      apSystemsWebCache = {
+        expiresAt: Date.now() + APSYSTEMS_WEB_CACHE_TTL_MS,
+        result,
+      };
+    }
+
+    return result;
+  } catch (err) {
+    apSystemsWebSessionCache = null;
+    const detail = err instanceof Error ? err.message : 'Falha de rede';
+    return {
+      brand: 'apsystems',
+      configured: true,
+      ok: false,
+      plants: [],
+      syncedAt,
+      message: `Não foi possível conectar ao portal APsystems EMA (${detail}).`,
+    };
+  }
+}
+
+let apSystemsDailyCache: { dateKey: string; result: ConnectorSyncResult } | null = null;
+let apSystemsInFlight: Promise<ConnectorSyncResult> | null = null;
+
+async function syncApSystems(options?: { force?: boolean }): Promise<ConnectorSyncResult> {
   const syncedAt = new Date().toISOString();
+  const resolved = await getResolvedPortalLogin('apsystems');
+  const emaUser = resolved?.username || '';
+  const emaPass = resolved?.password || '';
   const appId = getEnv('APSYSTEMS_APP_ID');
   const appSecret = getEnv('APSYSTEMS_APP_SECRET');
+
+  // Prefer direct APsystems EMA login (no 1,000-call monthly Lv0 credit limit!)
+  if (emaUser && emaPass) {
+    const webResult = await syncApSystemsWebPortal(syncedAt, Boolean(options?.force));
+    if (webResult.ok || resolved?.source === 'vault' || !appId || !appSecret) {
+      return webResult;
+    }
+  }
 
   if (!appId || !appSecret) {
     return {
@@ -1293,14 +3059,21 @@ async function syncApSystems(): Promise<ConnectorSyncResult> {
       ok: false,
       plants: [],
       syncedAt,
-      message: 'Defina APSYSTEMS_APP_ID e APSYSTEMS_APP_SECRET nos Secrets do servidor.',
+      message:
+        'Informe seu Nome de Usuário e Senha do portal APsystems EMA em Monitoramento → Integrações para conectar sem limite de créditos.',
     };
   }
 
-  if (apSystemsCache && Date.now() < apSystemsCache.expiresAt) {
-    return apSystemsCache.result;
+  const todayKey = getBrazilDateKey();
+  if (!options?.force && apSystemsDailyCache && apSystemsDailyCache.dateKey === todayKey) {
+    return apSystemsDailyCache.result;
   }
 
+  if (apSystemsInFlight) {
+    return apSystemsInFlight;
+  }
+
+  const runFetch = async (): Promise<ConnectorSyncResult> => {
   const configuredScope = getEnv('APSYSTEMS_API_SCOPE').toLowerCase();
   const endpointPath =
     configuredScope === 'partner'
@@ -1328,13 +3101,13 @@ async function syncApSystems(): Promise<ConnectorSyncResult> {
       if (status >= 400 || apiCode !== 0) {
         if (page === 1) {
           // If we already have a previous in-memory snapshot and hit quota/rate limit (2005), preserve it
-          if (apSystemsCache && apSystemsCache.result.plants.length > 0) {
+          if (apSystemsDailyCache && apSystemsDailyCache.result.plants.length > 0) {
             return {
-              ...apSystemsCache.result,
+              ...apSystemsDailyCache.result,
               message:
                 apiCode === 2005
-                  ? `Limite da API APsystems atingido (cód. 2005) — exibindo última leitura salva (${apSystemsCache.result.plants.length} usinas).`
-                  : apSystemsCache.result.message,
+                  ? `Limite da API APsystems atingido (cód. 2005) — exibindo última leitura salva (${apSystemsDailyCache.result.plants.length} usinas).`
+                  : apSystemsDailyCache.result.message,
             };
           }
           const friendlyMessage =
@@ -1490,8 +3263,8 @@ async function syncApSystems(): Promise<ConnectorSyncResult> {
       message: `${plants.length} usina(s) sincronizada(s) via APsystems OpenAPI v2.`,
     };
 
-    apSystemsCache = {
-      expiresAt: Date.now() + APSYSTEMS_CACHE_TTL_MS,
+    apSystemsDailyCache = {
+      dateKey: todayKey,
       result: finalResult,
     };
 
@@ -1507,6 +3280,12 @@ async function syncApSystems(): Promise<ConnectorSyncResult> {
       message: `Não foi possível conectar à APsystems OpenAPI (${detail}).`,
     };
   }
+  };
+
+  apSystemsInFlight = runFetch().finally(() => {
+    apSystemsInFlight = null;
+  });
+  return apSystemsInFlight;
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,12 +3311,13 @@ export async function getGoodWeSemsPlusSession(): Promise<
     return { ok: true, session: goodWeSessionCache.session };
   }
 
-  const account = getEnv('GOODWE_ACCOUNT');
-  const password = getEnv('GOODWE_PASSWORD');
+  const resolved = await getResolvedPortalLogin('goodwe');
+  const account = resolved?.username || '';
+  const password = resolved?.password || '';
   if (!account || !password) {
     return {
       ok: false,
-      error: 'Defina GOODWE_ACCOUNT e GOODWE_PASSWORD nos Secrets do servidor.',
+      error: 'Informe seu Usuário/E-mail e Senha do GoodWe SEMS em Monitoramento → Integrações.',
     };
   }
 
@@ -1638,8 +3418,9 @@ export async function getGoodWeSemsPlusSession(): Promise<
 
 async function syncGoodWe(): Promise<ConnectorSyncResult> {
   const syncedAt = new Date().toISOString();
-  const account = getEnv('GOODWE_ACCOUNT');
-  const password = getEnv('GOODWE_PASSWORD');
+  const resolved = await getResolvedPortalLogin('goodwe');
+  const account = resolved?.username || '';
+  const password = resolved?.password || '';
 
   if (!account || !password) {
     return {
@@ -1648,7 +3429,7 @@ async function syncGoodWe(): Promise<ConnectorSyncResult> {
       ok: false,
       plants: [],
       syncedAt,
-      message: 'Defina GOODWE_ACCOUNT e GOODWE_PASSWORD nos Secrets do servidor.',
+      message: 'Informe seu Usuário/E-mail e Senha do GoodWe SEMS em Monitoramento → Integrações.',
     };
   }
 
@@ -1981,8 +3762,391 @@ async function syncGoodWe(): Promise<ConnectorSyncResult> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. SHINESERVER V3 DIRECT LOGIN (INTELBRAS SOLAR & GROWATT SERVER)
+// ---------------------------------------------------------------------------
+let intelbrasCache: { expiresAt: number; result: ConnectorSyncResult } | null =
+  null;
+const SHINESERVER_WEB_CACHE_TTL_MS = 180_000;
+
+function normalizeShineServerPlant(
+  item: Record<string, unknown>,
+  brand: 'intelbras' | 'growatt',
+  portalLabel: string,
+  idx: number,
+  syncedAt: string
+): NormalizedExternalPlant {
+  const id = safeString(
+    item.id || item.plantId || item.plant_id,
+    String(idx + 1)
+  );
+  const name = safeString(
+    item.plantName || item.name || item.stationName,
+    `${portalLabel} Usina #${idx + 1}`
+  );
+  const nominalRaw = safeNumber(
+    item.nominalPower ?? item.nominal_power ?? item.capacity ?? item.peakPower,
+    0
+  );
+  const installedKwp =
+    nominalRaw > 500
+      ? Number((nominalRaw / 1000).toFixed(2))
+      : Number(nominalRaw.toFixed(2));
+
+  const rawPower = safeNumber(
+    item.pac ?? item.currentPower ?? item.currPower ?? item.power,
+    0
+  );
+  const currentPowerKw = Number(
+    (rawPower > 200 ? rawPower / 1000 : rawPower).toFixed(2)
+  );
+  const todayEnergyKwh = Number(
+    safeNumber(item.eToday ?? item.todayEnergy ?? item.today, 0).toFixed(1)
+  );
+  const monthEnergyKwh = Math.round(
+    safeNumber(item.eMonth ?? item.monthEnergy ?? item.month, todayEnergyKwh)
+  );
+  const rawTotal = safeNumber(
+    item.eTotal ?? item.totalEnergy ?? item.total,
+    0
+  );
+  const totalEnergyMwh = Number((rawTotal / 1000).toFixed(2));
+
+  const statusVal = safeString(item.status ?? item.plantStatus ?? '1').toLowerCase();
+  let status: ServerPlantStatus = 'online';
+  if (
+    statusVal === '0' ||
+    statusVal === '-1' ||
+    statusVal === 'offline' ||
+    statusVal === 'disconnect'
+  ) {
+    status = 'offline';
+  } else if (
+    statusVal === '2' ||
+    statusVal === '3' ||
+    statusVal === '4' ||
+    statusVal.includes('fault') ||
+    statusVal.includes('alarm') ||
+    statusVal.includes('warn')
+  ) {
+    status = 'warning';
+  }
+
+  return {
+    externalPlantId: `${brand}-${id}`,
+    clientName: safeString(item.accountName || item.userName, name),
+    plantName: name,
+    city: safeString(item.city || item.country, 'Brasil'),
+    state: 'BR',
+    brand,
+    inverterModel:
+      brand === 'intelbras'
+        ? safeString(item.deviceModel || item.model, 'Inversor Intelbras Solar')
+        : safeString(item.deviceModel || item.model, 'Inversor Growatt'),
+    serialNumber: safeString(item.sn || item.datalogSn || item.serialNumber, id),
+    dataloggerId: safeString(item.datalogSn || item.datalogger, `${brand.toUpperCase()}-${id}`),
+    installedKwp: installedKwp > 0 ? installedKwp : 5,
+    currentPowerKw: status === 'offline' ? 0 : currentPowerKw,
+    todayEnergyKwh,
+    monthEnergyKwh,
+    totalEnergyMwh,
+    status,
+    faultCode:
+      status === 'warning'
+        ? `${brand.toUpperCase()}-WARN`
+        : status === 'offline'
+          ? `${brand.toUpperCase()}-OFF`
+          : undefined,
+    faultMessage:
+      status === 'warning'
+        ? `Alerta detectado no portal ${portalLabel}`
+        : status === 'offline'
+          ? `Usina offline no portal ${portalLabel}`
+          : undefined,
+    lastSyncAt: syncedAt,
+  };
+}
+
+async function syncShineServerWebPortal(params: {
+  brand: 'intelbras' | 'growatt';
+  baseUrl: string;
+  portalLabel: string;
+  username: string;
+  password: string;
+  syncedAt: string;
+}): Promise<ConnectorSyncResult> {
+  const { brand, baseUrl, portalLabel, username, password, syncedAt } = params;
+  const jar = new Map<string, string>();
+
+  const portalFetch = async (
+    pathOrUrl: string,
+    init: RequestInit = {}
+  ): Promise<{ status: number; text: string; json: Record<string, unknown> | unknown[] | null }> => {
+    const url = pathOrUrl.startsWith('http')
+      ? pathOrUrl
+      : `${baseUrl}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+    const headers: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'application/json, text/plain, */*',
+      Referer: `${baseUrl}/`,
+      Origin: baseUrl,
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (jar.size > 0) {
+      headers.Cookie = serializeCookieJar(jar);
+    }
+    const resp = await fetch(url, {
+      ...init,
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    mergeCookiesFromResponse(jar, resp);
+    const text = await resp.text();
+    let json: Record<string, unknown> | unknown[] | null = null;
+    try {
+      const trimmed = text.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        json = JSON.parse(trimmed) as Record<string, unknown> | unknown[];
+      }
+    } catch {
+      json = null;
+    }
+    return { status: resp.status, text, json };
+  };
+
+  try {
+    // 1. Seed JSESSIONID cookie from login page
+    await portalFetch('/', { method: 'GET' });
+
+    // 2. Authenticate via ShineServer v3 `/login` endpoint (plain password first, MD5 fallback)
+    const loginAttempt = async (pwd: string) =>
+      portalFetch('/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams({
+          account: username,
+          password: pwd,
+          validateCode: '',
+        }).toString(),
+      });
+
+    let authResp = await loginAttempt(password);
+    let authObj =
+      authResp.json && !Array.isArray(authResp.json)
+        ? authResp.json
+        : ({} as Record<string, unknown>);
+
+    if (safeNumber(authObj.result, 0) !== 1) {
+      // Classic Growatt/ShineServer MD5 password hashing (leading zero bytes replaced with 'c')
+      const md5Hex = crypto
+        .createHash('md5')
+        .update(password, 'utf8')
+        .digest('hex')
+        .replace(/(..)/g, (pair) => (pair.startsWith('0') ? `c${pair[1]}` : pair));
+      const md5Resp = await loginAttempt(md5Hex);
+      const md5Obj =
+        md5Resp.json && !Array.isArray(md5Resp.json)
+          ? md5Resp.json
+          : ({} as Record<string, unknown>);
+      if (safeNumber(md5Obj.result, 0) === 1) {
+        authResp = md5Resp;
+        authObj = md5Obj;
+      }
+    }
+
+    if (safeNumber(authObj.result, 0) !== 1) {
+      const rawMsg = safeString(
+        authObj.msg || authObj.message,
+        'Usuário ou senha incorretos'
+      );
+      return {
+        brand,
+        configured: true,
+        ok: false,
+        plants: [],
+        syncedAt,
+        message: `${portalLabel} recusou o login: ${rawMsg}. Confira seu Usuário e Senha em Editar credencial.`,
+      };
+    }
+
+    // 3. Query plant list (ShineServer v3 endpoints)
+    const rawPlants: Record<string, unknown>[] = [];
+    const listEndpoints: Array<{ path: string; body: Record<string, string> }> = [
+      {
+        path: '/panel/getPlantList',
+        body: { currPage: '1', plantType: '-1', orderType: '0' },
+      },
+      {
+        path: '/plant/getPlantList',
+        body: { currPage: '1', plantType: '-1', orderType: '0' },
+      },
+      {
+        path: '/index/getPlantListTitle',
+        body: {},
+      },
+    ];
+
+    for (const ep of listEndpoints) {
+      const listResp = await portalFetch(ep.path, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: new URLSearchParams(ep.body).toString(),
+      });
+
+      if (Array.isArray(listResp.json)) {
+        for (const row of listResp.json) {
+          if (row && typeof row === 'object') {
+            rawPlants.push(row as Record<string, unknown>);
+          }
+        }
+      } else if (listResp.json && typeof listResp.json === 'object') {
+        const extracted = extractSolarmanArray(listResp.json);
+        if (extracted.length > 0) {
+          rawPlants.push(...extracted);
+        }
+      }
+      if (rawPlants.length > 0) break;
+    }
+
+    // Enrich title-only plants with `/panel/getPlantData` when metrics are missing
+    const enriched: Record<string, unknown>[] = [];
+    for (const row of rawPlants.slice(0, 60)) {
+      const pid = safeString(row.id || row.plantId || row.plant_id);
+      const hasMetrics =
+        row.eToday !== undefined ||
+        row.nominalPower !== undefined ||
+        row.eTotal !== undefined;
+      if (pid && !hasMetrics) {
+        try {
+          const detail = await portalFetch(
+            `/panel/getPlantData?plantId=${encodeURIComponent(pid)}`,
+            {
+              method: 'POST',
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            }
+          );
+          if (detail.json && !Array.isArray(detail.json)) {
+            const obj = (detail.json.obj ?? detail.json) as Record<string, unknown>;
+            enriched.push({ ...row, ...obj });
+            continue;
+          }
+        } catch {
+          // keep base row
+        }
+      }
+      enriched.push(row);
+    }
+
+    const plants = enriched.map((row, idx) =>
+      normalizeShineServerPlant(row, brand, portalLabel, idx, syncedAt)
+    );
+
+    const finalResult: ConnectorSyncResult = {
+      brand,
+      configured: true,
+      ok: true,
+      plants,
+      syncedAt,
+      message:
+        plants.length > 0
+          ? `${plants.length} usina(s) sincronizada(s) via login direto ${portalLabel}.`
+          : `Login direto ${portalLabel} autenticado, mas nenhuma usina foi encontrada nesta conta.`,
+    };
+
+    if (brand === 'intelbras' && plants.length > 0) {
+      intelbrasCache = {
+        expiresAt: Date.now() + SHINESERVER_WEB_CACHE_TTL_MS,
+        result: finalResult,
+      };
+    } else if (brand === 'growatt' && plants.length > 0) {
+      growattCache = {
+        expiresAt: Date.now() + GROWATT_CACHE_TTL_MS,
+        result: finalResult,
+      };
+    }
+
+    return finalResult;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Falha de rede';
+    return {
+      brand,
+      configured: true,
+      ok: false,
+      plants: [],
+      syncedAt,
+      message: `Não foi possível conectar ao portal ${portalLabel} (${detail}).`,
+    };
+  }
+}
+
+async function syncIntelbras(): Promise<ConnectorSyncResult> {
+  const syncedAt = new Date().toISOString();
+  const resolved = await getResolvedPortalLogin('intelbras');
+  if (!resolved?.username || !resolved?.password) {
+    return {
+      brand: 'intelbras',
+      configured: false,
+      ok: false,
+      plants: [],
+      syncedAt,
+      message:
+        'Informe seu Usuário e Senha do portal Intelbras Solar em Monitoramento → Integrações.',
+    };
+  }
+
+  if (intelbrasCache && Date.now() < intelbrasCache.expiresAt) {
+    return intelbrasCache.result;
+  }
+
+  return syncShineServerWebPortal({
+    brand: 'intelbras',
+    baseUrl: INTELBRAS_WEB_URL,
+    portalLabel: 'Intelbras Solar',
+    username: resolved.username,
+    password: resolved.password,
+    syncedAt,
+  });
+}
+
+export function clearBrandCaches(brand: ServerSolarBrand): void {
+  switch (brand) {
+    case 'growatt':
+      growattCache = null;
+      break;
+    case 'foxess':
+      foxEssCache = null;
+      break;
+    case 'deye':
+      solarmanCache = null;
+      solarmanWebSessionCache = null;
+      break;
+    case 'apsystems':
+      apSystemsWebSessionCache = null;
+      apSystemsWebCache = null;
+      apSystemsDailyCache = null;
+      apSystemsInFlight = null;
+      break;
+    case 'goodwe':
+      goodWeCache = null;
+      goodWeSessionCache = null;
+      break;
+    case 'intelbras':
+      intelbrasCache = null;
+      break;
+  }
+}
+
 export async function syncBrandFromServer(
-  brand: ServerSolarBrand
+  brand: ServerSolarBrand,
+  options?: { force?: boolean }
 ): Promise<ConnectorSyncResult> {
   switch (brand) {
     case 'growatt':
@@ -1992,8 +4156,10 @@ export async function syncBrandFromServer(
     case 'deye':
       return syncDeye();
     case 'apsystems':
-      return syncApSystems();
+      return syncApSystems(options);
     case 'goodwe':
       return syncGoodWe();
+    case 'intelbras':
+      return syncIntelbras();
   }
 }

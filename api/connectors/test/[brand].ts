@@ -35,7 +35,7 @@ export default async function handler(
       res.status(400).json({
         ok: false,
         error:
-          'Fabricante inválido. Use growatt, foxess, deye, apsystems ou goodwe.',
+          'Fabricante inválido. Use growatt, foxess, deye, apsystems, intelbras ou goodwe.',
       });
       return;
     }
