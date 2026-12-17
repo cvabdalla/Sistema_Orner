@@ -8,6 +8,7 @@ import {
   fetchPlantArchitecture,
   fetchPlantHistory,
 } from './plantDetails.ts';
+import { extractUtilityBillFromFile } from './billExtractor.ts';
 import {
   ALLOWED_BRANDS,
   ISO_DATE_REGEX,
@@ -218,6 +219,34 @@ export function registerMonitoringRoutes(app: Express): void {
         res.status(500).json({
           ok: false,
           message: 'Erro interno ao consultar a arquitetura da usina.',
+        });
+      }
+    },
+  );
+
+  // 6. Extract solar utility bill PDF/image data for Economy Report
+  app.post(
+    '/api/monitoramento/extract-bill',
+    connectorRateLimit,
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body ?? {}) as {
+          fileName?: string;
+          mimeType?: string;
+          base64Data?: string;
+        };
+        const result = await extractUtilityBillFromFile(body);
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(result.statusCode).json(
+          result.ok
+            ? { ok: true, bill: result.bill }
+            : { ok: false, error: result.error },
+        );
+      } catch (err) {
+        console.error('[monitoramento/extract-bill]', err);
+        res.status(500).json({
+          ok: false,
+          error: 'Erro interno ao processar a conta de energia.',
         });
       }
     },

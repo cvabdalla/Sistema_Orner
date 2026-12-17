@@ -26,6 +26,7 @@ import CadastroInstaladorPage from './pages/CadastroInstaladorPage';
 import CatalogoSolarPage from './pages/CatalogoSolarPage';
 import ClientesPage from './pages/ClientesPage';
 import MonitoramentoPage from './pages/MonitoramentoPage';
+import RelatorioEconomiaPage from './pages/RelatorioEconomiaPage';
 import { LockClosedIcon, ExclamationTriangleIcon } from './assets/icons';
 import type { Page, SavedOrcamento, ExpenseReport, User, UserProfile } from './types';
 import { dataService } from './services/dataService';
@@ -430,6 +431,9 @@ const App: React.FC = () => {
               userPermissions.includes('NOVO_ORCAMENTO')
           );
       }
+      if (page === 'MONITORAMENTO_RELATORIO' && userPermissions.includes('MONITORAMENTO')) {
+          return true;
+      }
       return userPermissions.includes(page);
   };
 
@@ -496,7 +500,8 @@ const App: React.FC = () => {
       case 'CADASTRO_INSTALADOR': return <CadastroInstaladorPage currentUser={currentUser} />;
       case 'CATALOGO_SOLAR': return <CatalogoSolarPage currentUser={currentUser} setCurrentPage={handleSetCurrentPage} />;
       case 'MONITORAMENTO': return <MonitoramentoPage />;
-      default: return <DashboardPage />;
+      case 'MONITORAMENTO_RELATORIO': return <RelatorioEconomiaPage companyLogo={companyLogo} />;
+      default: return <DashboardPage setCurrentPage={handleSetCurrentPage} userPermissions={userPermissions} />;
     }
   };
 

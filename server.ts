@@ -2509,6 +2509,7 @@ async function startServer() {
   app.use('/api/solar-bill/analyze', express.json({ limit: '20mb' }));
   app.use('/api/solar-module/analyze-datasheet', express.json({ limit: '20mb' }));
   app.use('/api/solar-equipment/analyze-datasheet', express.json({ limit: '20mb' }));
+  app.use('/api/monitoramento/extract-bill', express.json({ limit: '20mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   app.post('/api/solar-catalog/sync', handleCatalogSync);
