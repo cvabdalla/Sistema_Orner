@@ -19,7 +19,7 @@ import {
 import {
   formatInt,
   formatNumber,
-  formatRelativeTime,
+  formatShortDateTime,
 } from '../utils/formatters';
 import { BrandLogo } from './BrandLogo';
 import { BrandLabel, StatusIndicator } from './StatusIndicator';
@@ -155,7 +155,7 @@ export function SystemsByBrandView({
                 >
                   <BrandLogo brand={brand} size="xs" />
                   <span>{BRAND_CATALOG[brand].name}</span>
-                  <span className="font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                  <span className="tabular-nums text-slate-400 dark:text-slate-500">
                     ({count})
                   </span>
                 </button>
@@ -321,7 +321,7 @@ export function SystemsByBrandView({
                       {isLive ? 'Tempo real (API)' : 'Prévia'}
                     </span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1.5 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1.5 text-xs tabular-nums text-slate-600 dark:text-slate-400">
                     <span>
                       {allBrandPlants.length}{' '}
                       {allBrandPlants.length === 1 ? 'cliente' : 'clientes'}
@@ -386,7 +386,7 @@ export function SystemsByBrandView({
                             <p className="text-slate-800 dark:text-slate-200 font-medium">
                               {plant.inverterModel}
                             </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
                               SN: {plant.serialNumber}
                             </p>
                           </td>
@@ -398,7 +398,7 @@ export function SystemsByBrandView({
                               </p>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
                             <span className="font-semibold text-slate-900 dark:text-slate-100">
                               {formatNumber(plant.currentPowerKw, 1)} kW
                             </span>
@@ -406,10 +406,10 @@ export function SystemsByBrandView({
                               de {formatNumber(plant.installedKwp, 1)} kWp
                             </span>
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          <td className="py-3 px-4 text-right tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
                             {formatNumber(plant.todayEnergyKwh, 1)}
                           </td>
-                          <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                          <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
                             <span
                               className={
                                 plant.performanceRatio >= 85
@@ -422,8 +422,8 @@ export function SystemsByBrandView({
                               {plant.performanceRatio}%
                             </span>
                           </td>
-                          <td className="py-3 px-6 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                            {formatRelativeTime(plant.lastSyncAt)}
+                          <td className="py-3 px-6 text-right tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {formatShortDateTime(plant.lastSyncAt)}
                           </td>
                         </tr>
                       ))}

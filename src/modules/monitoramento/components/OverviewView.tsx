@@ -8,7 +8,7 @@ import {
 import {
   formatInt,
   formatNumber,
-  formatRelativeTime,
+  formatShortDateTime,
 } from '../utils/formatters';
 import { BrandLogo } from './BrandLogo';
 import { ConsolidatedCharts } from './ConsolidatedCharts';
@@ -72,10 +72,10 @@ export function OverviewView({
             Usinas Online Agora
           </p>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+            <span className="text-2xl font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
               {onlineCount}/{plants.length}
             </span>
-            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            <span className="text-xs tabular-nums text-slate-500 dark:text-slate-400">
               ({availabilityPct}%)
             </span>
           </div>
@@ -92,7 +92,7 @@ export function OverviewView({
             </p>
             <div className="mt-2 flex items-baseline gap-3">
               <span
-                className={`text-2xl font-bold font-mono tabular-nums ${
+                className={`text-2xl font-bold tabular-nums ${
                   offlineCount > 0
                     ? 'text-red-700 dark:text-red-400'
                     : warningCount > 0
@@ -102,7 +102,7 @@ export function OverviewView({
               >
                 {offlineCount + warningCount}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 {offlineCount} offline · {warningCount} alerta
               </span>
             </div>
@@ -122,14 +122,14 @@ export function OverviewView({
             Potência Instantânea Total
           </p>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            <span className="text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
               {formatNumber(totalCurrentKw, 1)}
             </span>
-            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            <span className="text-xs text-slate-500 dark:text-slate-400">
               kW
             </span>
           </div>
-          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             Base monitorada: {formatNumber(totalInstalledKwp, 1)} kWp
           </p>
         </div>
@@ -139,14 +139,14 @@ export function OverviewView({
             Geração Consolidada Hoje
           </p>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            <span className="text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100">
               {formatInt(totalTodayKwh)}
             </span>
-            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            <span className="text-xs text-slate-500 dark:text-slate-400">
               kWh
             </span>
           </div>
-          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+          <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {todayPerfPct}% do esperado ({formatInt(totalExpectedTodayKwh)} kWh)
           </p>
         </div>
@@ -216,7 +216,7 @@ export function OverviewView({
                       <StatusIndicator status={plant.status} />
                     </td>
                     <td className="py-3 px-4 max-w-md">
-                      <span className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                         {plant.faultCode ?? 'VERIFICAR'}
                       </span>
                       <span className="text-slate-300 dark:text-slate-700 mx-1.5">
@@ -226,12 +226,12 @@ export function OverviewView({
                         {plant.faultMessage ?? 'Anomalia reportada pelo inversor'}
                       </span>
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                    <td className="py-3 px-4 text-right tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {formatNumber(plant.currentPowerKw, 1)} /{' '}
                       {formatNumber(plant.installedKwp, 1)} kWp
                     </td>
-                    <td className="py-3 px-6 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {formatRelativeTime(plant.lastSyncAt)}
+                    <td className="py-3 px-6 text-right tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {formatShortDateTime(plant.lastSyncAt)}
                     </td>
                   </tr>
                 ))}
@@ -303,7 +303,7 @@ export function OverviewView({
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Potência Atual
                     </p>
-                    <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                    <p className="text-base font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                       {formatNumber(bKw, 1)} kW
                     </p>
                   </div>
@@ -311,13 +311,13 @@ export function OverviewView({
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Geração Hoje
                     </p>
-                    <p className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
+                    <p className="text-base font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-0.5">
                       {formatInt(bKwh)} kWh
                     </p>
                   </div>
                 </div>
 
-                <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs font-mono tabular-nums">
+                <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs tabular-nums">
                   <span className="text-emerald-700 dark:text-emerald-400">
                     {bOnline} online
                   </span>

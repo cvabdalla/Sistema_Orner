@@ -678,7 +678,7 @@ export function ApiConnectorsView({
                 aria-hidden="true"
               />
               <span>
-                <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                <strong className="tabular-nums text-slate-900 dark:text-slate-100">
                   {configuredCount}
                 </strong>{' '}
                 integrações ativas no servidor
@@ -686,7 +686,7 @@ export function ApiConnectorsView({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              <strong className="tabular-nums text-slate-900 dark:text-slate-100">
                 {plants.length}
               </strong>{' '}
               usinas monitoradas
@@ -772,7 +772,7 @@ export function ApiConnectorsView({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-3 text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  <div className="flex items-center gap-3 text-slate-500 dark:text-slate-400 tabular-nums">
                     <span>{displayPct}%</span>
                     <span>·</span>
                     <span>Tempo: {formatElapsed(earliestStart, latestEnd)}</span>
@@ -829,7 +829,7 @@ export function ApiConnectorsView({
                         </span>
                       </span>
                       <span
-                        className={`truncate text-right font-mono tabular-nums text-[11px] ${
+                        className={`truncate text-right tabular-nums text-[11px] ${
                           item.phase === 'running'
                             ? 'text-orange-600 dark:text-orange-400'
                             : item.phase === 'done'
@@ -1076,7 +1076,7 @@ export function ApiConnectorsView({
                                 style={{ width: `${cardProgressPct}%` }}
                               />
                             </div>
-                            <p className="text-[10px] font-mono tabular-nums text-orange-600 dark:text-orange-400 truncate">
+                            <p className="text-[10px] tabular-nums text-orange-600 dark:text-orange-400 truncate">
                               Atualizando... {formatElapsed(progressItem.startedAt)}
                             </p>
                           </div>
@@ -1089,7 +1089,7 @@ export function ApiConnectorsView({
                               <span>Integrado</span>
                             </p>
                             <p
-                              className={`text-[11px] truncate mt-0.5 font-mono tabular-nums ${
+                              className={`text-[11px] truncate mt-0.5 tabular-nums ${
                                 st.hasError
                                   ? 'text-red-600 dark:text-red-400'
                                   : 'text-slate-500 dark:text-slate-400'
@@ -1363,7 +1363,7 @@ export function ApiConnectorsView({
 
                       <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
                         Usinas vinculadas:{' '}
-                        <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                        <strong className="tabular-nums text-slate-900 dark:text-slate-100">
                           {activePortalState.plantCount}
                         </strong>
                       </p>
@@ -1389,7 +1389,7 @@ export function ApiConnectorsView({
                               )}
                             </span>
                           </span>
-                          <span className="font-mono tabular-nums">
+                          <span className="tabular-nums">
                             {formatElapsed(
                               brandSyncProgress[selectedPortal.liveBrand]!
                                 .startedAt
@@ -1547,14 +1547,14 @@ export function ApiConnectorsView({
                               return (
                                 <div
                                   key={envVar}
-                                  className="flex items-center justify-between gap-2 text-xs font-mono"
+                                  className="flex items-center justify-between gap-2 text-xs"
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
                                     <span className="text-slate-900 dark:text-slate-100 font-semibold">
                                       {envVar}
                                     </span>
                                     <span
-                                      className={`text-[11px] font-sans ${
+                                      className={`text-[11px] ${
                                         isMissing
                                           ? 'text-amber-600 dark:text-amber-400'
                                           : 'text-emerald-600 dark:text-emerald-400'
@@ -1566,7 +1566,7 @@ export function ApiConnectorsView({
                                   <button
                                     type="button"
                                     onClick={() => copyEnvName(envVar)}
-                                    className="inline-flex items-center gap-1 text-[11px] font-sans font-medium text-orange-600 dark:text-orange-400 hover:underline cursor-pointer"
+                                    className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-600 dark:text-orange-400 hover:underline cursor-pointer"
                                   >
                                     {copiedVar === envVar ? (
                                       <>
@@ -1588,7 +1588,7 @@ export function ApiConnectorsView({
                           {(activePortalState.connector.optionalEnvVars ?? [])
                             .length > 0 && (
                             <div className="pt-2 mt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
-                              <p className="text-[11px] font-sans text-slate-500 dark:text-slate-400">
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
                                 Alternativas / opcionais:
                               </p>
                               <div className="flex flex-wrap gap-x-4 gap-y-1">
@@ -1600,7 +1600,7 @@ export function ApiConnectorsView({
                                     key={v}
                                     type="button"
                                     onClick={() => copyEnvName(v)}
-                                    className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-600 dark:text-slate-400 hover:text-orange-600 dark:hover:text-orange-400 cursor-pointer"
+                                    className="inline-flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-400 hover:text-orange-600 dark:hover:text-orange-400 cursor-pointer"
                                   >
                                     <span>{v}</span>
                                     {copiedVar === v ? (
@@ -1618,7 +1618,7 @@ export function ApiConnectorsView({
                         <ol className="space-y-2 text-xs text-slate-700 dark:text-slate-300">
                           {activeGuide.steps.map((step, idx) => (
                             <li key={idx} className="flex items-start gap-2.5">
-                              <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 shrink-0 w-5">
+                              <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100 shrink-0 w-5">
                                 0{idx + 1}.
                               </span>
                               <span className="leading-relaxed">{step}</span>

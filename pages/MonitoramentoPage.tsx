@@ -360,7 +360,7 @@ const MonitoramentoPage: React.FC<MonitoramentoPageProps> = ({
                   <span>{item.label}</span>
                   {typeof item.count === 'number' && (
                     <span
-                      className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded-md ${
+                      className={`tabular-nums text-[11px] px-1.5 py-0.5 rounded-md ${
                         item.id === 'alerts' && item.count > 0 && !isActive
                           ? 'bg-red-100 dark:bg-red-950/60 text-red-700 dark:text-red-300 font-semibold'
                           : isActive
@@ -398,7 +398,7 @@ const MonitoramentoPage: React.FC<MonitoramentoPageProps> = ({
                 >
                   <BrandLogo brand={brand} size="xs" />
                   <span>{meta.name}</span>
-                  <span className="font-mono tabular-nums text-[11px] text-slate-400 dark:text-slate-500">
+                  <span className="tabular-nums text-[11px] text-slate-400 dark:text-slate-500">
                     {offline > 0 ? (
                       <span className="text-red-600 dark:text-red-400 font-semibold">
                         {offline} off ·{' '}

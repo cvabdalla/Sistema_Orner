@@ -46,7 +46,7 @@ function ChartTooltip({ active, payload, label, unit }: CustomTooltipProps) {
 
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3.5 py-2.5 shadow-sm text-xs">
-      <p className="font-semibold text-slate-900 dark:text-slate-100 mb-1.5 font-mono tabular-nums">
+      <p className="font-semibold text-slate-900 dark:text-slate-100 mb-1.5 tabular-nums">
         {label}
       </p>
       <div className="space-y-1">
@@ -66,7 +66,7 @@ function ChartTooltip({ active, payload, label, unit }: CustomTooltipProps) {
               )}
               {entry.name}
             </span>
-            <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
               {formatNumber(entry.value, unit === 'kW' ? 1 : 0)} {unit}
             </span>
           </div>
@@ -463,7 +463,7 @@ export function ConsolidatedCharts({
                         · {item.count} {item.count === 1 ? 'usina' : 'usinas'}
                       </span>
                     </span>
-                    <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                    <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
                       {formatInt(item.todayKwh)} kWh
                     </span>
                   </div>
@@ -478,7 +478,7 @@ export function ConsolidatedCharts({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                  <div className="flex items-center justify-between mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                     <span>
                       Agora: {formatNumber(item.currentKw, 1)} kW /{' '}
                       {formatNumber(item.kwp, 1)} kWp
@@ -492,7 +492,7 @@ export function ConsolidatedCharts({
 
           <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span>Capacidade total instalada</span>
-            <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+            <span className="tabular-nums font-semibold text-slate-900 dark:text-slate-100">
               {formatNumber(
                 plants.reduce((s, p) => s + p.installedKwp, 0),
                 1

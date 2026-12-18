@@ -26,11 +26,25 @@ export function formatRelativeTime(isoDate: string): string {
 }
 
 export function formatShortDateTime(isoDate: string): string {
+  if (!isoDate) return '-';
   const date = new Date(isoDate);
-  return new Intl.DateTimeFormat('pt-BR', {
+  if (Number.isNaN(date.getTime())) return '-';
+  const parts = new Intl.DateTimeFormat('pt-BR', {
     day: '2-digit',
     month: '2-digit',
+    year: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
-  }).format(date);
+    hour12: false,
+    timeZone: 'America/Sao_Paulo',
+  }).formatToParts(date);
+  const pick = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? '';
+  const day = pick('day');
+  const month = pick('month');
+  const year = pick('year');
+  const rawHour = pick('hour');
+  const hour = rawHour === '24' ? '00' : rawHour;
+  const minute = pick('minute');
+  return `${day}/${month}/${year} ${hour}:${minute}`;
 }

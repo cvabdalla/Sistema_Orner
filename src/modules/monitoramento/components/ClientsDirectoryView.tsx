@@ -10,7 +10,7 @@ import {
 import {
   formatInt,
   formatNumber,
-  formatRelativeTime,
+  formatShortDateTime,
 } from '../utils/formatters';
 import { BrandLabel, StatusIndicator } from './StatusIndicator';
 
@@ -158,16 +158,16 @@ export function ClientsDirectoryView({
         <div className="px-6 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>
             Exibindo{' '}
-            <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            <strong className="tabular-nums text-slate-900 dark:text-slate-100">
               {filtered.length}
             </strong>{' '}
             de{' '}
-            <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            <strong className="tabular-nums text-slate-900 dark:text-slate-100">
               {plants.length}
             </strong>{' '}
             usinas consultadas
           </span>
-          <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-4 tabular-nums">
             <span>Total filtro: {formatNumber(totals.kwp, 1)} kWp</span>
             <span>Agora: {formatNumber(totals.kw, 1)} kW</span>
             <span>Hoje: {formatInt(totals.todayKwh)} kWh</span>
@@ -265,16 +265,16 @@ export function ClientsDirectoryView({
                     <td className="py-3 px-4">
                       <StatusIndicator status={plant.status} />
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                    <td className="py-3 px-4 text-right tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
                       {formatNumber(plant.installedKwp, 1)}
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                    <td className="py-3 px-4 text-right tabular-nums font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {formatNumber(plant.currentPowerKw, 1)}
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                    <td className="py-3 px-4 text-right tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {formatNumber(plant.todayEnergyKwh, 1)}
                     </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums whitespace-nowrap">
+                    <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
                       <span
                         className={
                           plant.performanceRatio >= 85
@@ -287,8 +287,8 @@ export function ClientsDirectoryView({
                         {plant.performanceRatio}%
                       </span>
                     </td>
-                    <td className="py-3 px-6 text-right font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                      {formatRelativeTime(plant.lastSyncAt)}
+                    <td className="py-3 px-6 text-right tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                      {formatShortDateTime(plant.lastSyncAt)}
                     </td>
                   </tr>
                 ))}

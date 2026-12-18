@@ -7,7 +7,6 @@ import {
 } from '../types/solar';
 import {
   formatNumber,
-  formatRelativeTime,
   formatShortDateTime,
 } from '../utils/formatters';
 import { BrandLabel, StatusIndicator } from './StatusIndicator';
@@ -59,7 +58,7 @@ export function AlertsView({ plants, onSelectPlant }: AlertsViewProps) {
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Sistemas Offline (Parados)
           </p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-red-700 dark:text-red-400 mt-1">
+          <p className="text-2xl font-bold tabular-nums text-red-700 dark:text-red-400 mt-1">
             {offlineCount}
           </p>
         </div>
@@ -67,7 +66,7 @@ export function AlertsView({ plants, onSelectPlant }: AlertsViewProps) {
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Sistemas em Alerta (Baixa Geração)
           </p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-1">
+          <p className="text-2xl font-bold tabular-nums text-amber-700 dark:text-amber-400 mt-1">
             {warningCount}
           </p>
         </div>
@@ -75,7 +74,7 @@ export function AlertsView({ plants, onSelectPlant }: AlertsViewProps) {
           <p className="text-xs text-slate-500 dark:text-slate-400">
             Potência Total Impactada
           </p>
-          <p className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1">
+          <p className="text-2xl font-bold tabular-nums text-slate-900 dark:text-slate-100 mt-1">
             {formatNumber(affectedKwp, 1)}{' '}
             <span className="text-xs font-normal text-slate-500">kWp</span>
           </p>
@@ -166,7 +165,7 @@ export function AlertsView({ plants, onSelectPlant }: AlertsViewProps) {
                       <StatusIndicator status={plant.status} />
                     </td>
                     <td className="py-3.5 px-4 max-w-md">
-                      <span className="font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                      <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
                         {plant.faultCode ?? 'VERIFICAR'}
                       </span>
                       <span className="text-slate-300 dark:text-slate-700 mx-1.5">
@@ -176,17 +175,12 @@ export function AlertsView({ plants, onSelectPlant }: AlertsViewProps) {
                         {plant.faultMessage ?? 'Falha reportada pelo inversor'}
                       </span>
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
+                    <td className="py-3.5 px-4 text-right tabular-nums whitespace-nowrap text-slate-900 dark:text-slate-100">
                       {formatNumber(plant.currentPowerKw, 1)} /{' '}
                       {formatNumber(plant.installedKwp, 1)} kWp
                     </td>
-                    <td className="py-3.5 px-6 text-right font-mono tabular-nums whitespace-nowrap">
-                      <span className="text-slate-800 dark:text-slate-200">
-                        {formatRelativeTime(plant.lastSyncAt)}
-                      </span>
-                      <span className="block text-[11px] text-slate-400">
-                        {formatShortDateTime(plant.lastSyncAt)}
-                      </span>
+                    <td className="py-3.5 px-6 text-right tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      {formatShortDateTime(plant.lastSyncAt)}
                     </td>
                   </tr>
                 ))}

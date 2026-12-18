@@ -32,7 +32,6 @@ import { BRAND_CATALOG, SolarPlant } from '../types/solar';
 import {
   formatInt,
   formatNumber,
-  formatRelativeTime,
   formatShortDateTime,
 } from '../utils/formatters';
 import { BrandLogo } from './BrandLogo';
@@ -363,7 +362,7 @@ export function PlantDetailDrawer({
         subtext: `${formatNumber(displayTotalMwh, 2)} MWh acum.`,
       },
     ];
-    prSummaryText = `PR hoje: ${todayPr}% · ${formatRelativeTime(plant.lastSyncAt)}`;
+    prSummaryText = `PR hoje: ${todayPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else if (period === 'day') {
     const dayPr = hasExpectedDaily
       ? Math.min(125, Math.round((periodTotalKwh / plant.expectedTodayKwh) * 100))
@@ -389,7 +388,7 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? `Consultando ${shortBrDate}...`
-      : `PR em ${shortBrDate}: ${dayPr}% · ${formatRelativeTime(plant.lastSyncAt)}`;
+      : `PR em ${shortBrDate}: ${dayPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else if (period === 'week') {
     const avgPerDay = periodTotalKwh / Math.max(1, chartPoints.length || 7);
     const weekPr = hasExpectedDaily
@@ -416,7 +415,7 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? 'Consultando semana...'
-      : `PR médio (7d): ${weekPr}% · ${formatRelativeTime(plant.lastSyncAt)}`;
+      : `PR médio (7d): ${weekPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else if (period === 'month') {
     const elapsedDays = isSameMonthSelected
       ? Math.max(1, Number(todayIso.slice(8, 10)))
@@ -448,7 +447,7 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? `Consultando ${monthAbbrYear}...`
-      : `PR em ${monthAbbrYear}: ${monthPr}% · ${formatRelativeTime(plant.lastSyncAt)}`;
+      : `PR em ${monthAbbrYear}: ${monthPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else {
     const activeMonths = chartPoints.filter((p) => p.value > 0).length || 1;
     const avgPerMonth = periodTotalKwh / activeMonths;
@@ -481,7 +480,7 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? `Consultando ${refY}...`
-      : `Média: ${formatInt(Math.round(avgPerMonth))} kWh/mês · ${formatRelativeTime(plant.lastSyncAt)}`;
+      : `Média: ${formatInt(Math.round(avgPerMonth))} kWh/mês · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   }
 
   return (
