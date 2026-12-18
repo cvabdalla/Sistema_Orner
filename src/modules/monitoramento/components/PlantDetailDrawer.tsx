@@ -34,6 +34,13 @@ import {
   formatNumber,
   formatShortDateTime,
 } from '../utils/formatters';
+import {
+  computePerformanceRatioPct,
+  getBrazilSolarDayFraction,
+  getExpectedDailyKwh,
+  getExpectedTodaySoFarKwh,
+  resolveTodayReferenceDate,
+} from '../utils/solarPerformance';
 import { BrandLogo } from './BrandLogo';
 import { SolarPanelModule } from './SolarPanelModule';
 import { BrandLabel, StatusIndicator } from './StatusIndicator';
@@ -330,7 +337,15 @@ export function PlantDetailDrawer({
 
   // Dynamic KPI cards that match the active date & period filter
   const isHistoricalLoading = historyLoading && !(period === 'day' && isTodaySelected);
-  const hasExpectedDaily = plant.expectedTodayKwh > 0.1;
+  const expectedForSelectedMonthDay =
+    getExpectedDailyKwh(plant.installedKwp, refDate) || plant.expectedTodayKwh;
+  const hasExpectedDaily = expectedForSelectedMonthDay > 0.1;
+  const todayRefDate = resolveTodayReferenceDate(plant.lastSyncAt);
+  const todaySolarFraction = getBrazilSolarDayFraction(todayRefDate);
+  const expectedTodaySoFar = getExpectedTodaySoFarKwh(
+    expectedForSelectedMonthDay,
+    todayRefDate
+  );
 
   interface KpiCardSpec {
     label: string;
@@ -342,9 +357,13 @@ export function PlantDetailDrawer({
   let prSummaryText: string;
 
   if (period === 'day' && isTodaySelected) {
-    const todayPr = hasExpectedDaily
-      ? Math.min(125, Math.round((displayTodayKwh / plant.expectedTodayKwh) * 100))
-      : plant.performanceRatio;
+    const todayPr =
+      plant.status === 'offline'
+        ? 0
+        : expectedTodaySoFar > 0.2
+          ? computePerformanceRatioPct(displayTodayKwh, expectedTodaySoFar)
+          : plant.performanceRatio;
+    const isDayComplete = todaySolarFraction >= 0.99;
     kpiCards = [
       {
         label: 'Potência Agora',
@@ -354,7 +373,9 @@ export function PlantDetailDrawer({
       {
         label: 'Geração Hoje',
         value: `${formatNumber(displayTodayKwh, 1)} kWh`,
-        subtext: `Esperado: ${formatNumber(plant.expectedTodayKwh, 1)} kWh`,
+        subtext: isDayComplete
+          ? `Esperado no dia: ${formatNumber(expectedForSelectedMonthDay, 1)} kWh`
+          : `Esperado até agora: ${formatNumber(expectedTodaySoFar, 1)} kWh (dia: ${formatNumber(expectedForSelectedMonthDay, 1)})`,
       },
       {
         label: 'Mês Atual / Total',
@@ -362,10 +383,13 @@ export function PlantDetailDrawer({
         subtext: `${formatNumber(displayTotalMwh, 2)} MWh acum.`,
       },
     ];
-    prSummaryText = `PR hoje: ${todayPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
+    prSummaryText =
+      todayPr >= 0
+        ? `Desempenho hoje: ${todayPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`
+        : `Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else if (period === 'day') {
     const dayPr = hasExpectedDaily
-      ? Math.min(125, Math.round((periodTotalKwh / plant.expectedTodayKwh) * 100))
+      ? computePerformanceRatioPct(periodTotalKwh, expectedForSelectedMonthDay)
       : plant.performanceRatio;
     kpiCards = [
       {
@@ -378,7 +402,7 @@ export function PlantDetailDrawer({
       {
         label: `Geração em ${shortBrDate}`,
         value: isHistoricalLoading ? '...' : `${formatNumber(periodTotalKwh, 1)} kWh`,
-        subtext: `Esperado: ${formatNumber(plant.expectedTodayKwh, 1)} kWh`,
+        subtext: `Esperado no dia: ${formatNumber(expectedForSelectedMonthDay, 1)} kWh`,
       },
       {
         label: 'Acumulado Total',
@@ -388,11 +412,15 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? `Consultando ${shortBrDate}...`
-      : `PR em ${shortBrDate}: ${dayPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
+      : `Desempenho em ${shortBrDate}: ${Math.max(0, dayPr)}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else if (period === 'week') {
-    const avgPerDay = periodTotalKwh / Math.max(1, chartPoints.length || 7);
+    const dayCount = Math.max(1, chartPoints.length || 7);
+    const effectiveDays = isTodaySelected
+      ? Math.max(1, dayCount - 1 + todaySolarFraction)
+      : dayCount;
+    const avgPerDay = periodTotalKwh / effectiveDays;
     const weekPr = hasExpectedDaily
-      ? Math.min(125, Math.round((avgPerDay / plant.expectedTodayKwh) * 100))
+      ? computePerformanceRatioPct(avgPerDay, expectedForSelectedMonthDay)
       : plant.performanceRatio;
     kpiCards = [
       {
@@ -415,14 +443,18 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? 'Consultando semana...'
-      : `PR médio (7d): ${weekPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
+      : `Desempenho médio (7d): ${Math.max(0, weekPr)}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else if (period === 'month') {
     const elapsedDays = isSameMonthSelected
-      ? Math.max(1, Number(todayIso.slice(8, 10)))
+      ? Math.max(
+          0.25,
+          Math.max(0, Number(todayIso.slice(8, 10)) - 1) + todaySolarFraction
+        )
       : Math.max(1, chartPoints.length || 30);
     const avgPerDay = periodTotalKwh / elapsedDays;
+    const expectedMonthSoFar = expectedForSelectedMonthDay * elapsedDays;
     const monthPr = hasExpectedDaily
-      ? Math.min(125, Math.round((avgPerDay / plant.expectedTodayKwh) * 100))
+      ? computePerformanceRatioPct(periodTotalKwh, expectedMonthSoFar)
       : plant.performanceRatio;
     kpiCards = [
       {
@@ -437,7 +469,7 @@ export function PlantDetailDrawer({
         value: isHistoricalLoading
           ? '...'
           : `${formatInt(Math.round(periodTotalKwh))} kWh`,
-        subtext: `Esperado: ~${formatInt(Math.round(plant.expectedTodayKwh * elapsedDays))} kWh`,
+        subtext: `Esperado: ~${formatInt(Math.round(expectedMonthSoFar))} kWh`,
       },
       {
         label: 'Acumulado Total',
@@ -447,7 +479,7 @@ export function PlantDetailDrawer({
     ];
     prSummaryText = isHistoricalLoading
       ? `Consultando ${monthAbbrYear}...`
-      : `PR em ${monthAbbrYear}: ${monthPr}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
+      : `Desempenho em ${monthAbbrYear}: ${Math.max(0, monthPr)}% · Leitura: ${formatShortDateTime(plant.lastSyncAt)}`;
   } else {
     const activeMonths = chartPoints.filter((p) => p.value > 0).length || 1;
     const avgPerMonth = periodTotalKwh / activeMonths;
@@ -665,7 +697,12 @@ export function PlantDetailDrawer({
                   </strong>
                 </span>
               </div>
-              <span className="text-[11px] tabular-nums">{prSummaryText}</span>
+              <span
+                className="text-[11px] tabular-nums cursor-help"
+                title="Taxa de desempenho (Performance Ratio): compara a geração do período com o esperado para a potência instalada (kWp)."
+              >
+                {prSummaryText}
+              </span>
             </div>
 
             {/* Chart Box */}

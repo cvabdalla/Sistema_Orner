@@ -1,5 +1,6 @@
 import { generateInitialPlants } from '../data/initialSolarData';
 import { SolarPlant } from '../types/solar';
+import { computePlantTodayPr } from '../utils/solarPerformance';
 
 export function getPreviewPlants(): SolarPlant[] {
   return generateInitialPlants();
@@ -20,10 +21,15 @@ export function refreshPreviewTelemetry(plants: SolarPlant[]): SolarPlant[] {
     );
     const incrementKwh = Number((nextPower * 0.08).toFixed(1));
     const nextToday = Number((plant.todayEnergyKwh + incrementKwh).toFixed(1));
-    const nextPr =
-      plant.expectedTodayKwh > 0
-        ? Math.min(99, Math.round((nextToday / plant.expectedTodayKwh) * 100))
-        : plant.performanceRatio;
+    const nextPr = computePlantTodayPr({
+      status: plant.status,
+      installedKwp: plant.installedKwp,
+      todayEnergyKwh: nextToday,
+      currentPowerKw: nextPower,
+      monthEnergyKwh: Math.round(plant.monthEnergyKwh + incrementKwh),
+      expectedFullDayKwh: plant.expectedTodayKwh,
+      lastSyncAt: nowIso,
+    });
 
     return {
       ...plant,
@@ -79,7 +85,7 @@ export function buildPlantsCsv(plants: SolarPlant[]): string {
       p.currentPowerKw,
       p.todayEnergyKwh,
       p.monthEnergyKwh,
-      p.performanceRatio,
+      p.performanceRatio >= 0 ? p.performanceRatio : '',
       p.status,
       p.faultCode ?? '',
       p.faultMessage ?? '',

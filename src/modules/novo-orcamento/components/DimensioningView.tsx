@@ -89,11 +89,31 @@ const SIZING_MODES: { id: SizingMode; label: string }[] = [
 
 const MAX_BILL_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 
+const ALLOWED_BILL_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+
+const IMAGE_COMPRESSION_THRESHOLD_BYTES = 1.8 * 1024 * 1024; // 1.8 MB
+
 function resolveBillMimeType(file: File): string {
-  if (file.type) {
-    return file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+  const rawType = (file.type || '').split(';')[0].trim().toLowerCase();
+  const normalizedType =
+    rawType === 'image/jpg' || rawType === 'image/pjpeg'
+      ? 'image/jpeg'
+      : rawType === 'image/x-png'
+        ? 'image/png'
+        : rawType === 'application/x-pdf' || rawType === 'application/acrobat'
+          ? 'application/pdf'
+          : rawType;
+
+  if (ALLOWED_BILL_MIME_TYPES.has(normalizedType)) {
+    return normalizedType;
   }
-  const lower = file.name.toLowerCase();
+
+  const lower = file.name.trim().toLowerCase();
   if (lower.endsWith('.pdf')) return 'application/pdf';
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.webp')) return 'image/webp';
@@ -115,6 +135,53 @@ function readFileAsDataUrl(file: File): Promise<string> {
       reject(new Error('Erro ao ler o arquivo da conta de energia.'));
     reader.readAsDataURL(file);
   });
+}
+
+async function prepareBillUploadData(
+  file: File,
+  mimeType: string,
+): Promise<{ dataUrl: string; uploadMimeType: string }> {
+  const originalDataUrl = await readFileAsDataUrl(file);
+  if (
+    !mimeType.startsWith('image/') ||
+    file.size <= IMAGE_COMPRESSION_THRESHOLD_BYTES
+  ) {
+    return { dataUrl: originalDataUrl, uploadMimeType: mimeType };
+  }
+
+  try {
+    const compressedDataUrl = await new Promise<string>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 2048;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(originalDataUrl);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        resolve(canvas.toDataURL('image/jpeg', 0.84));
+      };
+      img.onerror = () => reject(new Error('Falha ao otimizar imagem.'));
+      img.src = originalDataUrl;
+    });
+
+    if (compressedDataUrl.length < originalDataUrl.length) {
+      return { dataUrl: compressedDataUrl, uploadMimeType: 'image/jpeg' };
+    }
+  } catch {
+    // Segue com a imagem original caso o canvas não consiga comprimir
+  }
+
+  return { dataUrl: originalDataUrl, uploadMimeType: mimeType };
 }
 
 function formatCepMask(value: string): string {
@@ -724,9 +791,7 @@ export function DimensioningView({
 
     setBillImportError(null);
     const mimeType = resolveBillMimeType(file);
-    if (
-      !['application/pdf', 'image/jpeg', 'image/png', 'image/webp'].includes(mimeType)
-    ) {
+    if (!ALLOWED_BILL_MIME_TYPES.has(mimeType)) {
       setBillImportError(
         'Envie a conta de energia em formato PDF ou imagem (JPG, PNG ou WEBP).',
       );
@@ -742,7 +807,10 @@ export function DimensioningView({
 
     setBillImporting(true);
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      const { dataUrl, uploadMimeType } = await prepareBillUploadData(
+        file,
+        mimeType,
+      );
       const response = await fetch(billImportEndpoint, {
         method: 'POST',
         headers: {
@@ -751,7 +819,7 @@ export function DimensioningView({
         },
         body: JSON.stringify({
           fileName: file.name,
-          mimeType,
+          mimeType: uploadMimeType,
           base64Data: dataUrl,
         }),
       });
@@ -825,7 +893,7 @@ export function DimensioningView({
           })
         : undefined;
 
-      // Se a conta trouxe CEP válido (8 dígitos) mas faltou rua/bairro/cidade/UF, tenta completar via ViaCEP
+      // Se a conta trouxe CEP válido (8 dígitos) mas faltou rua/bairro/cidade/UF, tenta completar via ViaCEP com timeout curto
       const extractedCepDigits = (audit.clientCep ?? '').replace(/\D/g, '');
       let viaCepData: {
         logradouro?: string;
@@ -841,9 +909,12 @@ export function DimensioningView({
           !audit.clientCity ||
           !audit.clientUf)
       ) {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 4000);
         try {
           const cepResp = await fetch(
             `https://viacep.com.br/ws/${extractedCepDigits}/json/`,
+            { signal: controller.signal },
           );
           if (cepResp.ok) {
             const cepJson = (await cepResp.json()) as {
@@ -860,39 +931,60 @@ export function DimensioningView({
           }
         } catch {
           // Segue sem bloquear a importação
+        } finally {
+          window.clearTimeout(timeoutId);
         }
       }
 
       const isNewClientMode = clientMode === 'new';
       const billClientName = toTitleCaseWords(audit.clientName);
       const billClientEmail = (audit.clientEmail ?? '').trim().toLocaleLowerCase('pt-BR');
-      const resolvedClientCity =
-        toTitleCaseWords(audit.clientCity || viaCepData?.localidade) ||
-        (isNewClientMode ? '' : formState.client.city);
-      const resolvedClientUf = (
-        audit.clientUf ||
-        viaCepData?.uf ||
-        (isNewClientMode ? '' : formState.client.uf)
-      ).toUpperCase();
-      const resolvedClientCep =
-        extractedCepDigits.length === 8
-          ? formatCepMask(extractedCepDigits)
-          : audit.clientCep || (isNewClientMode ? '' : formState.client.cep);
-      const resolvedClientAddress =
-        toTitleCaseWords(audit.clientAddress || viaCepData?.logradouro) ||
-        (isNewClientMode ? '' : formState.client.address);
-      const resolvedClientNumber =
-        audit.clientAddressNumber || (isNewClientMode ? '' : formState.client.addressNumber);
-      const resolvedClientNeighborhood =
-        toTitleCaseWords(audit.clientNeighborhood || viaCepData?.bairro) ||
-        (isNewClientMode ? '' : formState.client.neighborhood || '');
-      const resolvedClientComplement =
-        toTitleCaseWords(audit.clientComplement || viaCepData?.complemento) ||
-        (isNewClientMode ? '' : formState.client.complement);
 
-      const nextClientSnapshot: QuoteFormState['client'] = isNewClientMode
-        ? {
-            ...formState.client,
+      const buildNextClientSnapshot = (
+        baseClient: QuoteFormState['client'],
+      ): QuoteFormState['client'] => {
+        const safeBase = {
+          name: baseClient.name ?? '',
+          document: baseClient.document ?? '',
+          phone: baseClient.phone ?? '',
+          email: baseClient.email ?? '',
+          cep: baseClient.cep ?? '',
+          address: baseClient.address ?? '',
+          addressNumber: baseClient.addressNumber ?? '',
+          neighborhood: baseClient.neighborhood ?? '',
+          complement: baseClient.complement ?? '',
+          city: baseClient.city ?? '',
+          uf: baseClient.uf ?? '',
+          consumerUnit: baseClient.consumerUnit ?? '',
+        };
+
+        const resolvedClientCity =
+          toTitleCaseWords(audit.clientCity || viaCepData?.localidade) ||
+          (isNewClientMode ? '' : safeBase.city);
+        const resolvedClientUf = (
+          audit.clientUf ||
+          viaCepData?.uf ||
+          (isNewClientMode ? '' : safeBase.uf)
+        ).toUpperCase();
+        const resolvedClientCep =
+          extractedCepDigits.length === 8
+            ? formatCepMask(extractedCepDigits)
+            : audit.clientCep || (isNewClientMode ? '' : safeBase.cep);
+        const resolvedClientAddress =
+          toTitleCaseWords(audit.clientAddress || viaCepData?.logradouro) ||
+          (isNewClientMode ? '' : safeBase.address);
+        const resolvedClientNumber =
+          audit.clientAddressNumber || (isNewClientMode ? '' : safeBase.addressNumber);
+        const resolvedClientNeighborhood =
+          toTitleCaseWords(audit.clientNeighborhood || viaCepData?.bairro) ||
+          (isNewClientMode ? '' : safeBase.neighborhood);
+        const resolvedClientComplement =
+          toTitleCaseWords(audit.clientComplement || viaCepData?.complemento) ||
+          (isNewClientMode ? '' : safeBase.complement);
+
+        if (isNewClientMode) {
+          return {
+            ...baseClient,
             clientId: undefined,
             name: billClientName,
             document: audit.clientDocument || '',
@@ -906,53 +998,49 @@ export function DimensioningView({
             city: resolvedClientCity,
             uf: resolvedClientUf,
             consumerUnit: audit.consumerUnit || '',
-            segment: audit.segment ?? formState.client.segment,
-          }
-        : {
-            ...formState.client,
-            name: formState.client.name.trim()
-              ? formState.client.name
-              : billClientName || formState.client.name,
-            document: formState.client.document.trim()
-              ? formState.client.document
-              : audit.clientDocument || formState.client.document,
-            phone: formState.client.phone.trim()
-              ? formatPhoneMask(formState.client.phone)
-              : formatPhoneMask(audit.clientPhone || formState.client.phone),
-            email: formState.client.email.trim()
-              ? formState.client.email
-              : billClientEmail || formState.client.email,
-            cep: formState.client.cep.trim()
-              ? formState.client.cep
-              : resolvedClientCep,
-            address: formState.client.address.trim()
-              ? formState.client.address
-              : resolvedClientAddress,
-            addressNumber: formState.client.addressNumber.trim()
-              ? formState.client.addressNumber
-              : resolvedClientNumber,
-            neighborhood: (formState.client.neighborhood ?? '').trim()
-              ? formState.client.neighborhood
-              : resolvedClientNeighborhood,
-            complement: formState.client.complement.trim()
-              ? formState.client.complement
-              : resolvedClientComplement,
-            city: formState.client.city.trim()
-              ? formState.client.city
-              : resolvedClientCity,
-            uf: formState.client.uf.trim()
-              ? formState.client.uf
-              : resolvedClientUf,
-            consumerUnit: audit.consumerUnit || formState.client.consumerUnit,
-            segment: audit.segment ?? formState.client.segment,
+            segment: audit.segment ?? baseClient.segment,
           };
+        }
 
-      const citySolarMatch =
-        nextClientSnapshot.city || nextClientSnapshot.uf
-          ? resolveCitySolarData(nextClientSnapshot.city, nextClientSnapshot.uf)
-          : null;
+        return {
+          ...baseClient,
+          name: safeBase.name.trim() ? safeBase.name : billClientName || safeBase.name,
+          document: safeBase.document.trim()
+            ? safeBase.document
+            : audit.clientDocument || safeBase.document,
+          phone: safeBase.phone.trim()
+            ? formatPhoneMask(safeBase.phone)
+            : formatPhoneMask(audit.clientPhone || safeBase.phone),
+          email: safeBase.email.trim()
+            ? safeBase.email
+            : billClientEmail || safeBase.email,
+          cep: safeBase.cep.trim() ? safeBase.cep : resolvedClientCep,
+          address: safeBase.address.trim() ? safeBase.address : resolvedClientAddress,
+          addressNumber: safeBase.addressNumber.trim()
+            ? safeBase.addressNumber
+            : resolvedClientNumber,
+          neighborhood: safeBase.neighborhood.trim()
+            ? safeBase.neighborhood
+            : resolvedClientNeighborhood,
+          complement: safeBase.complement.trim()
+            ? safeBase.complement
+            : resolvedClientComplement,
+          city: safeBase.city.trim() ? safeBase.city : resolvedClientCity,
+          uf: safeBase.uf.trim() ? safeBase.uf : resolvedClientUf,
+          consumerUnit: audit.consumerUnit || safeBase.consumerUnit,
+          segment: audit.segment ?? baseClient.segment,
+        };
+      };
+
+      const previewClientSnapshot = buildNextClientSnapshot(formState.client);
 
       onChange((prev) => {
+        const nextClientSnapshot = buildNextClientSnapshot(prev.client);
+        const citySolarMatch =
+          nextClientSnapshot.city || nextClientSnapshot.uf
+            ? resolveCitySolarData(nextClientSnapshot.city, nextClientSnapshot.uf)
+            : null;
+
         const hasHistory =
           Array.isArray(audit.monthlyHistoryKwh) && audit.monthsDetectedCount >= 3;
         const nextHistory = hasHistory
@@ -979,7 +1067,7 @@ export function DimensioningView({
                 {
                   id: `att-bill-${Date.now()}`,
                   name: file.name,
-                  mimeType,
+                  mimeType: uploadMimeType,
                   sizeBytes: file.size,
                   category: 'conta_energia' as QuoteAttachmentCategory,
                   uploadedAt: new Date().toISOString(),
@@ -1026,7 +1114,7 @@ export function DimensioningView({
       });
 
       if (isNewClientMode) {
-        setMissingClientFields(computeMissingClientFields(nextClientSnapshot));
+        setMissingClientFields(computeMissingClientFields(previewClientSnapshot));
         setClientBillFilledNotice(true);
       }
     } catch (err) {

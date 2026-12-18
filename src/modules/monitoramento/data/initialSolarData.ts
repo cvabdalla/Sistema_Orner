@@ -7,22 +7,11 @@ import {
   SolarBrand,
   SolarPlant,
 } from '../types/solar';
-
-const SOLAR_PROFILE_HOURS = [
-  { hour: '06:00', factor: 0.06 },
-  { hour: '07:00', factor: 0.19 },
-  { hour: '08:00', factor: 0.38 },
-  { hour: '09:00', factor: 0.58 },
-  { hour: '10:00', factor: 0.76 },
-  { hour: '11:00', factor: 0.89 },
-  { hour: '12:00', factor: 0.96 },
-  { hour: '13:00', factor: 0.94 },
-  { hour: '14:00', factor: 0.84 },
-  { hour: '15:00', factor: 0.68 },
-  { hour: '16:00', factor: 0.45 },
-  { hour: '17:00', factor: 0.21 },
-  { hour: '18:00', factor: 0.05 },
-];
+import {
+  SOLAR_PROFILE_HOURS,
+  SOLAR_PROFILE_WEIGHT_SUM,
+  getExpectedDailyKwh,
+} from '../utils/solarPerformance';
 
 const LAST_7_DAYS = [
   { date: '2026-12-08', label: '08/12', weather: 0.94 },
@@ -57,9 +46,13 @@ export function buildCurvesForPlant(
   expectedTodayKwh: number;
   monthEnergyKwh: number;
 } {
+  const expectedTodayKwh = getExpectedDailyKwh(installedKwp);
+
   const hourlyCurve: HourlyPoint[] = SOLAR_PROFILE_HOURS.map((slot, idx) => {
     const jitter = 1 + Math.sin(seedOffset + idx * 1.3) * 0.04;
-    const expectedKw = Number((installedKwp * slot.factor * 0.86).toFixed(2));
+    const expectedKw = Number(
+      ((expectedTodayKwh * slot.factor) / SOLAR_PROFILE_WEIGHT_SUM).toFixed(2)
+    );
     let actualMultiplier = efficiencyFactor * jitter;
 
     if (status === 'offline') {
@@ -73,9 +66,6 @@ export function buildCurvesForPlant(
     return { hour: slot.hour, kw, expectedKw };
   });
 
-  const expectedTodayKwh = Number(
-    hourlyCurve.reduce((acc, p) => acc + p.expectedKw, 0).toFixed(1)
-  );
   const todayEnergyKwh = Number(
     hourlyCurve.reduce((acc, p) => acc + p.kw, 0).toFixed(1)
   );
@@ -87,7 +77,7 @@ export function buildCurvesForPlant(
 
   const dailyHistory: DailyPoint[] = LAST_7_DAYS.map((day, idx) => {
     const expectedKwh = Number(
-      (installedKwp * 4.75 * day.weather).toFixed(1)
+      (expectedTodayKwh * day.weather).toFixed(1)
     );
     let kwh = Number(
       (expectedKwh * efficiencyFactor * (1 + Math.cos(seedOffset + idx) * 0.03)).toFixed(1)

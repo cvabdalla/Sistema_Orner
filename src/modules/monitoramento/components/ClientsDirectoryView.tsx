@@ -1,4 +1,4 @@
-import { ArrowUpDown, Download, Search } from 'lucide-react';
+import { ArrowUpDown, Download, Info, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   BRAND_CATALOG,
@@ -231,13 +231,15 @@ export function ClientsDirectoryView({
                       <ArrowUpDown className="w-3 h-3" aria-hidden="true" />
                     </button>
                   </th>
-                  <th className="py-2.5 px-4 text-right">
+                  <th className="py-2.5 px-4 text-right whitespace-nowrap">
                     <button
                       type="button"
                       onClick={() => toggleSort('performanceRatio')}
+                      title="Desempenho até o horário da leitura: compara a geração de hoje com o esperado proporcional para o mês e a potência instalada (kWp)."
                       className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
                     >
-                      <span>PR %</span>
+                      <span>Desempenho %</span>
+                      <Info className="w-3 h-3 text-slate-400" aria-hidden="true" />
                       <ArrowUpDown className="w-3 h-3" aria-hidden="true" />
                     </button>
                   </th>
@@ -275,17 +277,26 @@ export function ClientsDirectoryView({
                       {formatNumber(plant.todayEnergyKwh, 1)}
                     </td>
                     <td className="py-3 px-4 text-right tabular-nums whitespace-nowrap">
-                      <span
-                        className={
-                          plant.performanceRatio >= 85
-                            ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                            : plant.performanceRatio >= 60
-                              ? 'text-amber-700 dark:text-amber-400 font-medium'
-                              : 'text-red-700 dark:text-red-400 font-semibold'
-                        }
-                      >
-                        {plant.performanceRatio}%
-                      </span>
+                      {plant.performanceRatio < 0 ? (
+                        <span
+                          className="text-slate-400 dark:text-slate-500 cursor-help"
+                          title="Clique na usina para carregar a geração detalhada de hoje."
+                        >
+                          —
+                        </span>
+                      ) : (
+                        <span
+                          className={
+                            plant.performanceRatio >= 85
+                              ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                              : plant.performanceRatio >= 60
+                                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                : 'text-red-700 dark:text-red-400 font-semibold'
+                          }
+                        >
+                          {plant.performanceRatio}%
+                        </span>
+                      )}
                     </td>
                     <td className="py-3 px-6 text-right tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {formatShortDateTime(plant.lastSyncAt)}

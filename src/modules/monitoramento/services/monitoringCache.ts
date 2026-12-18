@@ -1,14 +1,18 @@
 import { dataService } from '../../../../services/dataService';
 import { SolarBrand, SolarPlant } from '../types/solar';
 import {
+  computePlantTodayPr,
+  getExpectedDailyKwh,
+} from '../utils/solarPerformance';
+import {
   ConnectorSyncResponse,
   convertExternalPlantsToPortfolio,
   fetchConnectorStatuses,
   syncServerConnectors,
 } from './connectorApi';
 
-export const REAL_PLANTS_CACHE_KEY = 'orner_monitoramento_real_cache_v1';
-export const APSYSTEMS_DAILY_STORAGE_KEY = 'orner_apsystems_daily_v1';
+export const REAL_PLANTS_CACHE_KEY = 'orner_monitoramento_real_cache_v2';
+export const APSYSTEMS_DAILY_STORAGE_KEY = 'orner_apsystems_daily_v2';
 export const APSYSTEMS_DAILY_CLOUD_CONFIG_ID = 'monitoramento_apsystems_daily_v1';
 export const MONITORING_CACHE_UPDATED_EVENT = 'orner:monitoring-cache-updated';
 
@@ -82,8 +86,25 @@ export function readCachedRealPortfolio(): CachedPortfolio | null {
     if (parsed.liveBrands.length === 0 || parsed.plants.length === 0) {
       return null;
     }
+    const normalizedPlants = parsed.plants.map((plant) => {
+      const expectedTodayKwh = getExpectedDailyKwh(plant.installedKwp);
+      const performanceRatio = computePlantTodayPr({
+        status: plant.status,
+        installedKwp: plant.installedKwp,
+        todayEnergyKwh: plant.todayEnergyKwh,
+        currentPowerKw: plant.currentPowerKw,
+        monthEnergyKwh: plant.monthEnergyKwh,
+        expectedFullDayKwh: expectedTodayKwh,
+        lastSyncAt: plant.lastSyncAt,
+      });
+      return {
+        ...plant,
+        expectedTodayKwh,
+        performanceRatio,
+      };
+    });
     return {
-      plants: parsed.plants,
+      plants: normalizedPlants,
       liveBrands: parsed.liveBrands,
       syncedAt: typeof parsed.syncedAt === 'string' ? parsed.syncedAt : '',
       failedConnectors: Array.isArray(parsed.failedConnectors)

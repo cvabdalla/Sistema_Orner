@@ -2860,6 +2860,190 @@ function normalizeApSystemsJsonRecords(
   return out;
 }
 
+function getBrazilNowForApSystems(): {
+  todayYmd: string;
+  monthStartYmd: string;
+  hour: number;
+  minute: number;
+} {
+  const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+    const pick = (t: Intl.DateTimeFormatPartTypes, fb: string) =>
+      parts.find((p) => p.type === t)?.value ?? fb;
+    const year = pick('year', String(now.getFullYear()));
+    const month = pick('month', String(now.getMonth() + 1).padStart(2, '0'));
+    const day = pick('day', String(now.getDate()).padStart(2, '0'));
+    const rawHour = Number(pick('hour', String(now.getHours())));
+    const minute = Number(pick('minute', String(now.getMinutes())));
+    return {
+      todayYmd: `${year}${month}${day}`,
+      monthStartYmd: `${year}${month}01`,
+      hour: rawHour === 24 ? 0 : Number.isFinite(rawHour) ? rawHour : 12,
+      minute: Number.isFinite(minute) ? minute : 0,
+    };
+  } catch {
+    const iso = now.toISOString();
+    const ymd = iso.slice(0, 10).replace(/-/g, '');
+    return {
+      todayYmd: ymd,
+      monthStartYmd: `${ymd.slice(0, 6)}01`,
+      hour: now.getHours(),
+      minute: now.getMinutes(),
+    };
+  }
+}
+
+async function enrichApSystemsWebPlantsTelemetry(
+  plants: NormalizedExternalPlant[]
+): Promise<NormalizedExternalPlant[]> {
+  if (plants.length === 0) return plants;
+  const brNow = getBrazilNowForApSystems();
+  const BATCH_SIZE = 8;
+
+  const enrichOne = async (
+    plant: NormalizedExternalPlant
+  ): Promise<NormalizedExternalPlant> => {
+    const sid = plant.externalPlantId.replace(/^apsystems-/i, '').trim();
+    if (!sid) return plant;
+
+    try {
+      const formHeaders = {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+        'X-Requested-With': 'XMLHttpRequest',
+      };
+
+      const [hourlyResp, monthResp] = await Promise.all([
+        fetchApSystemsPortal(
+          '/ema/ajax/getReportApiAjax/getUserHourlyEnergyInDayAjax',
+          {
+            method: 'POST',
+            headers: formHeaders,
+            body: new URLSearchParams({
+              selectedValue: '1',
+              queryDate: brNow.todayYmd,
+              systemId: sid,
+              userId: sid,
+            }).toString(),
+          },
+          false
+        ),
+        fetchApSystemsPortal(
+          '/ema/ajax/getReportApiAjax/getDailyEnergyInPeriodForUserAjax',
+          {
+            method: 'POST',
+            headers: formHeaders,
+            body: new URLSearchParams({
+              start: brNow.monthStartYmd,
+              end: brNow.todayYmd,
+              selectedValue: '1',
+              systemId: sid,
+              userId: sid,
+            }).toString(),
+          },
+          false
+        ),
+      ]);
+
+      let todayEnergyKwh = plant.todayEnergyKwh;
+      let currentPowerKw = plant.currentPowerKw;
+      let monthEnergyKwh = plant.monthEnergyKwh;
+
+      if (hourlyResp.ok && hourlyResp.text.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(hourlyResp.text) as Record<string, unknown>;
+          const list = Array.isArray(parsed.list) ? parsed.list : [];
+          if (list.length > 0) {
+            const hourly = Array.from({ length: 24 }, (_, h) =>
+              Math.max(0, safeNumber(list[h], 0))
+            );
+            const sumToday = hourly.reduce((acc, v) => acc + v, 0);
+            todayEnergyKwh = Number(sumToday.toFixed(1));
+
+            if (plant.status === 'offline') {
+              currentPowerKw = 0;
+            } else {
+              const currH = Math.max(0, Math.min(23, brNow.hour));
+              const currVal = hourly[currH] ?? 0;
+              const prevVal = currH > 0 ? (hourly[currH - 1] ?? 0) : 0;
+              const capKw =
+                plant.installedKwp > 0 ? plant.installedKwp * 1.05 : 9999;
+
+              let estKw = 0;
+              if (brNow.minute >= 15 && currVal > 0) {
+                estKw = currVal / (brNow.minute / 60);
+              } else if (prevVal > 0 && brNow.hour >= 6 && brNow.hour <= 19) {
+                estKw = prevVal;
+              } else if (currVal > 0) {
+                estKw = currVal / Math.max(0.25, brNow.minute / 60);
+              }
+              currentPowerKw = Number(Math.min(capKw, estKw).toFixed(2));
+            }
+          }
+        } catch {
+          // Ignore malformed hourly JSON
+        }
+      }
+
+      if (monthResp.ok && monthResp.text.trim().startsWith('{')) {
+        try {
+          const root = JSON.parse(monthResp.text) as Record<string, unknown>;
+          const payload =
+            (root[sid] && typeof root[sid] === 'object'
+              ? (root[sid] as Record<string, unknown>)
+              : (Object.values(root).find(
+                  (v) =>
+                    v &&
+                    typeof v === 'object' &&
+                    Array.isArray((v as Record<string, unknown>).energy)
+                ) as Record<string, unknown> | undefined)) ?? {};
+
+          const energies = Array.isArray(payload.energy)
+            ? payload.energy.map((v) => Math.max(0, safeNumber(v, 0)))
+            : [];
+          const totalMonth = safeNumber(
+            payload.total,
+            energies.reduce((acc, v) => acc + v, 0)
+          );
+          if (totalMonth > 0) {
+            monthEnergyKwh = Math.round(totalMonth);
+          } else if (todayEnergyKwh > 0) {
+            monthEnergyKwh = Math.round(todayEnergyKwh);
+          }
+        } catch {
+          // Ignore malformed monthly JSON
+        }
+      }
+
+      return {
+        ...plant,
+        currentPowerKw,
+        todayEnergyKwh,
+        monthEnergyKwh,
+      };
+    } catch {
+      return plant;
+    }
+  };
+
+  const enriched: NormalizedExternalPlant[] = [];
+  for (let i = 0; i < plants.length; i += BATCH_SIZE) {
+    const batch = plants.slice(i, i + BATCH_SIZE);
+    const batchRes = await Promise.all(batch.map(enrichOne));
+    enriched.push(...batchRes);
+  }
+  return enriched;
+}
+
 async function syncApSystemsWebPortal(
   syncedAt: string,
   force = false
@@ -3020,6 +3204,11 @@ async function syncApSystemsWebPortal(
           // try next ajax endpoint
         }
       }
+    }
+
+    // 4. Enrich customer list with real-time power, today kWh, and monthly kWh from EMA AJAX
+    if (plants.length > 0) {
+      plants = await enrichApSystemsWebPlantsTelemetry(plants);
     }
 
     const result: ConnectorSyncResult = {

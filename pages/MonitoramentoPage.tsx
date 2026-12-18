@@ -39,6 +39,7 @@ import {
   SolarBrand,
   SolarPlant,
 } from '../src/modules/monitoramento/types/solar';
+import { computePlantTodayPr } from '../src/modules/monitoramento/utils/solarPerformance';
 
 function downloadBlob(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime });
@@ -195,17 +196,22 @@ const MonitoramentoPage: React.FC<MonitoramentoPageProps> = ({
           ) {
             return p;
           }
-          const pr =
-            p.expectedTodayKwh > 0
-              ? Math.min(99, Math.round((nextToday / p.expectedTodayKwh) * 100))
-              : p.performanceRatio;
+          const pr = computePlantTodayPr({
+            status: p.status,
+            installedKwp: p.installedKwp,
+            todayEnergyKwh: nextToday,
+            currentPowerKw: nextCurrent,
+            monthEnergyKwh: nextMonth,
+            expectedFullDayKwh: p.expectedTodayKwh,
+            lastSyncAt: p.lastSyncAt,
+          });
           return {
             ...p,
             currentPowerKw: nextCurrent,
             todayEnergyKwh: nextToday,
             monthEnergyKwh: nextMonth,
             totalEnergyMwh: nextTotal,
-            performanceRatio: nextToday > 0 ? pr : p.performanceRatio,
+            performanceRatio: pr,
           };
         }),
       );

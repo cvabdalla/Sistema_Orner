@@ -6,6 +6,7 @@ import {
   SolarBrand,
   SolarPlant,
 } from '../types/solar';
+import { computePlantTodayPr } from '../utils/solarPerformance';
 
 export interface ConnectorStatusItem {
   brand: SolarBrand;
@@ -333,13 +334,15 @@ export function convertExternalPlantsToPortfolio(
       0.94,
       idx + 1
     );
-    const pr =
-      curves.expectedTodayKwh > 0
-        ? Math.min(
-            99,
-            Math.round((ext.todayEnergyKwh / curves.expectedTodayKwh) * 100)
-          )
-        : 0;
+    const performanceRatio = computePlantTodayPr({
+      status: ext.status,
+      installedKwp: ext.installedKwp,
+      todayEnergyKwh: ext.todayEnergyKwh,
+      currentPowerKw: ext.currentPowerKw,
+      monthEnergyKwh: ext.monthEnergyKwh,
+      expectedFullDayKwh: curves.expectedTodayKwh,
+      lastSyncAt: ext.lastSyncAt,
+    });
 
     return {
       id: ext.externalPlantId,
@@ -360,7 +363,7 @@ export function convertExternalPlantsToPortfolio(
       expectedTodayKwh: curves.expectedTodayKwh,
       monthEnergyKwh: ext.monthEnergyKwh,
       totalEnergyMwh: ext.totalEnergyMwh,
-      performanceRatio: ext.status === 'offline' ? 0 : Math.max(30, pr),
+      performanceRatio,
       status: ext.status,
       faultCode: ext.faultCode,
       faultMessage: ext.faultMessage,

@@ -12,6 +12,7 @@
   },
   "include": [
     "./**/*.ts",
-    "../server/monitoramento/**/*.ts"
+    "../server/monitoramento/**/*.ts",
+    "../server/solarBillAnalyzer.ts"
   ]
 }

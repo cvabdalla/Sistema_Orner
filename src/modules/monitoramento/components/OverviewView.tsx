@@ -10,6 +10,11 @@ import {
   formatNumber,
   formatShortDateTime,
 } from '../utils/formatters';
+import {
+  computePerformanceRatioPct,
+  getExpectedTodaySoFarKwh,
+  resolveTodayReferenceDate,
+} from '../utils/solarPerformance';
 import { BrandLogo } from './BrandLogo';
 import { ConsolidatedCharts } from './ConsolidatedCharts';
 import { BrandLabel, StatusIndicator } from './StatusIndicator';
@@ -34,18 +39,25 @@ export function OverviewView({
   const totalInstalledKwp = plants.reduce((sum, p) => sum + p.installedKwp, 0);
   const totalCurrentKw = plants.reduce((sum, p) => sum + p.currentPowerKw, 0);
   const totalTodayKwh = plants.reduce((sum, p) => sum + p.todayEnergyKwh, 0);
-  const totalExpectedTodayKwh = plants.reduce(
-    (sum, p) => sum + p.expectedTodayKwh,
-    0
-  );
+  const totalExpectedSoFarKwh = plants.reduce((sum, p) => {
+    // Skip online plants whose summary list didn't include today's kWh yet
+    if (p.performanceRatio < 0) return sum;
+    return (
+      sum +
+      getExpectedTodaySoFarKwh(
+        p.expectedTodayKwh,
+        resolveTodayReferenceDate(p.lastSyncAt)
+      )
+    );
+  }, 0);
   const onlineCount = plants.filter((p) => p.status === 'online').length;
   const warningCount = plants.filter((p) => p.status === 'warning').length;
   const offlineCount = plants.filter((p) => p.status === 'offline').length;
   const availabilityPct =
     plants.length > 0 ? Math.round((onlineCount / plants.length) * 100) : 0;
   const todayPerfPct =
-    totalExpectedTodayKwh > 0
-      ? Math.round((totalTodayKwh / totalExpectedTodayKwh) * 100)
+    totalExpectedSoFarKwh > 0.5
+      ? computePerformanceRatioPct(totalTodayKwh, totalExpectedSoFarKwh)
       : 0;
 
   const activeBrands = BRAND_ORDER.filter(
@@ -147,7 +159,9 @@ export function OverviewView({
             </span>
           </div>
           <p className="mt-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {todayPerfPct}% do esperado ({formatInt(totalExpectedTodayKwh)} kWh)
+            {totalExpectedSoFarKwh > 0.5
+              ? `${todayPerfPct}% do esperado até agora (${formatInt(totalExpectedSoFarKwh)} kWh)`
+              : 'Aguardando geração solar do dia'}
           </p>
         </div>
       </section>
