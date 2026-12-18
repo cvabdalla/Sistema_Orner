@@ -141,6 +141,11 @@ function createGeminiClient(): GoogleGenAI {
       'Chave GEMINI_API_KEY não configurada no ambiente do servidor.',
     );
   }
+  if (/[^\x21-\x7E]/.test(apiKey) || apiKey.includes('...')) {
+    throw new Error(
+      'A variável GEMINI_API_KEY configurada no servidor contém o rótulo mascarado ou caracteres inválidos em vez da chave real (que começa com "AIza..."). Copie a chave completa em aistudio.google.com/apikey e atualize a variável na Vercel.',
+    );
+  }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -987,6 +992,14 @@ export async function analyzeSolarBill(
         ? err.message
         : 'Erro inesperado ao analisar a conta de energia.';
     const upper = rawMsg.toUpperCase();
+    if (upper.includes('RÓTULO MASCARADO') || upper.includes('CARACTERES INVÁLIDOS')) {
+      console.warn('[solar-bill/analyze] GEMINI_API_KEY contém caracteres inválidos/rótulo mascarado.');
+      return {
+        ok: false,
+        statusCode: 500,
+        error: rawMsg,
+      };
+    }
     if (upper.includes('GEMINI_API_KEY')) {
       console.warn(
         '[solar-bill/analyze] GEMINI_API_KEY não configurada no ambiente.',
