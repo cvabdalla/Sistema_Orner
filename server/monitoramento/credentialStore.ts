@@ -43,6 +43,7 @@ export interface SafePortalCredentialMeta {
   username?: string;
   source?: 'vault' | 'env';
   updatedAt?: string;
+  needsReauth?: boolean;
 }
 
 const VAULT_CONFIG_ID = 'monitoramento_portal_creds_v1';
@@ -56,7 +57,8 @@ const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_CAf0jiXLUEm7xzmPc3QIOw_cK--MAE
 
 let vaultCache: { expiresAt: number; map: StoredVaultMap } | null = null;
 let ephemeralFallbackKey: Buffer | null = null;
-let cachedDerivedKey: { material: string; key: Buffer } | null = null;
+const derivedKeyCache = new Map<string, Buffer>();
+let pendingMigrationPromise: Promise<void> | null = null;
 
 function readEnv(name: string): string {
   const val = process.env[name];
@@ -72,29 +74,52 @@ function getSupabaseRestConfig(): { url: string; apiKey: string } {
   return { url, apiKey };
 }
 
-function getServerEncryptionKey(): { key: Buffer; persistent: boolean } {
-  const material =
-    readEnv('CREDENTIAL_ENCRYPTION_KEY') ||
-    readEnv('SUPABASE_SERVICE_ROLE_KEY') ||
-    readEnv('GEMINI_API_KEY') ||
-    readEnv('APSYSTEMS_APP_SECRET') ||
-    readEnv('FOXESS_API_KEY') ||
-    readEnv('GROWATT_API_TOKEN');
+function deriveVaultKey(material: string): Buffer {
+  const existing = derivedKeyCache.get(material);
+  if (existing) return existing;
+  const derived = crypto.scryptSync(material, 'orner-solarsync-portal-vault-v1', 32);
+  derivedKeyCache.set(material, derived);
+  return derived;
+}
 
-  if (!material) {
+/**
+ * Prioritize PERMANENT, non-rotating secrets over GEMINI_API_KEY (which can rotate
+ * across preview/container restarts and previously caused saved vault entries to
+ * become undecryptable after session refresh).
+ */
+const STABLE_KEY_ENV_PRIORITY = [
+  'CREDENTIAL_ENCRYPTION_KEY',
+  'SUPABASE_SERVICE_ROLE_KEY',
+  'FOXESS_API_KEY',
+  'GROWATT_API_TOKEN',
+  'APSYSTEMS_APP_SECRET',
+  'GOODWE_PASSWORD',
+  'SOLARMAN_PASSWORD',
+  'GEMINI_API_KEY',
+] as const;
+
+function getCandidateEncryptionMaterials(): string[] {
+  const seen = new Set<string>();
+  const materials: string[] = [];
+  for (const envName of STABLE_KEY_ENV_PRIORITY) {
+    const val = readEnv(envName);
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      materials.push(val);
+    }
+  }
+  return materials;
+}
+
+function getServerEncryptionKey(): { key: Buffer; persistent: boolean } {
+  const materials = getCandidateEncryptionMaterials();
+  if (materials.length === 0) {
     if (!ephemeralFallbackKey) {
       ephemeralFallbackKey = crypto.randomBytes(32);
     }
     return { key: ephemeralFallbackKey, persistent: false };
   }
-
-  if (!cachedDerivedKey || cachedDerivedKey.material !== material) {
-    cachedDerivedKey = {
-      material,
-      key: crypto.scryptSync(material, 'orner-solarsync-portal-vault-v1', 32),
-    };
-  }
-  return { key: cachedDerivedKey.key, persistent: true };
+  return { key: deriveVaultKey(materials[0]), persistent: true };
 }
 
 function encryptSecret(plaintext: string): { encoded: string; persistent: boolean } {
@@ -112,12 +137,11 @@ function encryptSecret(plaintext: string): { encoded: string; persistent: boolea
   };
 }
 
-function decryptSecret(encoded: string): string | null {
+function tryDecryptWithKey(encoded: string, key: Buffer): string | null {
   if (!encoded || !encoded.startsWith('v1:')) return null;
   const parts = encoded.split(':');
   if (parts.length !== 4) return null;
   try {
-    const { key } = getServerEncryptionKey();
     const iv = Buffer.from(parts[1], 'base64');
     const tag = Buffer.from(parts[2], 'base64');
     const ciphertext = Buffer.from(parts[3], 'base64');
@@ -131,6 +155,69 @@ function decryptSecret(encoded: string): string | null {
   } catch {
     return null;
   }
+}
+
+function decryptSecretDetailed(encoded: string): {
+  plaintext: string | null;
+  usedSecondaryKey: boolean;
+} {
+  const materials = getCandidateEncryptionMaterials();
+  if (materials.length === 0) {
+    if (!ephemeralFallbackKey) return { plaintext: null, usedSecondaryKey: false };
+    return {
+      plaintext: tryDecryptWithKey(encoded, ephemeralFallbackKey),
+      usedSecondaryKey: false,
+    };
+  }
+
+  for (let i = 0; i < materials.length; i += 1) {
+    const plain = tryDecryptWithKey(encoded, deriveVaultKey(materials[i]));
+    if (plain !== null) {
+      return { plaintext: plain, usedSecondaryKey: i > 0 };
+    }
+  }
+  return { plaintext: null, usedSecondaryKey: false };
+}
+
+function decryptSecret(encoded: string): string | null {
+  return decryptSecretDetailed(encoded).plaintext;
+}
+
+function scheduleVaultKeyMigration(
+  brand: DirectLoginBrand,
+  plaintext: string,
+  mapSnapshot: StoredVaultMap,
+): void {
+  if (pendingMigrationPromise) return;
+  const { persistent } = getServerEncryptionKey();
+  if (!persistent) return;
+
+  pendingMigrationPromise = (async () => {
+    try {
+      const existing = mapSnapshot[brand];
+      if (!existing) return;
+      const reEncrypted = encryptSecret(plaintext);
+      if (!reEncrypted.persistent) return;
+      const updatedMap: StoredVaultMap = {
+        ...mapSnapshot,
+        [brand]: {
+          ...existing,
+          passwordEnc: reEncrypted.encoded,
+        },
+      };
+      const ok = await persistVaultToSupabase(updatedMap);
+      if (ok) {
+        vaultCache = {
+          expiresAt: Date.now() + VAULT_CACHE_TTL_MS,
+          map: updatedMap,
+        };
+      }
+    } catch {
+      // Non-fatal background migration
+    } finally {
+      pendingMigrationPromise = null;
+    }
+  })();
 }
 
 async function fetchVaultFromSupabase(): Promise<StoredVaultMap | null> {
@@ -248,11 +335,14 @@ export async function getResolvedPortalLogin(
   const map = await loadPortalVaultMap();
   const stored = map[brand];
   if (stored?.username && stored?.passwordEnc) {
-    const password = decryptSecret(stored.passwordEnc);
-    if (password) {
+    const { plaintext, usedSecondaryKey } = decryptSecretDetailed(stored.passwordEnc);
+    if (plaintext) {
+      if (usedSecondaryKey) {
+        scheduleVaultKeyMigration(brand, plaintext, map);
+      }
       return {
         username: stored.username,
-        password,
+        password: plaintext,
         source: 'vault',
         updatedAt: stored.updatedAt,
       };
@@ -266,13 +356,19 @@ export async function getSafePortalCredentialMeta(
 ): Promise<SafePortalCredentialMeta> {
   const map = await loadPortalVaultMap();
   const stored = map[brand];
-  if (stored?.username && stored?.passwordEnc && decryptSecret(stored.passwordEnc)) {
-    return {
-      configured: true,
-      username: stored.username,
-      source: 'vault',
-      updatedAt: stored.updatedAt,
-    };
+  if (stored?.username && stored?.passwordEnc) {
+    const { plaintext, usedSecondaryKey } = decryptSecretDetailed(stored.passwordEnc);
+    if (plaintext) {
+      if (usedSecondaryKey) {
+        scheduleVaultKeyMigration(brand, plaintext, map);
+      }
+      return {
+        configured: true,
+        username: stored.username,
+        source: 'vault',
+        updatedAt: stored.updatedAt,
+      };
+    }
   }
   const envCred = getEnvLoginForBrand(brand);
   if (envCred) {
@@ -280,6 +376,15 @@ export async function getSafePortalCredentialMeta(
       configured: true,
       username: envCred.username,
       source: 'env',
+    };
+  }
+  if (stored?.username && stored?.passwordEnc) {
+    return {
+      configured: false,
+      username: stored.username,
+      source: 'vault',
+      updatedAt: stored.updatedAt,
+      needsReauth: true,
     };
   }
   return { configured: false };

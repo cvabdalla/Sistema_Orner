@@ -57,8 +57,8 @@ export const MENU_ITEMS: MenuItem[] = [
       icon: BoltIcon,
       children: [
           { id: 'MONITORAMENTO', label: 'Minhas Usinas', icon: BoltIcon },
-          { id: 'MONITORAMENTO_INTEGRACOES', label: 'Integrações', icon: CogIcon },
           { id: 'MONITORAMENTO_RELATORIO', label: 'Relatório de Economia', icon: DocumentReportIcon },
+          { id: 'MONITORAMENTO_INTEGRACOES', label: 'Integrações', icon: CogIcon },
       ]
   },
   {

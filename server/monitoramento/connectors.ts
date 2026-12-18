@@ -65,7 +65,9 @@ const REQUEST_TIMEOUT_MS = 12_000;
 
 export const GROWATT_BASE_URL = 'https://openapi.growatt.com';
 export const GROWATT_WEB_URL = 'https://server.growatt.com';
+export const GROWATT_OSS_URL = 'https://oss.growatt.com';
 export const INTELBRAS_WEB_URL = 'http://solar-monitoramento.intelbras.com.br';
+export const INTELBRAS_OSS_URL = 'http://solar-adm.intelbras.com.br';
 export const FOXESS_BASE_URL = 'https://www.foxesscloud.com';
 export const APSYSTEMS_BASE_URL = 'https://api.apsystemsema.com:9282';
 export const APSYSTEMS_WEB_URL = 'https://www.apsystemsema.com';
@@ -282,6 +284,26 @@ export async function getAllConnectorStatuses(): Promise<ConnectorStatusInfo[]> 
         };
       }
 
+      if (apSystemsMeta.needsReauth) {
+        return {
+          ...def,
+          portalName: 'APsystems EMA',
+          configured: true,
+          requiredEnvVars: ['APSYSTEMS_USERNAME', 'APSYSTEMS_PASSWORD'],
+          missingEnvVars: [],
+          optionalEnvVars: ['APSYSTEMS_APP_ID', 'APSYSTEMS_APP_SECRET'],
+          authMethod:
+            'Reconfirme sua senha do portal APsystems EMA em Editar credencial (atualização permanente de criptografia)',
+          authMode: 'direct_login',
+          availableAuthModes: ['direct_login', 'openapi'],
+          accountLabel: apSystemsMeta.username,
+          supportsCredentialForm: true,
+          credentialSource: 'vault',
+          credentialUsername: apSystemsMeta.username,
+          credentialUpdatedAt: apSystemsMeta.updatedAt,
+        };
+      }
+
       if (hasOpenApi) {
         return {
           ...def,
@@ -374,6 +396,7 @@ async function syncGrowatt(): Promise<ConnectorSyncResult> {
     const webRes = await syncShineServerWebPortal({
       brand: 'growatt',
       baseUrl: GROWATT_WEB_URL,
+      ossBaseUrl: GROWATT_OSS_URL,
       portalLabel: 'Growatt Server',
       username: directLogin.username,
       password: directLogin.password,
@@ -3052,6 +3075,20 @@ async function syncApSystems(options?: { force?: boolean }): Promise<ConnectorSy
     }
   }
 
+  // If the user explicitly configured APsystems direct login in the vault, never silently
+  // fall back to the exhausted OpenAPI Lv0 quota when an older encrypted entry needs re-saving.
+  const apMeta = await getSafePortalCredentialMeta('apsystems');
+  if (apMeta.needsReauth) {
+    return {
+      brand: 'apsystems',
+      configured: true,
+      ok: false,
+      plants: [],
+      syncedAt,
+      message: `A senha salva do portal APsystems EMA (${apMeta.username || 'orner'}) precisa ser reconfirmada uma única vez após a correção da chave permanente do cofre. Clique em Editar credencial e salve a senha novamente.`,
+    };
+  }
+
   if (!appId || !appSecret) {
     return {
       brand: 'apsystems',
@@ -3777,7 +3814,7 @@ function normalizeShineServerPlant(
   syncedAt: string
 ): NormalizedExternalPlant {
   const id = safeString(
-    item.id || item.plantId || item.plant_id,
+    item.pId || item.id || item.plantId || item.plant_id,
     String(idx + 1)
   );
   const name = safeString(
@@ -3789,7 +3826,7 @@ function normalizeShineServerPlant(
     0
   );
   const installedKwp =
-    nominalRaw > 500
+    nominalRaw > 100
       ? Number((nominalRaw / 1000).toFixed(2))
       : Number(nominalRaw.toFixed(2));
 
@@ -3834,9 +3871,9 @@ function normalizeShineServerPlant(
 
   return {
     externalPlantId: `${brand}-${id}`,
-    clientName: safeString(item.accountName || item.userName, name),
+    clientName: safeString(item.plantName || item.name || item.accountName || item.userName, name),
     plantName: name,
-    city: safeString(item.city || item.country, 'Brasil'),
+    city: safeString(item.plantCity || item.city || item.mapCity || item.country, 'Brasil'),
     state: 'BR',
     brand,
     inverterModel:
@@ -3867,15 +3904,189 @@ function normalizeShineServerPlant(
   };
 }
 
+async function trySyncOssInstallerPortal(params: {
+  brand: 'intelbras' | 'growatt';
+  ossBaseUrl: string;
+  refererUrl: string;
+  portalLabel: string;
+  username: string;
+  password: string;
+  syncedAt: string;
+}): Promise<ConnectorSyncResult | null> {
+  const { brand, ossBaseUrl, refererUrl, portalLabel, username, password, syncedAt } = params;
+  const jar = new Map<string, string>();
+
+  const ossFetch = async (
+    path: string,
+    init: RequestInit = {}
+  ): Promise<{ status: number; json: Record<string, unknown> | null }> => {
+    const url = `${ossBaseUrl}${path.startsWith('/') ? '' : '/'}${path}`;
+    const headers: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'application/json, text/plain, */*',
+      'X-Requested-With': 'XMLHttpRequest',
+      Referer: refererUrl,
+      Origin: ossBaseUrl,
+      ...(init.headers as Record<string, string> | undefined),
+    };
+    if (jar.size > 0) {
+      headers.Cookie = serializeCookieJar(jar);
+    }
+    const resp = await fetch(url, {
+      ...init,
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    mergeCookiesFromResponse(jar, resp);
+    const text = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      const trimmed = text.trim();
+      if (trimmed.startsWith('{')) {
+        json = JSON.parse(trimmed) as Record<string, unknown>;
+      }
+    } catch {
+      json = null;
+    }
+    return { status: resp.status, json };
+  };
+
+  try {
+    const loginResp = await ossFetch('/login', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      },
+      body: new URLSearchParams({
+        userName: username,
+        password,
+        lang: 'en',
+      }).toString(),
+    });
+
+    if (safeNumber(loginResp.json?.result, 0) !== 1) {
+      return null;
+    }
+
+    // Authenticated as OSS Installer! Paginate `/deviceManage/plantManage/list`
+    const rawPlants: Record<string, unknown>[] = [];
+    const seenIds = new Set<string>();
+    let maxPages = 1;
+
+    for (let page = 1; page <= Math.min(maxPages, 15); page += 1) {
+      const qs = new URLSearchParams({
+        page: String(page),
+        iCode: '',
+        uOrP: '',
+        groupId: '-1',
+        city: '',
+        designPower: '',
+        totalPowerstar: '',
+        totalPowerend: '',
+        createPlantstatrime: '',
+        createPlantendTime: '',
+        deviceSN: '',
+        plantType: '-1',
+        status: '',
+        order: '1',
+      }).toString();
+
+      const listResp = await ossFetch(`/deviceManage/plantManage/list?${qs}`, {
+        method: 'GET',
+        headers: { Referer: `${ossBaseUrl}/` },
+      });
+
+      if (safeNumber(listResp.json?.result, 0) !== 1) {
+        break;
+      }
+
+      const obj =
+        listResp.json?.obj && typeof listResp.json.obj === 'object'
+          ? (listResp.json.obj as Record<string, unknown>)
+          : {};
+      const reportedMax = safeNumber(obj.maxPage, 1);
+      if (reportedMax > maxPages) maxPages = reportedMax;
+
+      const pagers = Array.isArray(obj.pagers) ? obj.pagers : [];
+      for (const pager of pagers) {
+        if (!pager || typeof pager !== 'object') continue;
+        const datas = Array.isArray((pager as Record<string, unknown>).datas)
+          ? ((pager as Record<string, unknown>).datas as unknown[])
+          : [];
+        for (const row of datas) {
+          if (!row || typeof row !== 'object') continue;
+          const rec = row as Record<string, unknown>;
+          const pid = safeString(rec.pId || rec.id || rec.plantId);
+          if (pid && seenIds.has(pid)) continue;
+          if (pid) seenIds.add(pid);
+          rawPlants.push(rec);
+        }
+      }
+    }
+
+    const plants = rawPlants.map((row, idx) =>
+      normalizeShineServerPlant(row, brand, portalLabel, idx, syncedAt)
+    );
+
+    const finalResult: ConnectorSyncResult = {
+      brand,
+      configured: true,
+      ok: true,
+      plants,
+      syncedAt,
+      message:
+        plants.length > 0
+          ? `${plants.length} usina(s) sincronizada(s) via portal instalador ${portalLabel} OSS.`
+          : `Login instalador ${portalLabel} OSS autenticado, mas nenhuma usina foi encontrada nesta conta.`,
+    };
+
+    if (brand === 'intelbras' && plants.length > 0) {
+      intelbrasCache = {
+        expiresAt: Date.now() + SHINESERVER_WEB_CACHE_TTL_MS,
+        result: finalResult,
+      };
+    } else if (brand === 'growatt' && plants.length > 0) {
+      growattCache = {
+        expiresAt: Date.now() + GROWATT_CACHE_TTL_MS,
+        result: finalResult,
+      };
+    }
+
+    return finalResult;
+  } catch {
+    return null;
+  }
+}
+
 async function syncShineServerWebPortal(params: {
   brand: 'intelbras' | 'growatt';
   baseUrl: string;
+  ossBaseUrl?: string;
   portalLabel: string;
   username: string;
   password: string;
   syncedAt: string;
 }): Promise<ConnectorSyncResult> {
-  const { brand, baseUrl, portalLabel, username, password, syncedAt } = params;
+  const { brand, baseUrl, ossBaseUrl, portalLabel, username, password, syncedAt } = params;
+
+  // 0. Match the portal's own login2() flow: try OSS Installer Portal first (e.g. solar-adm.intelbras.com.br)
+  if (ossBaseUrl) {
+    const ossResult = await trySyncOssInstallerPortal({
+      brand,
+      ossBaseUrl,
+      refererUrl: `${baseUrl}/`,
+      portalLabel,
+      username,
+      password,
+      syncedAt,
+    });
+    if (ossResult) {
+      return ossResult;
+    }
+  }
+
   const jar = new Map<string, string>();
 
   const portalFetch = async (
@@ -4109,6 +4320,7 @@ async function syncIntelbras(): Promise<ConnectorSyncResult> {
   return syncShineServerWebPortal({
     brand: 'intelbras',
     baseUrl: INTELBRAS_WEB_URL,
+    ossBaseUrl: INTELBRAS_OSS_URL,
     portalLabel: 'Intelbras Solar',
     username: resolved.username,
     password: resolved.password,
