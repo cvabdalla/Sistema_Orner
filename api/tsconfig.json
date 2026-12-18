@@ -13,6 +13,7 @@
   "include": [
     "./**/*.ts",
     "../server/monitoramento/**/*.ts",
-    "../server/solarBillAnalyzer.ts"
+    "../server/solarBillAnalyzer.ts",
+    "../server/solarDatasheetAnalyzer.ts"
   ]
 }

@@ -643,20 +643,69 @@ export function NovoOrcamentoModulo({
     ]);
 
     const lastModule = [...savedList].reverse().find((s) => s.category === 'modulo');
-    if (lastModule) {
-      setFormState((prev) => ({
-        ...prev,
-        moduleId: lastModule.id,
-        financial: {
-          ...prev.financial,
-          annualDegradationPct:
-            typeof lastModule.degradation_annual_pct === 'number'
-              ? lastModule.degradation_annual_pct
-              : prev.financial.annualDegradationPct,
-        },
-      }));
+    const lastInverter = [...savedList].reverse().find((s) => s.category === 'inversor');
+    const lastBattery = [...savedList].reverse().find((s) => s.category === 'bateria');
+
+    const moduleCountSaved = savedList.filter((s) => s.category === 'modulo').length;
+    const inverterCountSaved = savedList.filter((s) => s.category === 'inversor').length;
+    const batteryCountSaved = savedList.filter((s) => s.category === 'bateria').length;
+
+    setFormState((prev) => {
+      let next = prev;
+      if (lastModule) {
+        next = {
+          ...next,
+          moduleId: lastModule.id,
+          financial: {
+            ...next.financial,
+            annualDegradationPct:
+              typeof lastModule.degradation_annual_pct === 'number'
+                ? lastModule.degradation_annual_pct
+                : next.financial.annualDegradationPct,
+          },
+        };
+      }
+      if (lastInverter) {
+        const nextTopology =
+          lastInverter.inverter_type === 'Microinversor'
+            ? 'microinversor'
+            : lastInverter.inverter_type === 'Híbrido'
+              ? 'hibrido'
+              : 'string';
+        next = {
+          ...next,
+          inverterTopology: lastBattery ? 'hibrido' : nextTopology,
+          autoSelectInverter: false,
+          inverterId: lastInverter.id,
+          inverterQty: 1,
+        };
+      }
+      if (lastBattery) {
+        next = {
+          ...next,
+          inverterTopology: 'hibrido',
+          batteryId: lastBattery.id,
+          batteryQty: next.batteryQty ?? 2,
+        };
+      }
+      return next;
+    });
+
+    if (moduleCountSaved > 0 && inverterCountSaved === 0 && batteryCountSaved === 0) {
       triggerFeedback(
-        `${savedList.length} modelos de placa salvos no banco e disponíveis para futuros orçamentos`,
+        `${moduleCountSaved} modelos de placa salvos no banco e disponíveis para futuros orçamentos`,
+      );
+    } else if (inverterCountSaved > 0 && batteryCountSaved > 0) {
+      triggerFeedback(
+        `${inverterCountSaved} ${inverterCountSaved === 1 ? 'inversor' : 'inversores'} e ${batteryCountSaved} ${batteryCountSaved === 1 ? 'bateria' : 'baterias'} salvos no banco e selecionados`,
+      );
+    } else if (inverterCountSaved > 0) {
+      triggerFeedback(
+        `${inverterCountSaved} modelos de inversor salvos no banco e disponíveis para futuros orçamentos`,
+      );
+    } else if (batteryCountSaved > 0) {
+      triggerFeedback(
+        `${batteryCountSaved} modelos de bateria salvos no banco e disponíveis para futuros orçamentos`,
       );
     }
   };

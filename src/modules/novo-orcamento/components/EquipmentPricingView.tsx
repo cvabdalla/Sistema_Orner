@@ -31,7 +31,14 @@ import {
   QuoteFormState,
   SolarCalculationResult,
 } from '../types';
-import { findExistingDuplicateModule } from '../utils/moduleDatasheet';
+import {
+  findExistingDuplicateBattery,
+  findExistingDuplicateInverter,
+  findExistingDuplicateModule,
+  prepareDatasheetUploadData,
+  resolveDatasheetMimeType,
+  resolveModuleDatasheetUrl,
+} from '../utils/moduleDatasheet';
 import {
   formatBRL,
   formatNumber,
@@ -49,6 +56,7 @@ interface EquipmentPricingViewProps {
   suppliers: OrnerSupplier[];
   hasLockedExternalPrice?: boolean;
   datasheetAnalyzeEndpoint?: string;
+  equipmentDatasheetAnalyzeEndpoint?: string;
   readOnly?: boolean;
   onChange: (updater: (prev: QuoteFormState) => QuoteFormState) => void;
   onAddEquipment: (item: OrnerStockItem) => Promise<void>;
@@ -102,6 +110,36 @@ interface ExtractedDatasheetModel {
   weight_kg: number;
   warranty_product_years: number;
   warranty_performance_years: number;
+  notes?: string;
+  selected: boolean;
+  alreadyExists: boolean;
+}
+
+interface ExtractedInverterDatasheetModel {
+  key: string;
+  model: string;
+  inverter_type: 'String' | 'Microinversor' | 'Híbrido';
+  nominal_power_kw: number;
+  max_dc_power_kw: number;
+  mppt_count: number;
+  inverter_efficiency_pct: number;
+  voltage: string;
+  phase: 'monofasico' | 'trifasico';
+  warranty_years: number;
+  notes?: string;
+  selected: boolean;
+  alreadyExists: boolean;
+}
+
+interface ExtractedBatteryDatasheetModel {
+  key: string;
+  model: string;
+  capacity_kwh: number;
+  battery_voltage_v: number;
+  battery_chemistry: string;
+  dod_pct: number;
+  cycles: number;
+  warranty_years: number;
   notes?: string;
   selected: boolean;
   alreadyExists: boolean;
@@ -490,6 +528,7 @@ export function EquipmentPricingView({
   suppliers,
   hasLockedExternalPrice = false,
   datasheetAnalyzeEndpoint = '/api/solar-module/analyze-datasheet',
+  equipmentDatasheetAnalyzeEndpoint = '/api/solar-equipment/analyze-datasheet',
   readOnly = false,
   onChange,
   onAddEquipment,
@@ -574,7 +613,26 @@ export function EquipmentPricingView({
   const [invVoltage, setInvVoltage] = useState('220V');
   const [invPhase, setInvPhase] = useState<'monofasico' | 'trifasico'>('monofasico');
   const [invEff, setInvEff] = useState(isMicro ? '96.7' : '97.6');
+  const [invWarrantyYears, setInvWarrantyYears] = useState<number>(
+    isMicro ? 12 : isHybrid ? 5 : 10,
+  );
   const [invDistributor, setInvDistributor] = useState('');
+  const [invSupplierId, setInvSupplierId] = useState<string | undefined>(undefined);
+  const [invBrandMatchedFromSystem, setInvBrandMatchedFromSystem] = useState(false);
+  const [invSupplierMatchedFromSystem, setInvSupplierMatchedFromSystem] = useState(false);
+  const [invDatasheet, setInvDatasheet] = useState<PendingModuleDatasheet | null>(null);
+  const [invDatasheetReading, setInvDatasheetReading] = useState(false);
+  const [invDatasheetNotice, setInvDatasheetNotice] =
+    useState<ModuleDatasheetNotice | null>(null);
+  const [invDatasheetInverters, setInvDatasheetInverters] = useState<
+    ExtractedInverterDatasheetModel[]
+  >([]);
+  const [invDatasheetBatteries, setInvDatasheetBatteries] = useState<
+    ExtractedBatteryDatasheetModel[]
+  >([]);
+  const [showInvDatasheetModal, setShowInvDatasheetModal] = useState(false);
+  const [savingInvBatch, setSavingInvBatch] = useState(false);
+  const invDatasheetInputRef = useRef<HTMLInputElement>(null);
 
   // Formulário para inclusão manual de bateria
   const [batBrand, setBatBrand] = useState('');
@@ -584,7 +642,21 @@ export function EquipmentPricingView({
   const [batChemistry, setBatChemistry] = useState('LiFePO4 (Lítio)');
   const [batDodPct, setBatDodPct] = useState('90');
   const [batCycles, setBatCycles] = useState('6000');
+  const [batWarrantyYears, setBatWarrantyYears] = useState<number>(10);
   const [batDistributor, setBatDistributor] = useState('');
+  const [batSupplierId, setBatSupplierId] = useState<string | undefined>(undefined);
+  const [batBrandMatchedFromSystem, setBatBrandMatchedFromSystem] = useState(false);
+  const [batSupplierMatchedFromSystem, setBatSupplierMatchedFromSystem] = useState(false);
+  const [batDatasheet, setBatDatasheet] = useState<PendingModuleDatasheet | null>(null);
+  const [batDatasheetReading, setBatDatasheetReading] = useState(false);
+  const [batDatasheetNotice, setBatDatasheetNotice] =
+    useState<ModuleDatasheetNotice | null>(null);
+  const [batDatasheetModels, setBatDatasheetModels] = useState<
+    ExtractedBatteryDatasheetModel[]
+  >([]);
+  const [showBatDatasheetModal, setShowBatDatasheetModal] = useState(false);
+  const [savingBatBatch, setSavingBatBatch] = useState(false);
+  const batDatasheetInputRef = useRef<HTMLInputElement>(null);
 
   const selectedModule = result.selectedModule;
   const selectedInverter = result.selectedInverter;
@@ -632,6 +704,11 @@ export function EquipmentPricingView({
     const set = new Set(topologyInverters.map((i) => i.brand).filter(Boolean));
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [topologyInverters]);
+
+  const allInverterBrands = useMemo(() => {
+    const set = new Set(invertersCatalog.map((i) => i.brand).filter(Boolean));
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [invertersCatalog]);
 
   const availableVoltages = useMemo(() => {
     const set = new Set(topologyInverters.map((i) => i.voltage ?? '220V'));
@@ -753,15 +830,72 @@ export function EquipmentPricingView({
     }));
   };
 
-  const openAddInverterForm = () => {
-    const targetType = isMicro ? 'Microinversor' : isHybrid ? 'Híbrido' : 'String';
+  const allEquipmentBrands = useMemo(() => {
+    const set = new Set<string>();
+    for (const b of allInverterBrands) set.add(b);
+    for (const b of batteryBrands) set.add(b);
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [allInverterBrands, batteryBrands]);
+
+  const resetInverterForm = (overrideType?: 'String' | 'Microinversor' | 'Híbrido') => {
+    const targetType =
+      overrideType ?? (isMicro ? 'Microinversor' : isHybrid ? 'Híbrido' : 'String');
     setInvType(targetType);
-    setInvPowerKw(isMicro ? '2.0' : '5.0');
-    setInvMaxDcKw(isMicro ? '2.8' : '7.5');
-    setInvChannels(isMicro ? '4' : '2');
-    setInvEff(isMicro ? '96.7' : isHybrid ? '97.6' : '98.0');
+    setInvBrand('');
+    setInvModel('');
+    setInvPowerKw(targetType === 'Microinversor' ? '2.0' : '5.0');
+    setInvMaxDcKw(
+      targetType === 'Microinversor' ? '2.8' : targetType === 'Híbrido' ? '6.5' : '7.5',
+    );
+    setInvChannels(targetType === 'Microinversor' ? '4' : '2');
+    setInvEff(
+      targetType === 'Microinversor' ? '96.7' : targetType === 'Híbrido' ? '97.6' : '98.0',
+    );
+    setInvWarrantyYears(
+      targetType === 'Microinversor' ? 12 : targetType === 'Híbrido' ? 5 : 10,
+    );
     setInvPhase('monofasico');
     setInvVoltage('220V');
+    setInvDistributor('');
+    setInvSupplierId(undefined);
+    setInvBrandMatchedFromSystem(false);
+    setInvSupplierMatchedFromSystem(false);
+    setInvDatasheet(null);
+    setInvDatasheetNotice(null);
+    setInvDatasheetInverters([]);
+    setInvDatasheetBatteries([]);
+    setShowInvDatasheetModal(false);
+    if (invDatasheetInputRef.current) {
+      invDatasheetInputRef.current.value = '';
+    }
+  };
+
+  const resetBatteryForm = () => {
+    setBatBrand('');
+    setBatModel('');
+    setBatCapacityKwh('5.12');
+    setBatVoltageV('51.2');
+    setBatChemistry('LiFePO4 (Lítio)');
+    setBatDodPct('90');
+    setBatCycles('6000');
+    setBatWarrantyYears(10);
+    setBatDistributor('');
+    setBatSupplierId(undefined);
+    setBatBrandMatchedFromSystem(false);
+    setBatSupplierMatchedFromSystem(false);
+    setBatDatasheet(null);
+    setBatDatasheetNotice(null);
+    setBatDatasheetModels([]);
+    setShowBatDatasheetModal(false);
+    if (batDatasheetInputRef.current) {
+      batDatasheetInputRef.current.value = '';
+    }
+  };
+
+  const openAddInverterForm = () => {
+    if (!showAddInverter) {
+      resetInverterForm();
+    }
     setShowAddInverter((prev) => !prev);
   };
 
@@ -770,13 +904,13 @@ export function EquipmentPricingView({
     for (const sup of suppliers) {
       if (sup.name?.trim()) set.add(sup.name.trim());
     }
-    for (const mod of modulesCatalog) {
-      for (const dist of mod.distributors ?? []) {
+    for (const item of [...modulesCatalog, ...invertersCatalog, ...batteriesCatalog]) {
+      for (const dist of item.distributors ?? []) {
         if (dist?.trim() && dist !== 'Cadastro manual') set.add(dist.trim());
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  }, [suppliers, modulesCatalog]);
+  }, [suppliers, modulesCatalog, invertersCatalog, batteriesCatalog]);
 
   const applyVariantToSingleForm = (
     variant: ExtractedDatasheetModel,
@@ -832,12 +966,7 @@ export function EquipmentPricingView({
     e.target.value = '';
     if (!file) return;
 
-    const rawMime = (file.type || '').toLowerCase();
-    const inferredMime =
-      rawMime === 'image/jpg'
-        ? 'image/jpeg'
-        : rawMime ||
-          (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : '');
+    const inferredMime = resolveDatasheetMimeType(file);
 
     if (!ACCEPTED_DATASHEET_MIME_TYPES.has(inferredMime)) {
       setModDatasheetNotice({
@@ -861,14 +990,14 @@ export function EquipmentPricingView({
     setShowDatasheetModelsModal(false);
 
     try {
-      const dataUrl = await readFileAsDataUrl(file);
-      const canEmbed = file.size <= MAX_DATASHEET_EMBED_BYTES;
+      const prepared = await prepareDatasheetUploadData(file, inferredMime);
+      const canEmbed = prepared.sizeBytes <= MAX_DATASHEET_EMBED_BYTES;
 
       setModDatasheet({
         name: file.name,
-        mimeType: inferredMime,
-        sizeBytes: file.size,
-        dataUrl: canEmbed ? dataUrl : undefined,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        dataUrl: canEmbed ? prepared.dataUrl : undefined,
       });
 
       const response = await fetch(datasheetAnalyzeEndpoint, {
@@ -876,8 +1005,8 @@ export function EquipmentPricingView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fileName: file.name,
-          mimeType: inferredMime,
-          base64Data: dataUrl,
+          mimeType: prepared.mimeType,
+          base64Data: prepared.dataUrl,
         }),
       });
 
@@ -1292,15 +1421,615 @@ export function EquipmentPricingView({
     }
   };
 
+  const applyInverterVariantToSingleForm = (
+    variant: ExtractedInverterDatasheetModel,
+    brandValue?: string,
+    brandMatched?: boolean,
+  ) => {
+    if (typeof brandValue === 'string' && brandValue.trim()) {
+      setInvBrand(brandValue.trim());
+      if (typeof brandMatched === 'boolean') setInvBrandMatchedFromSystem(brandMatched);
+    }
+    setInvType(variant.inverter_type);
+    setInvModel(variant.model);
+    setInvPowerKw(String(variant.nominal_power_kw));
+    setInvMaxDcKw(String(variant.max_dc_power_kw));
+    setInvChannels(String(variant.mppt_count));
+    setInvVoltage(
+      VOLTAGE_OPTIONS.includes(variant.voltage) ? variant.voltage : '220V',
+    );
+    setInvPhase(variant.phase);
+    setInvEff(String(variant.inverter_efficiency_pct));
+    setInvWarrantyYears(variant.warranty_years);
+  };
+
+  const applyBatteryVariantToSingleForm = (
+    variant: ExtractedBatteryDatasheetModel,
+    brandValue?: string,
+    brandMatched?: boolean,
+  ) => {
+    if (typeof brandValue === 'string' && brandValue.trim()) {
+      setBatBrand(brandValue.trim());
+      if (typeof brandMatched === 'boolean') setBatBrandMatchedFromSystem(brandMatched);
+    }
+    setBatModel(variant.model);
+    setBatCapacityKwh(String(variant.capacity_kwh));
+    setBatVoltageV(String(variant.battery_voltage_v));
+    const matchedChem = BATTERY_CHEMISTRIES.find(
+      (c) => c.toLowerCase() === variant.battery_chemistry.toLowerCase(),
+    );
+    setBatChemistry(matchedChem ?? BATTERY_CHEMISTRIES[0]);
+    setBatDodPct(String(variant.dod_pct));
+    setBatCycles(String(variant.cycles));
+    setBatWarrantyYears(variant.warranty_years);
+  };
+
+  const parseInverterModelsFromPayload = (
+    payload: Record<string, unknown>,
+    brandValue: string,
+    defaultInverterType: 'String' | 'Microinversor' | 'Híbrido',
+  ): ExtractedInverterDatasheetModel[] => {
+    const rawList = Array.isArray(payload.inverterModels)
+      ? (payload.inverterModels as Array<Record<string, unknown>>)
+      : [];
+    const rootType = String(payload.equipmentType ?? '').toLowerCase();
+    const fallbackType: 'String' | 'Microinversor' | 'Híbrido' =
+      rootType === 'micro'
+        ? 'Microinversor'
+        : rootType === 'hibrido'
+          ? 'Híbrido'
+          : rootType === 'string'
+            ? 'String'
+            : defaultInverterType;
+
+    return rawList
+      .map((item, idx) => {
+        const modelName = String(item.model ?? '').trim();
+        const nominalKw = Number(Number(item.nominal_power_kw ?? 0).toFixed(2));
+        if (!modelName || nominalKw < 0.2) return null;
+
+        const rawItemType = String(item.inverter_type ?? '').toLowerCase();
+        const resolvedType: 'String' | 'Microinversor' | 'Híbrido' =
+          rawItemType.includes('micro')
+            ? 'Microinversor'
+            : rawItemType.includes('hibrid') || rawItemType.includes('híbrid')
+              ? 'Híbrido'
+              : rawItemType.includes('string')
+                ? 'String'
+                : fallbackType;
+
+        const maxDcRaw = Number(item.max_dc_power_kw ?? 0);
+        const maxDcKw =
+          maxDcRaw > 0
+            ? Number(maxDcRaw.toFixed(2))
+            : Number(
+                (nominalKw * (resolvedType === 'Microinversor' ? 1.3 : 1.4)).toFixed(2),
+              );
+        const mpptCount =
+          Number(item.mppt_count) >= 1
+            ? Math.round(Number(item.mppt_count))
+            : resolvedType === 'Microinversor'
+              ? 4
+              : 2;
+        const effPct =
+          Number(item.inverter_efficiency_pct) >= 90
+            ? Number(Number(item.inverter_efficiency_pct).toFixed(1))
+            : resolvedType === 'Microinversor'
+              ? 96.7
+              : resolvedType === 'Híbrido'
+                ? 97.6
+                : 98.0;
+        const rawV = String(item.voltage ?? '220V').toUpperCase();
+        const voltage = rawV.includes('480')
+          ? '480V'
+          : rawV.includes('380')
+            ? '380V'
+            : rawV.includes('127')
+              ? '127V'
+              : '220V';
+        const rawPhase = String(item.phase ?? '').toLowerCase();
+        const phase: 'monofasico' | 'trifasico' = rawPhase.includes('tri')
+          ? 'trifasico'
+          : 'monofasico';
+        const warrantyYears =
+          Number(item.warranty_years) >= 2
+            ? Math.round(Number(item.warranty_years))
+            : resolvedType === 'Microinversor'
+              ? 12
+              : resolvedType === 'Híbrido'
+                ? 5
+                : 10;
+
+        const alreadyExists = Boolean(
+          findExistingDuplicateInverter(
+            brandValue,
+            modelName,
+            nominalKw,
+            invertersCatalog,
+          ),
+        );
+
+        return {
+          key: `ds-inv-${idx}-${nominalKw}-${modelName.slice(0, 12)}`,
+          model: modelName,
+          inverter_type: resolvedType,
+          nominal_power_kw: nominalKw,
+          max_dc_power_kw: maxDcKw,
+          mppt_count: mpptCount,
+          inverter_efficiency_pct: effPct,
+          voltage,
+          phase,
+          warranty_years: warrantyYears,
+          notes:
+            typeof item.notes === 'string' && item.notes.trim()
+              ? item.notes.trim()
+              : undefined,
+          selected: !alreadyExists,
+          alreadyExists,
+        } as ExtractedInverterDatasheetModel;
+      })
+      .filter((item): item is ExtractedInverterDatasheetModel => item !== null);
+  };
+
+  const parseBatteryModelsFromPayload = (
+    payload: Record<string, unknown>,
+    brandValue: string,
+  ): ExtractedBatteryDatasheetModel[] => {
+    const rawList = Array.isArray(payload.batteryModels)
+      ? (payload.batteryModels as Array<Record<string, unknown>>)
+      : [];
+
+    return rawList
+      .map((item, idx) => {
+        const modelName = String(item.model ?? '').trim();
+        const capKwh = Number(Number(item.capacity_kwh ?? 0).toFixed(2));
+        if (!modelName || capKwh < 0.3) return null;
+
+        const voltageV =
+          Number(item.battery_voltage_v) >= 10
+            ? Number(Number(item.battery_voltage_v).toFixed(1))
+            : 51.2;
+        const chemRaw = String(item.battery_chemistry ?? '').trim();
+        const chemistry =
+          BATTERY_CHEMISTRIES.find(
+            (c) => c.toLowerCase() === chemRaw.toLowerCase(),
+          ) ??
+          (voltageV >= 100 ? 'LiFePO4 Alta Tensão (HV)' : 'LiFePO4 (Lítio)');
+        const isLeadAcid = chemistry.includes('Estacionária');
+        const dodPct =
+          Number(item.dod_pct) >= 40 && Number(item.dod_pct) <= 100
+            ? Math.round(Number(item.dod_pct))
+            : isLeadAcid
+              ? 50
+              : 90;
+        const cycles =
+          Number(item.cycles) >= 300
+            ? Math.round(Number(item.cycles))
+            : isLeadAcid
+              ? 1000
+              : 6000;
+        const warrantyYears =
+          Number(item.warranty_years) >= 1
+            ? Math.round(Number(item.warranty_years))
+            : isLeadAcid
+              ? 2
+              : 10;
+
+        const alreadyExists = Boolean(
+          findExistingDuplicateBattery(
+            brandValue,
+            modelName,
+            capKwh,
+            batteriesCatalog,
+          ),
+        );
+
+        return {
+          key: `ds-bat-${idx}-${capKwh}-${modelName.slice(0, 12)}`,
+          model: modelName,
+          capacity_kwh: capKwh,
+          battery_voltage_v: voltageV,
+          battery_chemistry: chemistry,
+          dod_pct: dodPct,
+          cycles,
+          warranty_years: warrantyYears,
+          notes:
+            typeof item.notes === 'string' && item.notes.trim()
+              ? item.notes.trim()
+              : undefined,
+          selected: !alreadyExists,
+          alreadyExists,
+        } as ExtractedBatteryDatasheetModel;
+      })
+      .filter((item): item is ExtractedBatteryDatasheetModel => item !== null);
+  };
+
+  const handleInverterDatasheetChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const inferredMime = resolveDatasheetMimeType(file);
+    if (!ACCEPTED_DATASHEET_MIME_TYPES.has(inferredMime)) {
+      setInvDatasheetNotice({
+        type: 'error',
+        message: 'Formato não suportado. Anexe o datasheet em PDF, JPG, PNG ou WEBP.',
+      });
+      return;
+    }
+
+    if (file.size > MAX_DATASHEET_READ_BYTES) {
+      setInvDatasheetNotice({
+        type: 'error',
+        message: 'Arquivo excede o limite de 10 MB para leitura do datasheet.',
+      });
+      return;
+    }
+
+    setInvDatasheetReading(true);
+    setInvDatasheetNotice(null);
+    setInvDatasheetInverters([]);
+    setInvDatasheetBatteries([]);
+    setShowInvDatasheetModal(false);
+
+    try {
+      const prepared = await prepareDatasheetUploadData(file, inferredMime);
+      const canEmbed = prepared.sizeBytes <= MAX_DATASHEET_EMBED_BYTES;
+
+      setInvDatasheet({
+        name: file.name,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        dataUrl: canEmbed ? prepared.dataUrl : undefined,
+      });
+
+      const categoryHint =
+        invType === 'Microinversor'
+          ? 'micro'
+          : invType === 'Híbrido' || isHybrid
+            ? 'hibrido'
+            : 'string';
+
+      const response = await fetch(equipmentDatasheetAnalyzeEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: prepared.mimeType,
+          base64Data: prepared.dataUrl,
+          categoryHint,
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') ?? '';
+      let payload: Record<string, unknown> | null = null;
+      if (contentType.includes('application/json')) {
+        try {
+          payload = (await response.json()) as Record<string, unknown>;
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!response.ok || !payload) {
+        const errMsg =
+          typeof payload?.error === 'string' && payload.error.trim().length > 0
+            ? payload.error
+            : 'Datasheet anexado, mas não foi possível preencher os dados automaticamente. Preencha os campos abaixo e salve normalmente.';
+        setInvDatasheetNotice({ type: 'warning', message: errMsg });
+        return;
+      }
+
+      const rawBrandStr =
+        typeof payload.brand === 'string' ? payload.brand.trim() : '';
+      const rawDistStr =
+        typeof payload.distributor === 'string' ? payload.distributor.trim() : '';
+
+      const brandMatch = matchRegisteredBrand(rawBrandStr, allEquipmentBrands);
+      const supplierMatch = matchRegisteredSupplier(
+        rawDistStr || undefined,
+        rawBrandStr || undefined,
+        suppliers,
+        existingDistributorNames,
+      );
+
+      if (brandMatch.value) {
+        setInvBrand(brandMatch.value);
+        setInvBrandMatchedFromSystem(brandMatch.matched);
+      } else {
+        setInvBrandMatchedFromSystem(false);
+      }
+
+      if (supplierMatch.name) {
+        setInvDistributor(supplierMatch.name);
+        setInvSupplierId(supplierMatch.supplierId);
+        setInvSupplierMatchedFromSystem(supplierMatch.matched);
+      } else {
+        setInvSupplierId(undefined);
+        setInvSupplierMatchedFromSystem(false);
+      }
+
+      const parsedInverters = parseInverterModelsFromPayload(
+        payload,
+        brandMatch.value,
+        invType,
+      );
+      const parsedBatteries = parseBatteryModelsFromPayload(
+        payload,
+        brandMatch.value,
+      );
+
+      if (parsedInverters.length === 0 && parsedBatteries.length === 0) {
+        const isModuleFile = String(payload.equipmentType ?? '').toLowerCase() === 'modulo';
+        setInvDatasheetNotice({
+          type: 'warning',
+          message: isModuleFile
+            ? 'Este arquivo parece ser um datasheet de placa fotovoltaica. Anexe-o no Passo 1 (Módulos) ou envie o datasheet de um inversor, microinversor, híbrido ou bateria.'
+            : 'Não foi possível identificar modelos de inversor ou bateria neste datasheet. Você pode preencher os campos manualmente e salvar.',
+        });
+        return;
+      }
+
+      setInvDatasheetInverters(parsedInverters);
+      setInvDatasheetBatteries(parsedBatteries);
+
+      if (parsedInverters.length > 0) {
+        const primaryInv =
+          parsedInverters.find((v) => !v.alreadyExists) ??
+          parsedInverters[parsedInverters.length - 1];
+        applyInverterVariantToSingleForm(
+          primaryInv,
+          brandMatch.value,
+          brandMatch.matched,
+        );
+      }
+
+      if (parsedBatteries.length > 0) {
+        const primaryBat =
+          parsedBatteries.find((b) => !b.alreadyExists) ??
+          parsedBatteries[parsedBatteries.length - 1];
+        applyBatteryVariantToSingleForm(
+          primaryBat,
+          brandMatch.value,
+          brandMatch.matched,
+        );
+      }
+
+      const matchHints: string[] = [];
+      if (brandMatch.matched && brandMatch.value) {
+        matchHints.push(`fabricante vinculado ao cadastro "${brandMatch.value}"`);
+      }
+      if (supplierMatch.matched && supplierMatch.name) {
+        matchHints.push(`fornecedor vinculado "${supplierMatch.name}"`);
+      }
+      const matchHintText =
+        matchHints.length > 0 ? ` (${matchHints.join(' · ')})` : '';
+      const embedNote = canEmbed
+        ? ''
+        : ' Arquivo acima de 2,2 MB: os dados técnicos serão salvos com a referência do datasheet.';
+
+      const totalDetected = parsedInverters.length + parsedBatteries.length;
+
+      if (parsedBatteries.length > 0) {
+        setShowInvDatasheetModal(true);
+        const summaryParts: string[] = [];
+        if (parsedInverters.length > 0) {
+          summaryParts.push(
+            `${parsedInverters.length} ${parsedInverters.length === 1 ? 'inversor' : 'inversores'}`,
+          );
+        }
+        summaryParts.push(
+          `${parsedBatteries.length} ${parsedBatteries.length === 1 ? 'bateria' : 'baterias'}`,
+        );
+        setInvDatasheetNotice({
+          type: 'success',
+          message: `Foram encontrados ${summaryParts.join(' e ')} neste datasheet${matchHintText}. Selecione no quadro quais equipamentos deseja cadastrar no banco.${embedNote}`,
+          modelsCount: totalDetected,
+        });
+      } else if (parsedInverters.length > 1) {
+        setShowInvDatasheetModal(true);
+        setInvDatasheetNotice({
+          type: 'success',
+          message: `Foram encontrados ${parsedInverters.length} modelos de inversor neste datasheet${matchHintText}. Selecione no quadro quais modelos deseja cadastrar no banco.${embedNote}`,
+          modelsCount: parsedInverters.length,
+        });
+      } else {
+        const firstNote = parsedInverters[0]?.notes
+          ? ` (${parsedInverters[0].notes})`
+          : '';
+        setInvDatasheetNotice({
+          type: 'success',
+          message: `Dados técnicos preenchidos a partir do datasheet${firstNote}${matchHintText}. Confira os valores antes de salvar.${embedNote}`,
+        });
+      }
+    } catch {
+      setInvDatasheetNotice({
+        type: 'warning',
+        message:
+          'Datasheet anexado, mas houve falha de conexão ao ler o arquivo automaticamente. Você pode preencher os campos manualmente e salvar.',
+      });
+    } finally {
+      setInvDatasheetReading(false);
+    }
+  };
+
+  const handleSaveSelectedInverterDatasheetModels = async () => {
+    const brandInput = invBrand.trim();
+    if (!brandInput) return;
+
+    const brandMatch = matchRegisteredBrand(brandInput, allEquipmentBrands);
+    const finalBrand = brandMatch.value;
+
+    const selectedInvs = invDatasheetInverters.filter(
+      (v) =>
+        v.selected &&
+        !findExistingDuplicateInverter(
+          finalBrand,
+          v.model,
+          v.nominal_power_kw,
+          invertersCatalog,
+        ),
+    );
+    const selectedBats = invDatasheetBatteries.filter(
+      (b) =>
+        b.selected &&
+        !findExistingDuplicateBattery(
+          finalBrand,
+          b.model,
+          b.capacity_kwh,
+          batteriesCatalog,
+        ),
+    );
+
+    const totalSelected = selectedInvs.length + selectedBats.length;
+    if (totalSelected === 0) return;
+
+    const rawDist = invDistributor.trim();
+    const supplierMatch = rawDist
+      ? matchRegisteredSupplier(rawDist, undefined, suppliers, existingDistributorNames)
+      : { name: '', supplierId: invSupplierId, matched: false };
+    const finalDistributor = supplierMatch.name || rawDist;
+    const finalSupplierId = supplierMatch.supplierId ?? invSupplierId;
+
+    setSavingInvBatch(true);
+    try {
+      const baseTs = Date.now();
+      const canEmbedOnAll =
+        Boolean(invDatasheet?.dataUrl) &&
+        (invDatasheet?.sizeBytes ?? 0) * totalSelected <= MAX_DATASHEET_EMBED_BYTES;
+
+      let itemIndex = 0;
+      const itemsToSave: OrnerStockItem[] = [];
+
+      for (const variant of selectedInvs) {
+        const shouldAttachDataUrl =
+          Boolean(invDatasheet?.dataUrl) && (canEmbedOnAll || itemIndex === 0);
+        const nominalKw = Math.max(0.3, variant.nominal_power_kw);
+        const maxDcKw = Math.max(nominalKw, variant.max_dc_power_kw);
+        const skuPrefix =
+          variant.inverter_type === 'Microinversor'
+            ? 'MIC'
+            : variant.inverter_type === 'Híbrido'
+              ? 'HIB'
+              : 'STR';
+
+        itemsToSave.push({
+          id: `inv-custom-${baseTs}-${itemIndex}`,
+          category: 'inversor',
+          brand: finalBrand,
+          model: variant.model.trim() || `${variant.inverter_type} ${nominalKw}kW`,
+          sku: `CUSTOM-${skuPrefix}-${nominalKw}KW`,
+          ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+          quantity: 50,
+          unit_cost: Math.round(
+            nominalKw *
+              (variant.inverter_type === 'Híbrido'
+                ? 1350
+                : variant.inverter_type === 'Microinversor'
+                  ? 850
+                  : 720),
+          ),
+          inverter_type: variant.inverter_type,
+          nominal_power_kw: nominalKw,
+          max_dc_power_kw: maxDcKw,
+          mppt_count: Math.max(1, Math.round(variant.mppt_count)),
+          inverter_efficiency_pct: variant.inverter_efficiency_pct,
+          voltage: variant.voltage,
+          phase: variant.phase,
+          warranty_years: variant.warranty_years,
+          distributors: finalDistributor ? [finalDistributor] : ['Cadastro manual'],
+          catalog_source: 'custom',
+          ...(invDatasheet
+            ? {
+                datasheet_name: invDatasheet.name,
+                datasheet_mime: invDatasheet.mimeType,
+                datasheet_size_bytes: invDatasheet.sizeBytes,
+                ...(shouldAttachDataUrl
+                  ? { datasheet_data_url: invDatasheet.dataUrl }
+                  : {}),
+              }
+            : {}),
+        });
+        itemIndex += 1;
+      }
+
+      for (const variant of selectedBats) {
+        const shouldAttachDataUrl =
+          Boolean(invDatasheet?.dataUrl) && (canEmbedOnAll || itemIndex === 0);
+        const capKwh = Math.max(0.5, variant.capacity_kwh);
+
+        itemsToSave.push({
+          id: `bat-custom-${baseTs}-${itemIndex}`,
+          category: 'bateria',
+          brand: finalBrand,
+          model: variant.model.trim() || `Bateria ${capKwh} kWh`,
+          sku: `CUSTOM-BAT-${capKwh}KWH`,
+          ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+          quantity: 20,
+          unit_cost: Math.round(capKwh * 1350),
+          capacity_kwh: capKwh,
+          battery_voltage_v: variant.battery_voltage_v,
+          battery_chemistry: variant.battery_chemistry,
+          dod_pct: variant.dod_pct,
+          cycles: variant.cycles,
+          warranty_years: variant.warranty_years,
+          distributors: finalDistributor ? [finalDistributor] : ['Cadastro manual'],
+          catalog_source: 'custom',
+          ...(invDatasheet
+            ? {
+                datasheet_name: invDatasheet.name,
+                datasheet_mime: invDatasheet.mimeType,
+                datasheet_size_bytes: invDatasheet.sizeBytes,
+                ...(shouldAttachDataUrl
+                  ? { datasheet_data_url: invDatasheet.dataUrl }
+                  : {}),
+              }
+            : {}),
+        });
+        itemIndex += 1;
+      }
+
+      if (onAddEquipments) {
+        await onAddEquipments(itemsToSave);
+      } else {
+        for (const item of itemsToSave) {
+          await onAddEquipment(item);
+        }
+      }
+
+      resetInverterForm();
+      setShowAddInverter(false);
+    } finally {
+      setSavingInvBatch(false);
+    }
+  };
+
+  const invSingleFormDuplicate = useMemo(
+    () =>
+      findExistingDuplicateInverter(
+        invBrand,
+        invModel,
+        Number(invPowerKw) || 0,
+        invertersCatalog,
+      ),
+    [invBrand, invModel, invPowerKw, invertersCatalog],
+  );
+
   const handleSaveNewInverter = async (e: FormEvent) => {
     e.preventDefault();
-    const brand = invBrand.trim();
+    const rawBrand = invBrand.trim();
     const model = invModel.trim();
     const nominalKw = Math.max(
       0.3,
       Number(invPowerKw) || (invType === 'Microinversor' ? 2.0 : 5.0),
     );
-    if (!brand || !model) return;
+    if (!rawBrand || !model) return;
+
+    const brandMatch = matchRegisteredBrand(rawBrand, allInverterBrands);
+    const brand = brandMatch.value;
+    if (findExistingDuplicateInverter(brand, model, nominalKw, invertersCatalog)) {
+      return;
+    }
 
     setSavingItem(true);
     try {
@@ -1310,8 +2039,14 @@ export function EquipmentPricingView({
         Math.round(Number(invChannels) || (invType === 'Microinversor' ? 4 : 2)),
       );
       const eff =
-        Number(invEff) || (invType === 'Microinversor' ? 96.7 : invType === 'Híbrido' ? 97.6 : 98.0);
-      const distributor = invDistributor.trim();
+        Number(invEff) ||
+        (invType === 'Microinversor' ? 96.7 : invType === 'Híbrido' ? 97.6 : 98.0);
+      const rawDist = invDistributor.trim();
+      const supplierMatch = rawDist
+        ? matchRegisteredSupplier(rawDist, undefined, suppliers, existingDistributorNames)
+        : { name: '', supplierId: invSupplierId, matched: false };
+      const distributor = supplierMatch.name || rawDist;
+      const resolvedSupplierId = supplierMatch.supplierId ?? invSupplierId;
 
       const newInverter: OrnerStockItem = {
         id: `inv-custom-${Date.now()}`,
@@ -1319,9 +2054,11 @@ export function EquipmentPricingView({
         brand,
         model,
         sku: `CUSTOM-${invType === 'Microinversor' ? 'MIC' : invType === 'Híbrido' ? 'HIB' : 'STR'}-${nominalKw}KW`,
+        ...(resolvedSupplierId ? { supplier_id: resolvedSupplierId } : {}),
         quantity: 50,
         unit_cost: Math.round(
-          nominalKw * (invType === 'Híbrido' ? 1350 : invType === 'Microinversor' ? 850 : 720),
+          nominalKw *
+            (invType === 'Híbrido' ? 1350 : invType === 'Microinversor' ? 850 : 720),
         ),
         inverter_type: invType,
         nominal_power_kw: nominalKw,
@@ -1330,34 +2067,311 @@ export function EquipmentPricingView({
         inverter_efficiency_pct: eff,
         voltage: invVoltage,
         phase: invPhase,
-        warranty_years: invType === 'Microinversor' ? 12 : invType === 'Híbrido' ? 5 : 10,
+        warranty_years:
+          invWarrantyYears ||
+          (invType === 'Microinversor' ? 12 : invType === 'Híbrido' ? 5 : 10),
         distributors: distributor ? [distributor] : ['Cadastro manual'],
         catalog_source: 'custom',
+        ...(invDatasheet
+          ? {
+              datasheet_name: invDatasheet.name,
+              datasheet_mime: invDatasheet.mimeType,
+              datasheet_size_bytes: invDatasheet.sizeBytes,
+              ...(invDatasheet.dataUrl
+                ? { datasheet_data_url: invDatasheet.dataUrl }
+                : {}),
+            }
+          : {}),
       };
 
       await onAddEquipment(newInverter);
-      setInvBrand('');
-      setInvModel('');
-      setInvDistributor('');
+      resetInverterForm();
       setShowAddInverter(false);
     } finally {
       setSavingItem(false);
     }
   };
 
+  const handleBatteryDatasheetChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const inferredMime = resolveDatasheetMimeType(file);
+    if (!ACCEPTED_DATASHEET_MIME_TYPES.has(inferredMime)) {
+      setBatDatasheetNotice({
+        type: 'error',
+        message: 'Formato não suportado. Anexe o datasheet em PDF, JPG, PNG ou WEBP.',
+      });
+      return;
+    }
+
+    if (file.size > MAX_DATASHEET_READ_BYTES) {
+      setBatDatasheetNotice({
+        type: 'error',
+        message: 'Arquivo excede o limite de 10 MB para leitura do datasheet.',
+      });
+      return;
+    }
+
+    setBatDatasheetReading(true);
+    setBatDatasheetNotice(null);
+    setBatDatasheetModels([]);
+    setShowBatDatasheetModal(false);
+
+    try {
+      const prepared = await prepareDatasheetUploadData(file, inferredMime);
+      const canEmbed = prepared.sizeBytes <= MAX_DATASHEET_EMBED_BYTES;
+
+      setBatDatasheet({
+        name: file.name,
+        mimeType: prepared.mimeType,
+        sizeBytes: prepared.sizeBytes,
+        dataUrl: canEmbed ? prepared.dataUrl : undefined,
+      });
+
+      const response = await fetch(equipmentDatasheetAnalyzeEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          mimeType: prepared.mimeType,
+          base64Data: prepared.dataUrl,
+          categoryHint: 'bateria',
+        }),
+      });
+
+      const contentType = response.headers.get('content-type') ?? '';
+      let payload: Record<string, unknown> | null = null;
+      if (contentType.includes('application/json')) {
+        try {
+          payload = (await response.json()) as Record<string, unknown>;
+        } catch {
+          payload = null;
+        }
+      }
+
+      if (!response.ok || !payload) {
+        const errMsg =
+          typeof payload?.error === 'string' && payload.error.trim().length > 0
+            ? payload.error
+            : 'Datasheet anexado, mas não foi possível preencher os dados automaticamente. Preencha os campos abaixo e salve normalmente.';
+        setBatDatasheetNotice({ type: 'warning', message: errMsg });
+        return;
+      }
+
+      const rawBrandStr =
+        typeof payload.brand === 'string' ? payload.brand.trim() : '';
+      const rawDistStr =
+        typeof payload.distributor === 'string' ? payload.distributor.trim() : '';
+
+      const brandMatch = matchRegisteredBrand(rawBrandStr, allEquipmentBrands);
+      const supplierMatch = matchRegisteredSupplier(
+        rawDistStr || undefined,
+        rawBrandStr || undefined,
+        suppliers,
+        existingDistributorNames,
+      );
+
+      if (brandMatch.value) {
+        setBatBrand(brandMatch.value);
+        setBatBrandMatchedFromSystem(brandMatch.matched);
+      } else {
+        setBatBrandMatchedFromSystem(false);
+      }
+
+      if (supplierMatch.name) {
+        setBatDistributor(supplierMatch.name);
+        setBatSupplierId(supplierMatch.supplierId);
+        setBatSupplierMatchedFromSystem(supplierMatch.matched);
+      } else {
+        setBatSupplierId(undefined);
+        setBatSupplierMatchedFromSystem(false);
+      }
+
+      const parsedBatteries = parseBatteryModelsFromPayload(
+        payload,
+        brandMatch.value,
+      );
+
+      if (parsedBatteries.length === 0) {
+        setBatDatasheetNotice({
+          type: 'warning',
+          message:
+            'Não foi possível identificar modelos de bateria neste datasheet. Você pode preencher os campos manualmente e salvar.',
+        });
+        return;
+      }
+
+      setBatDatasheetModels(parsedBatteries);
+
+      const primaryBat =
+        parsedBatteries.find((b) => !b.alreadyExists) ??
+        parsedBatteries[parsedBatteries.length - 1];
+      applyBatteryVariantToSingleForm(
+        primaryBat,
+        brandMatch.value,
+        brandMatch.matched,
+      );
+
+      const matchHints: string[] = [];
+      if (brandMatch.matched && brandMatch.value) {
+        matchHints.push(`fabricante vinculado ao cadastro "${brandMatch.value}"`);
+      }
+      if (supplierMatch.matched && supplierMatch.name) {
+        matchHints.push(`fornecedor vinculado "${supplierMatch.name}"`);
+      }
+      const matchHintText =
+        matchHints.length > 0 ? ` (${matchHints.join(' · ')})` : '';
+      const embedNote = canEmbed
+        ? ''
+        : ' Arquivo acima de 2,2 MB: os dados técnicos serão salvos com a referência do datasheet.';
+
+      if (parsedBatteries.length > 1) {
+        setShowBatDatasheetModal(true);
+        setBatDatasheetNotice({
+          type: 'success',
+          message: `Foram encontrados ${parsedBatteries.length} modelos de bateria neste datasheet${matchHintText}. Selecione no quadro quais modelos deseja cadastrar no banco.${embedNote}`,
+          modelsCount: parsedBatteries.length,
+        });
+      } else {
+        const firstNote = parsedBatteries[0]?.notes
+          ? ` (${parsedBatteries[0].notes})`
+          : '';
+        setBatDatasheetNotice({
+          type: 'success',
+          message: `Dados técnicos preenchidos a partir do datasheet${firstNote}${matchHintText}. Confira os valores antes de salvar.${embedNote}`,
+        });
+      }
+    } catch {
+      setBatDatasheetNotice({
+        type: 'warning',
+        message:
+          'Datasheet anexado, mas houve falha de conexão ao ler o arquivo automaticamente. Você pode preencher os campos manualmente e salvar.',
+      });
+    } finally {
+      setBatDatasheetReading(false);
+    }
+  };
+
+  const handleSaveSelectedBatteryDatasheetModels = async () => {
+    const brandInput = batBrand.trim();
+    if (!brandInput) return;
+
+    const brandMatch = matchRegisteredBrand(brandInput, allEquipmentBrands);
+    const finalBrand = brandMatch.value;
+    const selectedModels = batDatasheetModels.filter(
+      (b) =>
+        b.selected &&
+        !findExistingDuplicateBattery(
+          finalBrand,
+          b.model,
+          b.capacity_kwh,
+          batteriesCatalog,
+        ),
+    );
+    if (selectedModels.length === 0) return;
+
+    const rawDist = batDistributor.trim();
+    const supplierMatch = rawDist
+      ? matchRegisteredSupplier(rawDist, undefined, suppliers, existingDistributorNames)
+      : { name: '', supplierId: batSupplierId, matched: false };
+    const finalDistributor = supplierMatch.name || rawDist;
+    const finalSupplierId = supplierMatch.supplierId ?? batSupplierId;
+
+    setSavingBatBatch(true);
+    try {
+      const baseTs = Date.now();
+      const canEmbedOnAll =
+        Boolean(batDatasheet?.dataUrl) &&
+        (batDatasheet?.sizeBytes ?? 0) * selectedModels.length <=
+          MAX_DATASHEET_EMBED_BYTES;
+
+      const itemsToSave: OrnerStockItem[] = selectedModels.map((variant, idx) => {
+        const capKwh = Math.max(0.5, variant.capacity_kwh);
+        const shouldAttachDataUrl =
+          Boolean(batDatasheet?.dataUrl) && (canEmbedOnAll || idx === 0);
+
+        return {
+          id: `bat-custom-${baseTs}-${idx}`,
+          category: 'bateria',
+          brand: finalBrand,
+          model: variant.model.trim() || `Bateria ${capKwh} kWh`,
+          sku: `CUSTOM-BAT-${capKwh}KWH`,
+          ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+          quantity: 20,
+          unit_cost: Math.round(capKwh * 1350),
+          capacity_kwh: capKwh,
+          battery_voltage_v: variant.battery_voltage_v,
+          battery_chemistry: variant.battery_chemistry,
+          dod_pct: variant.dod_pct,
+          cycles: variant.cycles,
+          warranty_years: variant.warranty_years,
+          distributors: finalDistributor ? [finalDistributor] : ['Cadastro manual'],
+          catalog_source: 'custom',
+          ...(batDatasheet
+            ? {
+                datasheet_name: batDatasheet.name,
+                datasheet_mime: batDatasheet.mimeType,
+                datasheet_size_bytes: batDatasheet.sizeBytes,
+                ...(shouldAttachDataUrl
+                  ? { datasheet_data_url: batDatasheet.dataUrl }
+                  : {}),
+              }
+            : {}),
+        };
+      });
+
+      if (onAddEquipments) {
+        await onAddEquipments(itemsToSave);
+      } else {
+        for (const item of itemsToSave) {
+          await onAddEquipment(item);
+        }
+      }
+
+      resetBatteryForm();
+      setShowAddBattery(false);
+    } finally {
+      setSavingBatBatch(false);
+    }
+  };
+
+  const batSingleFormDuplicate = useMemo(
+    () =>
+      findExistingDuplicateBattery(
+        batBrand,
+        batModel,
+        Number(batCapacityKwh) || 0,
+        batteriesCatalog,
+      ),
+    [batBrand, batModel, batCapacityKwh, batteriesCatalog],
+  );
+
   const handleSaveNewBattery = async (e: FormEvent) => {
     e.preventDefault();
-    const brand = batBrand.trim();
+    const rawBrand = batBrand.trim();
     const model = batModel.trim();
     const capKwh = Math.max(0.5, Number(batCapacityKwh) || 5.12);
-    if (!brand || !model) return;
+    if (!rawBrand || !model) return;
+
+    const brandMatch = matchRegisteredBrand(rawBrand, allEquipmentBrands);
+    const brand = brandMatch.value;
+    if (findExistingDuplicateBattery(brand, model, capKwh, batteriesCatalog)) {
+      return;
+    }
 
     setSavingItem(true);
     try {
       const voltageV = Number(batVoltageV) || 51.2;
       const dodPct = Math.min(100, Math.max(50, Number(batDodPct) || 90));
       const cycles = Math.max(500, Math.round(Number(batCycles) || 6000));
-      const distributor = batDistributor.trim();
+      const rawDist = batDistributor.trim();
+      const supplierMatch = rawDist
+        ? matchRegisteredSupplier(rawDist, undefined, suppliers, existingDistributorNames)
+        : { name: '', supplierId: batSupplierId, matched: false };
+      const distributor = supplierMatch.name || rawDist;
+      const resolvedSupplierId = supplierMatch.supplierId ?? batSupplierId;
 
       const newBattery: OrnerStockItem = {
         id: `bat-custom-${Date.now()}`,
@@ -1365,6 +2379,7 @@ export function EquipmentPricingView({
         brand,
         model,
         sku: `CUSTOM-BAT-${capKwh}KWH`,
+        ...(resolvedSupplierId ? { supplier_id: resolvedSupplierId } : {}),
         quantity: 20,
         unit_cost: Math.round(capKwh * 1350),
         capacity_kwh: capKwh,
@@ -1372,15 +2387,24 @@ export function EquipmentPricingView({
         battery_chemistry: batChemistry,
         dod_pct: dodPct,
         cycles,
-        warranty_years: batChemistry.includes('Estacionária') ? 2 : 10,
+        warranty_years:
+          batWarrantyYears || (batChemistry.includes('Estacionária') ? 2 : 10),
         distributors: distributor ? [distributor] : ['Cadastro manual'],
         catalog_source: 'custom',
+        ...(batDatasheet
+          ? {
+              datasheet_name: batDatasheet.name,
+              datasheet_mime: batDatasheet.mimeType,
+              datasheet_size_bytes: batDatasheet.sizeBytes,
+              ...(batDatasheet.dataUrl
+                ? { datasheet_data_url: batDatasheet.dataUrl }
+                : {}),
+            }
+          : {}),
       };
 
       await onAddEquipment(newBattery);
-      setBatBrand('');
-      setBatModel('');
-      setBatDistributor('');
+      resetBatteryForm();
       setShowAddBattery(false);
     } finally {
       setSavingItem(false);
@@ -1833,11 +2857,6 @@ export function EquipmentPricingView({
                     }}
                     className={inputBase}
                   />
-                  <datalist id="registered-suppliers-list">
-                    {existingDistributorNames.map((name) => (
-                      <option key={name} value={name} />
-                    ))}
-                  </datalist>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -2409,14 +3428,131 @@ export function EquipmentPricingView({
               onSubmit={handleSaveNewInverter}
               className="p-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/70 space-y-3"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Cadastrar novo inversor, microinversor ou híbrido
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Salvo na lista e selecionado automaticamente
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div>
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Cadastrar novo inversor, microinversor ou híbrido
+                  </span>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {isHybrid || invType === 'Híbrido'
+                      ? 'Salvo no banco de dados para futuros orçamentos · Em sistema híbrido, também aceita datasheet de baterias'
+                      : 'Salvo no banco de dados para reutilizar em futuros orçamentos e selecionado automaticamente'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={invDatasheetInputRef}
+                    type="file"
+                    accept=".pdf,image/jpeg,image/png,image/webp"
+                    onChange={handleInverterDatasheetChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={invDatasheetReading}
+                    onClick={() => invDatasheetInputRef.current?.click()}
+                    className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:border-orange-600 hover:text-orange-700 dark:hover:text-orange-400 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    {invDatasheetReading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                    ) : (
+                      <FileUp className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                    )}
+                    {invDatasheetReading
+                      ? 'Lendo datasheet...'
+                      : invDatasheet
+                        ? 'Trocar datasheet'
+                        : isHybrid || invType === 'Híbrido'
+                          ? 'Anexar datasheet (inversor / bateria)'
+                          : 'Anexar datasheet'}
+                  </button>
+                </div>
               </div>
+
+              {invDatasheet && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Paperclip className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0" />
+                    <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                      {invDatasheet.name}
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                      {formatFileSize(invDatasheet.sizeBytes)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {invDatasheet.dataUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewDatasheet({
+                            title:
+                              `${invBrand.trim()} ${invModel.trim()}`.trim() ||
+                              'Datasheet do equipamento',
+                            fileName: invDatasheet.name,
+                            mimeType: invDatasheet.mimeType,
+                            dataUrl: invDatasheet.dataUrl!,
+                            sizeBytes: invDatasheet.sizeBytes,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-700 dark:text-orange-400 hover:underline"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Visualizar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInvDatasheet(null);
+                        setInvDatasheetNotice(null);
+                        setInvDatasheetInverters([]);
+                        setInvDatasheetBatteries([]);
+                      }}
+                      aria-label="Remover datasheet anexado"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Remover
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {invDatasheetNotice && (
+                <div
+                  className={`px-3 py-2.5 rounded-md border text-xs space-y-2 ${
+                    invDatasheetNotice.type === 'success'
+                      ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-900 dark:text-emerald-200'
+                      : invDatasheetNotice.type === 'warning'
+                        ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/60 text-amber-900 dark:text-amber-200'
+                        : 'bg-red-50/80 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-200'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    {invDatasheetNotice.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span>{invDatasheetNotice.message}</span>
+                  </div>
+                  {(invDatasheetInverters.length > 1 ||
+                    invDatasheetBatteries.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 pl-6">
+                      <button
+                        type="button"
+                        onClick={() => setShowInvDatasheetModal(true)}
+                        className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors"
+                      >
+                        Selecionar equipamentos do datasheet (
+                        {invDatasheetInverters.length + invDatasheetBatteries.length})
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
@@ -2433,17 +3569,20 @@ export function EquipmentPricingView({
                         setInvMaxDcKw('2.8');
                         setInvChannels('4');
                         setInvEff('96.7');
+                        setInvWarrantyYears(12);
                         setInvPhase('monofasico');
                       } else if (next === 'Híbrido') {
                         setInvPowerKw('5.0');
                         setInvMaxDcKw('6.5');
                         setInvChannels('2');
                         setInvEff('97.6');
+                        setInvWarrantyYears(5);
                       } else {
                         setInvPowerKw('5.0');
                         setInvMaxDcKw('7.5');
                         setInvChannels('2');
                         setInvEff('98.0');
+                        setInvWarrantyYears(10);
                       }
                     }}
                     className={inputBase}
@@ -2454,12 +3593,20 @@ export function EquipmentPricingView({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Fabricante *
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Fabricante *
+                    </label>
+                    {invBrandMatchedFromSystem && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Cadastro do sistema
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="text"
                     required
+                    list="registered-inverter-brands-list"
                     placeholder={
                       invType === 'Microinversor'
                         ? 'Ex.: Hoymiles, Deye, APsystems'
@@ -2468,9 +3615,17 @@ export function EquipmentPricingView({
                           : 'Ex.: Growatt, Sungrow, WEG'
                     }
                     value={invBrand}
-                    onChange={(e) => setInvBrand(e.target.value)}
+                    onChange={(e) => {
+                      setInvBrand(e.target.value);
+                      setInvBrandMatchedFromSystem(false);
+                    }}
                     className={inputBase}
                   />
+                  <datalist id="registered-inverter-brands-list">
+                    {allEquipmentBrands.map((b) => (
+                      <option key={b} value={b} />
+                    ))}
+                  </datalist>
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
@@ -2584,28 +3739,80 @@ export function EquipmentPricingView({
                 </div>
               </div>
 
+              {invSingleFormDuplicate && (
+                <div className="px-3 py-2.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Ban className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                    <span>
+                      Este inversor já está cadastrado no banco (
+                      <strong>
+                        {invSingleFormDuplicate.brand} {invSingleFormDuplicate.model}
+                      </strong>
+                      ). O cadastro duplicado está bloqueado.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSelectInverter(invSingleFormDuplicate, 1);
+                      resetInverterForm();
+                      setShowAddInverter(false);
+                    }}
+                    className="h-8 px-3 text-xs font-medium text-amber-950 dark:text-amber-100 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 hover:bg-amber-100/70 dark:hover:bg-amber-950/60 rounded-md whitespace-nowrap"
+                  >
+                    Selecionar inversor cadastrado
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <input
-                  type="text"
-                  placeholder="Distribuidor (opcional, ex.: BelEnergy, Aldo Solar)"
-                  value={invDistributor}
-                  onChange={(e) => setInvDistributor(e.target.value)}
-                  className={`${inputBase} max-w-sm`}
-                />
+                <div className="w-full max-w-sm">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Fornecedor / Distribuidor (opcional)
+                    </label>
+                    {invSupplierMatchedFromSystem && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Cadastro do sistema
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    list="registered-suppliers-list"
+                    placeholder="Ex.: BelEnergy, Aldo Solar, WEG Solar"
+                    value={invDistributor}
+                    onChange={(e) => {
+                      setInvDistributor(e.target.value);
+                      setInvSupplierId(undefined);
+                      setInvSupplierMatchedFromSystem(false);
+                    }}
+                    className={inputBase}
+                  />
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setShowAddInverter(false)}
+                    onClick={() => {
+                      resetInverterForm();
+                      setShowAddInverter(false);
+                    }}
                     className="h-9 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
                     Cancelar
                   </button>
                   <button
                     type="submit"
-                    disabled={savingItem}
-                    className="h-9 px-4 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-60 rounded-md"
+                    disabled={
+                      savingItem || invDatasheetReading || Boolean(invSingleFormDuplicate)
+                    }
+                    className="h-9 px-4 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-50 rounded-md"
                   >
-                    {savingItem ? 'Salvando...' : 'Salvar e selecionar'}
+                    {savingItem
+                      ? 'Salvando...'
+                      : invSingleFormDuplicate
+                        ? 'Inversor já cadastrado'
+                        : 'Salvar e selecionar'}
                   </button>
                 </div>
               </div>
@@ -2715,10 +3922,46 @@ export function EquipmentPricingView({
                               <>
                                 <span aria-hidden="true">·</span>
                                 <span className="text-orange-700 dark:text-orange-400 font-medium">
-                                  Manual
+                                  Salvo no banco
                                 </span>
                               </>
                             )}
+                            {inv.datasheet_name && (() => {
+                              const resolvedInvDsUrl = resolveModuleDatasheetUrl(
+                                inv,
+                                invertersCatalog,
+                              );
+                              return (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  {resolvedInvDsUrl ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setPreviewDatasheet({
+                                          title: `${inv.brand} ${inv.model}`,
+                                          fileName: inv.datasheet_name ?? 'datasheet.pdf',
+                                          mimeType: inv.datasheet_mime ?? 'application/pdf',
+                                          dataUrl: resolvedInvDsUrl,
+                                          sizeBytes: inv.datasheet_size_bytes,
+                                        });
+                                      }}
+                                      className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 font-medium underline underline-offset-2"
+                                      title={`Abrir datasheet: ${inv.datasheet_name}`}
+                                    >
+                                      <FileText className="w-3 h-3" />
+                                      Datasheet
+                                    </button>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                                      <FileText className="w-3 h-3" />
+                                      {inv.datasheet_name}
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
@@ -2971,28 +4214,154 @@ export function EquipmentPricingView({
               onSubmit={handleSaveNewBattery}
               className="p-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/70 space-y-3"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Cadastrar novo modelo de bateria
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Salvo na lista e selecionado automaticamente
-                </span>
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div>
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Cadastrar novo modelo de bateria
+                  </span>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Salvo no banco de dados para reutilizar em futuros orçamentos e selecionado automaticamente
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={batDatasheetInputRef}
+                    type="file"
+                    accept=".pdf,image/jpeg,image/png,image/webp"
+                    onChange={handleBatteryDatasheetChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={batDatasheetReading}
+                    onClick={() => batDatasheetInputRef.current?.click()}
+                    className="h-9 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:border-orange-600 hover:text-orange-700 dark:hover:text-orange-400 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    {batDatasheetReading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                    ) : (
+                      <FileUp className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400" />
+                    )}
+                    {batDatasheetReading
+                      ? 'Lendo datasheet...'
+                      : batDatasheet
+                        ? 'Trocar datasheet'
+                        : 'Anexar datasheet'}
+                  </button>
+                </div>
               </div>
+
+              {batDatasheet && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Paperclip className="w-3.5 h-3.5 text-orange-600 dark:text-orange-400 shrink-0" />
+                    <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
+                      {batDatasheet.name}
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                      {formatFileSize(batDatasheet.sizeBytes)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {batDatasheet.dataUrl && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreviewDatasheet({
+                            title:
+                              `${batBrand.trim()} ${batModel.trim()}`.trim() ||
+                              'Datasheet da bateria',
+                            fileName: batDatasheet.name,
+                            mimeType: batDatasheet.mimeType,
+                            dataUrl: batDatasheet.dataUrl!,
+                            sizeBytes: batDatasheet.sizeBytes,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-700 dark:text-orange-400 hover:underline"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Visualizar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBatDatasheet(null);
+                        setBatDatasheetNotice(null);
+                        setBatDatasheetModels([]);
+                      }}
+                      aria-label="Remover datasheet anexado"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      Remover
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {batDatasheetNotice && (
+                <div
+                  className={`px-3 py-2.5 rounded-md border text-xs space-y-2 ${
+                    batDatasheetNotice.type === 'success'
+                      ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-900 dark:text-emerald-200'
+                      : batDatasheetNotice.type === 'warning'
+                        ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900/60 text-amber-900 dark:text-amber-200'
+                        : 'bg-red-50/80 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-200'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    {batDatasheetNotice.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span>{batDatasheetNotice.message}</span>
+                  </div>
+                  {batDatasheetModels.length > 1 && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 pl-6">
+                      <button
+                        type="button"
+                        onClick={() => setShowBatDatasheetModal(true)}
+                        className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors"
+                      >
+                        Selecionar baterias do datasheet ({batDatasheetModels.length})
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Fabricante *
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Fabricante *
+                    </label>
+                    {batBrandMatchedFromSystem && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Cadastro do sistema
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="text"
                     required
+                    list="registered-battery-brands-list"
                     placeholder="Ex.: Deye, Dyness, Pylontech, BYD"
                     value={batBrand}
-                    onChange={(e) => setBatBrand(e.target.value)}
+                    onChange={(e) => {
+                      setBatBrand(e.target.value);
+                      setBatBrandMatchedFromSystem(false);
+                    }}
                     className={inputBase}
                   />
+                  <datalist id="registered-battery-brands-list">
+                    {allEquipmentBrands.map((b) => (
+                      <option key={b} value={b} />
+                    ))}
+                  </datalist>
                 </div>
                 <div>
                   <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
@@ -3035,7 +4404,7 @@ export function EquipmentPricingView({
                     required
                     step="0.01"
                     min="0.5"
-                    max="100"
+                    max="250"
                     value={batCapacityKwh}
                     onChange={(e) => setBatCapacityKwh(e.target.value)}
                     className={`${inputBase} tabular-nums`}
@@ -3084,33 +4453,80 @@ export function EquipmentPricingView({
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Distribuidor
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Distribuidor
+                    </label>
+                    {batSupplierMatchedFromSystem && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Sistema
+                      </span>
+                    )}
+                  </div>
                   <input
                     type="text"
+                    list="registered-suppliers-list"
                     placeholder="Ex.: BelEnergy"
                     value={batDistributor}
-                    onChange={(e) => setBatDistributor(e.target.value)}
+                    onChange={(e) => {
+                      setBatDistributor(e.target.value);
+                      setBatSupplierId(undefined);
+                      setBatSupplierMatchedFromSystem(false);
+                    }}
                     className={inputBase}
                   />
                 </div>
               </div>
 
+              {batSingleFormDuplicate && (
+                <div className="px-3 py-2.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Ban className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                    <span>
+                      Esta bateria já está cadastrada no banco (
+                      <strong>
+                        {batSingleFormDuplicate.brand} {batSingleFormDuplicate.model}
+                      </strong>
+                      ). O cadastro duplicado está bloqueado.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleSelectBattery(batSingleFormDuplicate, 2);
+                      resetBatteryForm();
+                      setShowAddBattery(false);
+                    }}
+                    className="h-8 px-3 text-xs font-medium text-amber-950 dark:text-amber-100 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 hover:bg-amber-100/70 dark:hover:bg-amber-950/60 rounded-md whitespace-nowrap"
+                  >
+                    Selecionar bateria cadastrada
+                  </button>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setShowAddBattery(false)}
+                  onClick={() => {
+                    resetBatteryForm();
+                    setShowAddBattery(false);
+                  }}
                   className="h-9 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  disabled={savingItem}
-                  className="h-9 px-4 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-60 rounded-md"
+                  disabled={
+                    savingItem || batDatasheetReading || Boolean(batSingleFormDuplicate)
+                  }
+                  className="h-9 px-4 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-50 rounded-md"
                 >
-                  {savingItem ? 'Salvando...' : 'Salvar e selecionar bateria'}
+                  {savingItem
+                    ? 'Salvando...'
+                    : batSingleFormDuplicate
+                      ? 'Bateria já cadastrada'
+                      : 'Salvar e selecionar bateria'}
                 </button>
               </div>
             </form>
@@ -3176,6 +4592,50 @@ export function EquipmentPricingView({
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>{getDistributorLabel(bat)}</span>
+                          {bat.catalog_source === 'custom' && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-orange-700 dark:text-orange-400 font-medium">
+                                Salva no banco
+                              </span>
+                            </>
+                          )}
+                          {bat.datasheet_name && (() => {
+                            const resolvedBatDsUrl = resolveModuleDatasheetUrl(
+                              bat,
+                              batteriesCatalog,
+                            );
+                            return (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                {resolvedBatDsUrl ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setPreviewDatasheet({
+                                        title: `${bat.brand} ${bat.model}`,
+                                        fileName: bat.datasheet_name ?? 'datasheet.pdf',
+                                        mimeType: bat.datasheet_mime ?? 'application/pdf',
+                                        dataUrl: resolvedBatDsUrl,
+                                        sizeBytes: bat.datasheet_size_bytes,
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 font-medium underline underline-offset-2"
+                                    title={`Abrir datasheet: ${bat.datasheet_name}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    Datasheet
+                                  </button>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
+                                    <FileText className="w-3 h-3" />
+                                    {bat.datasheet_name}
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -4313,6 +5773,886 @@ export function EquipmentPricingView({
           </div>
         );
       })()}
+      {showInvDatasheetModal &&
+        (invDatasheetInverters.length > 0 || invDatasheetBatteries.length > 0) && (() => {
+          const resolvedBrand =
+            matchRegisteredBrand(invBrand, allEquipmentBrands).value || invBrand.trim();
+          const invDupByKey = new Map<string, OrnerStockItem | undefined>(
+            invDatasheetInverters.map((v) => [
+              v.key,
+              findExistingDuplicateInverter(
+                resolvedBrand,
+                v.model,
+                v.nominal_power_kw,
+                invertersCatalog,
+              ),
+            ]),
+          );
+          const batDupByKey = new Map<string, OrnerStockItem | undefined>(
+            invDatasheetBatteries.map((b) => [
+              b.key,
+              findExistingDuplicateBattery(
+                resolvedBrand,
+                b.model,
+                b.capacity_kwh,
+                batteriesCatalog,
+              ),
+            ]),
+          );
+
+          const invDupCount = invDatasheetInverters.filter((v) =>
+            Boolean(invDupByKey.get(v.key)),
+          ).length;
+          const batDupCount = invDatasheetBatteries.filter((b) =>
+            Boolean(batDupByKey.get(b.key)),
+          ).length;
+          const totalCount =
+            invDatasheetInverters.length + invDatasheetBatteries.length;
+          const duplicateCount = invDupCount + batDupCount;
+          const availableCount = totalCount - duplicateCount;
+
+          const selectedInvs = invDatasheetInverters.filter(
+            (v) => v.selected && !invDupByKey.get(v.key),
+          );
+          const selectedBats = invDatasheetBatteries.filter(
+            (b) => b.selected && !batDupByKey.get(b.key),
+          );
+          const selectedCount = selectedInvs.length + selectedBats.length;
+          const allAlreadyRegistered = availableCount === 0;
+          const hasInvs = invDatasheetInverters.length > 0;
+          const hasBats = invDatasheetBatteries.length > 0;
+
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Selecionar equipamentos do datasheet para cadastrar"
+              onClick={() => !savingInvBatch && setShowInvDatasheetModal(false)}
+              className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[1px] flex items-center justify-center p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-4xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl overflow-hidden flex flex-col"
+              >
+                <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                      {hasInvs && hasBats
+                        ? 'Selecionar inversores e baterias do datasheet'
+                        : hasBats
+                          ? 'Selecionar baterias do datasheet'
+                          : 'Selecionar modelos de inversor do datasheet'}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {invDatasheet?.name ? `${invDatasheet.name} · ` : ''}
+                      {totalCount}{' '}
+                      {totalCount === 1
+                        ? 'equipamento encontrado'
+                        : 'equipamentos encontrados'}{' '}
+                      · Cada item selecionado será cadastrado individualmente no banco de dados
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingInvBatch}
+                    onClick={() => setShowInvDatasheetModal(false)}
+                    aria-label="Fechar seleção de equipamentos"
+                    className="h-8 w-8 inline-flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {allAlreadyRegistered && (
+                  <div className="mx-5 mt-3 px-3 py-2.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                    <Ban className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                    <span>
+                      Todos os equipamentos encontrados neste datasheet já estão cadastrados no banco de dados. A importação está bloqueada para evitar duplicação.
+                    </span>
+                  </div>
+                )}
+
+                <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        Fabricante *
+                      </label>
+                      {invBrandMatchedFromSystem && (
+                        <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Descrição puxada do cadastro
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      list="registered-inverter-brands-list"
+                      value={invBrand}
+                      onChange={(e) => {
+                        setInvBrand(e.target.value);
+                        setInvBrandMatchedFromSystem(false);
+                      }}
+                      placeholder="Ex.: Deye, Growatt, Hoymiles, Sungrow"
+                      className={inputBase}
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        Fornecedor / Distribuidor (opcional)
+                      </label>
+                      {invSupplierMatchedFromSystem && (
+                        <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Fornecedor cadastrado no sistema
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type="text"
+                      list="registered-suppliers-list"
+                      value={invDistributor}
+                      onChange={(e) => {
+                        setInvDistributor(e.target.value);
+                        setInvSupplierId(undefined);
+                        setInvSupplierMatchedFromSystem(false);
+                      }}
+                      placeholder="Ex.: BelEnergy, Aldo Solar, WEG Solar"
+                      className={inputBase}
+                    />
+                  </div>
+                </div>
+
+                <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-600 dark:text-slate-400 tabular-nums">
+                    <strong className="text-slate-900 dark:text-slate-100">
+                      {selectedCount}
+                    </strong>{' '}
+                    de {availableCount}{' '}
+                    {availableCount === 1
+                      ? 'equipamento novo selecionado'
+                      : 'equipamentos novos selecionados'}
+                    {duplicateCount > 0 && (
+                      <>
+                        {' · '}
+                        <span className="text-amber-700 dark:text-amber-400 font-medium">
+                          {duplicateCount}{' '}
+                          {duplicateCount === 1
+                            ? 'já cadastrado (bloqueado)'
+                            : 'já cadastrados (bloqueados)'}
+                        </span>
+                      </>
+                    )}
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={availableCount === 0}
+                      onClick={() => {
+                        setInvDatasheetInverters((prev) =>
+                          prev.map((v) => ({
+                            ...v,
+                            selected: !invDupByKey.get(v.key),
+                          })),
+                        );
+                        setInvDatasheetBatteries((prev) =>
+                          prev.map((b) => ({
+                            ...b,
+                            selected: !batDupByKey.get(b.key),
+                          })),
+                        );
+                      }}
+                      className="font-medium text-orange-700 dark:text-orange-400 hover:underline disabled:opacity-40 disabled:no-underline"
+                    >
+                      {duplicateCount > 0 ? 'Selecionar novos' : 'Selecionar todos'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedCount === 0}
+                      onClick={() => {
+                        setInvDatasheetInverters((prev) =>
+                          prev.map((v) => ({ ...v, selected: false })),
+                        );
+                        setInvDatasheetBatteries((prev) =>
+                          prev.map((b) => ({ ...b, selected: false })),
+                        );
+                      }}
+                      className="font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-40"
+                    >
+                      Limpar seleção
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-auto divide-y divide-slate-200 dark:divide-slate-800">
+                  {hasInvs && (
+                    <div>
+                      {hasBats && (
+                        <div className="px-4 py-2 bg-slate-100/80 dark:bg-slate-800/70 text-[11px] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                          Inversores detectados ({invDatasheetInverters.length})
+                        </div>
+                      )}
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                          <tr>
+                            <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                            <th className="py-2.5 px-3">Modelo do inversor</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Tipo</th>
+                            <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                              Potência CA
+                            </th>
+                            <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                              MPPTs / Máx. CC
+                            </th>
+                            <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                              Rede / Eficiência
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                          {invDatasheetInverters.map((variant) => {
+                            const duplicateMatch = invDupByKey.get(variant.key);
+                            const isDuplicate = Boolean(duplicateMatch);
+                            const isChecked = variant.selected && !isDuplicate;
+
+                            return (
+                              <tr
+                                key={variant.key}
+                                onClick={() => {
+                                  if (isDuplicate) return;
+                                  setInvDatasheetInverters((prev) =>
+                                    prev.map((m) =>
+                                      m.key === variant.key
+                                        ? { ...m, selected: !m.selected }
+                                        : m,
+                                    ),
+                                  );
+                                }}
+                                className={`transition-colors ${
+                                  isDuplicate
+                                    ? 'bg-slate-50/90 dark:bg-slate-950/60 cursor-not-allowed'
+                                    : isChecked
+                                      ? 'bg-orange-50/50 dark:bg-orange-950/20 cursor-pointer'
+                                      : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer'
+                                }`}
+                              >
+                                <td
+                                  className="py-3 px-4 text-center"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    disabled={isDuplicate}
+                                    onChange={(e) => {
+                                      if (isDuplicate) return;
+                                      setInvDatasheetInverters((prev) =>
+                                        prev.map((m) =>
+                                          m.key === variant.key
+                                            ? { ...m, selected: e.target.checked }
+                                            : m,
+                                        ),
+                                      );
+                                    }}
+                                    aria-label={
+                                      isDuplicate
+                                        ? `${variant.model} já cadastrado no banco`
+                                        : `Selecionar ${variant.model}`
+                                    }
+                                    className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                                  />
+                                </td>
+                                <td
+                                  className="py-2.5 px-3"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="text"
+                                    value={variant.model}
+                                    onChange={(e) =>
+                                      setInvDatasheetInverters((prev) =>
+                                        prev.map((m) =>
+                                          m.key === variant.key
+                                            ? { ...m, model: e.target.value }
+                                            : m,
+                                        ),
+                                      )
+                                    }
+                                    className={`w-full h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded focus:outline-none focus:border-orange-600 ${
+                                      isDuplicate
+                                        ? 'border-amber-300 dark:border-amber-800 text-slate-600 dark:text-slate-400'
+                                        : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                                    }`}
+                                  />
+                                  {isDuplicate && duplicateMatch && (
+                                    <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                                      <Ban className="w-3 h-3 shrink-0" />
+                                      Já cadastrado ({duplicateMatch.brand}{' '}
+                                      {duplicateMatch.model}) — importação bloqueada
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-slate-700 dark:text-slate-300 whitespace-nowrap font-medium">
+                                  {variant.inverter_type === 'Microinversor'
+                                    ? 'Microinversor'
+                                    : variant.inverter_type === 'Híbrido'
+                                      ? 'Híbrido'
+                                      : 'String'}
+                                </td>
+                                <td className="py-3 px-3 text-center font-semibold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+                                  {formatNumber(variant.nominal_power_kw, 2)} kW
+                                </td>
+                                <td className="py-3 px-3 text-center text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                                  {variant.mppt_count}{' '}
+                                  {variant.inverter_type === 'Microinversor'
+                                    ? 'entr.'
+                                    : 'MPPT'}{' '}
+                                  · {formatNumber(variant.max_dc_power_kw, 2)} kW
+                                </td>
+                                <td className="py-3 px-3 text-center text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                  {variant.phase === 'trifasico' ? 'Tri' : 'Mono/Bi'}{' '}
+                                  {variant.voltage} ·{' '}
+                                  {formatNumber(variant.inverter_efficiency_pct, 1)}%
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {hasBats && (
+                    <div>
+                      {hasInvs && (
+                        <div className="px-4 py-2 bg-emerald-50/80 dark:bg-emerald-950/40 text-[11px] font-semibold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+                          Baterias detectadas ({invDatasheetBatteries.length})
+                        </div>
+                      )}
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                          <tr>
+                            <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                            <th className="py-2.5 px-3">Modelo da bateria</th>
+                            <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                              Capacidade
+                            </th>
+                            <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                              Tensão
+                            </th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">Química</th>
+                            <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                              DoD / Ciclos
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                          {invDatasheetBatteries.map((variant) => {
+                            const duplicateMatch = batDupByKey.get(variant.key);
+                            const isDuplicate = Boolean(duplicateMatch);
+                            const isChecked = variant.selected && !isDuplicate;
+
+                            return (
+                              <tr
+                                key={variant.key}
+                                onClick={() => {
+                                  if (isDuplicate) return;
+                                  setInvDatasheetBatteries((prev) =>
+                                    prev.map((m) =>
+                                      m.key === variant.key
+                                        ? { ...m, selected: !m.selected }
+                                        : m,
+                                    ),
+                                  );
+                                }}
+                                className={`transition-colors ${
+                                  isDuplicate
+                                    ? 'bg-slate-50/90 dark:bg-slate-950/60 cursor-not-allowed'
+                                    : isChecked
+                                      ? 'bg-orange-50/50 dark:bg-orange-950/20 cursor-pointer'
+                                      : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer'
+                                }`}
+                              >
+                                <td
+                                  className="py-3 px-4 text-center"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    disabled={isDuplicate}
+                                    onChange={(e) => {
+                                      if (isDuplicate) return;
+                                      setInvDatasheetBatteries((prev) =>
+                                        prev.map((m) =>
+                                          m.key === variant.key
+                                            ? { ...m, selected: e.target.checked }
+                                            : m,
+                                        ),
+                                      );
+                                    }}
+                                    aria-label={
+                                      isDuplicate
+                                        ? `${variant.model} já cadastrada no banco`
+                                        : `Selecionar ${variant.model}`
+                                    }
+                                    className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                                  />
+                                </td>
+                                <td
+                                  className="py-2.5 px-3"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="text"
+                                    value={variant.model}
+                                    onChange={(e) =>
+                                      setInvDatasheetBatteries((prev) =>
+                                        prev.map((m) =>
+                                          m.key === variant.key
+                                            ? { ...m, model: e.target.value }
+                                            : m,
+                                        ),
+                                      )
+                                    }
+                                    className={`w-full h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded focus:outline-none focus:border-orange-600 ${
+                                      isDuplicate
+                                        ? 'border-amber-300 dark:border-amber-800 text-slate-600 dark:text-slate-400'
+                                        : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                                    }`}
+                                  />
+                                  {isDuplicate && duplicateMatch && (
+                                    <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                                      <Ban className="w-3 h-3 shrink-0" />
+                                      Já cadastrada ({duplicateMatch.brand}{' '}
+                                      {duplicateMatch.model}) — importação bloqueada
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-center font-semibold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+                                  {formatNumber(variant.capacity_kwh, 2)} kWh
+                                </td>
+                                <td className="py-3 px-3 text-center text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                                  {formatNumber(variant.battery_voltage_v, 1)} V
+                                </td>
+                                <td className="py-3 px-3 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                  {variant.battery_chemistry}
+                                </td>
+                                <td className="py-3 px-3 text-center text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                  DoD {variant.dod_pct}% ·{' '}
+                                  {formatNumber(variant.cycles, 0)} ciclos
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    disabled={savingInvBatch}
+                    onClick={() => setShowInvDatasheetModal(false)}
+                    className="h-9 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Fechar
+                  </button>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedInvs.length === 1 && selectedBats.length === 0 && (
+                      <button
+                        type="button"
+                        disabled={savingInvBatch}
+                        onClick={() => {
+                          applyInverterVariantToSingleForm(selectedInvs[0]);
+                          setShowInvDatasheetModal(false);
+                        }}
+                        className="h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Carregar no formulário
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        savingInvBatch || selectedCount === 0 || !invBrand.trim()
+                      }
+                      onClick={handleSaveSelectedInverterDatasheetModels}
+                      className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-50 rounded-md transition-colors"
+                    >
+                      {savingInvBatch ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : allAlreadyRegistered ? (
+                        <Ban className="w-3.5 h-3.5" />
+                      ) : (
+                        <Check className="w-3.5 h-3.5" />
+                      )}
+                      {savingInvBatch
+                        ? 'Salvando no banco...'
+                        : allAlreadyRegistered
+                          ? 'Todos já cadastrados'
+                          : selectedCount === 1
+                            ? selectedBats.length === 1
+                              ? 'Cadastrar 1 bateria no banco'
+                              : 'Cadastrar 1 inversor no banco'
+                            : hasBats && !hasInvs
+                              ? `Cadastrar ${selectedCount} baterias no banco`
+                              : hasInvs && !hasBats
+                                ? `Cadastrar ${selectedCount} inversores no banco`
+                                : `Cadastrar ${selectedCount} equipamentos no banco`}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+      {showBatDatasheetModal && batDatasheetModels.length > 0 && (() => {
+        const resolvedBrand =
+          matchRegisteredBrand(batBrand, allEquipmentBrands).value || batBrand.trim();
+        const duplicateByKey = new Map<string, OrnerStockItem | undefined>(
+          batDatasheetModels.map((b) => [
+            b.key,
+            findExistingDuplicateBattery(
+              resolvedBrand,
+              b.model,
+              b.capacity_kwh,
+              batteriesCatalog,
+            ),
+          ]),
+        );
+        const duplicateCount = batDatasheetModels.filter((b) =>
+          Boolean(duplicateByKey.get(b.key)),
+        ).length;
+        const availableCount = batDatasheetModels.length - duplicateCount;
+        const selectedList = batDatasheetModels.filter(
+          (b) => b.selected && !duplicateByKey.get(b.key),
+        );
+        const selectedCount = selectedList.length;
+        const allAlreadyRegistered = availableCount === 0;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Selecionar modelos de bateria do datasheet para cadastrar"
+            onClick={() => !savingBatBatch && setShowBatDatasheetModal(false)}
+            className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[1px] flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-4xl max-h-[90vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl overflow-hidden flex flex-col"
+            >
+              <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Selecionar modelos de bateria do datasheet
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {batDatasheet?.name ? `${batDatasheet.name} · ` : ''}
+                    {batDatasheetModels.length} modelos encontrados · Cada bateria selecionada será cadastrada individualmente no banco de dados
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingBatBatch}
+                  onClick={() => setShowBatDatasheetModal(false)}
+                  aria-label="Fechar seleção de baterias"
+                  className="h-8 w-8 inline-flex items-center justify-center text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {allAlreadyRegistered && (
+                <div className="mx-5 mt-3 px-3 py-2.5 rounded-md border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                  <Ban className="w-4 h-4 shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                  <span>
+                    Todas as baterias encontradas neste datasheet já estão cadastradas no banco de dados. A importação está bloqueada para evitar duplicação.
+                  </span>
+                </div>
+              )}
+
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Fabricante *
+                    </label>
+                    {batBrandMatchedFromSystem && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Descrição puxada do cadastro
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    list="registered-battery-brands-list"
+                    value={batBrand}
+                    onChange={(e) => {
+                      setBatBrand(e.target.value);
+                      setBatBrandMatchedFromSystem(false);
+                    }}
+                    placeholder="Ex.: Deye, Dyness, Pylontech, BYD"
+                    className={inputBase}
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                      Fornecedor / Distribuidor (opcional)
+                    </label>
+                    {batSupplierMatchedFromSystem && (
+                      <span className="text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Fornecedor cadastrado no sistema
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    list="registered-suppliers-list"
+                    value={batDistributor}
+                    onChange={(e) => {
+                      setBatDistributor(e.target.value);
+                      setBatSupplierId(undefined);
+                      setBatSupplierMatchedFromSystem(false);
+                    }}
+                    placeholder="Ex.: BelEnergy, Aldo Solar"
+                    className={inputBase}
+                  />
+                </div>
+              </div>
+
+              <div className="px-5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600 dark:text-slate-400 tabular-nums">
+                  <strong className="text-slate-900 dark:text-slate-100">
+                    {selectedCount}
+                  </strong>{' '}
+                  de {availableCount}{' '}
+                  {availableCount === 1
+                    ? 'bateria nova selecionada'
+                    : 'baterias novas selecionadas'}
+                  {duplicateCount > 0 && (
+                    <>
+                      {' · '}
+                      <span className="text-amber-700 dark:text-amber-400 font-medium">
+                        {duplicateCount}{' '}
+                        {duplicateCount === 1
+                          ? 'já cadastrada (bloqueada)'
+                          : 'já cadastradas (bloqueadas)'}
+                      </span>
+                    </>
+                  )}
+                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={availableCount === 0}
+                    onClick={() =>
+                      setBatDatasheetModels((prev) =>
+                        prev.map((m) => ({
+                          ...m,
+                          selected: !duplicateByKey.get(m.key),
+                        })),
+                      )
+                    }
+                    className="font-medium text-orange-700 dark:text-orange-400 hover:underline disabled:opacity-40 disabled:no-underline"
+                  >
+                    {duplicateCount > 0 ? 'Selecionar novas' : 'Selecionar todos'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedCount === 0}
+                    onClick={() =>
+                      setBatDatasheetModels((prev) =>
+                        prev.map((m) => ({ ...m, selected: false })),
+                      )
+                    }
+                    className="font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 disabled:opacity-40"
+                  >
+                    Limpar seleção
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                    <tr>
+                      <th className="py-2.5 px-4 w-10 text-center">Importar</th>
+                      <th className="py-2.5 px-3">Modelo da bateria</th>
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                        Capacidade
+                      </th>
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                        Tensão
+                      </th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">Química</th>
+                      <th className="py-2.5 px-3 text-center whitespace-nowrap">
+                        DoD / Ciclos
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                    {batDatasheetModels.map((variant) => {
+                      const duplicateMatch = duplicateByKey.get(variant.key);
+                      const isDuplicate = Boolean(duplicateMatch);
+                      const isChecked = variant.selected && !isDuplicate;
+
+                      return (
+                        <tr
+                          key={variant.key}
+                          onClick={() => {
+                            if (isDuplicate) return;
+                            setBatDatasheetModels((prev) =>
+                              prev.map((m) =>
+                                m.key === variant.key
+                                  ? { ...m, selected: !m.selected }
+                                  : m,
+                              ),
+                            );
+                          }}
+                          className={`transition-colors ${
+                            isDuplicate
+                              ? 'bg-slate-50/90 dark:bg-slate-950/60 cursor-not-allowed'
+                              : isChecked
+                                ? 'bg-orange-50/50 dark:bg-orange-950/20 cursor-pointer'
+                                : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40 cursor-pointer'
+                          }`}
+                        >
+                          <td
+                            className="py-3 px-4 text-center"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              disabled={isDuplicate}
+                              onChange={(e) => {
+                                if (isDuplicate) return;
+                                setBatDatasheetModels((prev) =>
+                                  prev.map((m) =>
+                                    m.key === variant.key
+                                      ? { ...m, selected: e.target.checked }
+                                      : m,
+                                  ),
+                                );
+                              }}
+                              aria-label={
+                                isDuplicate
+                                  ? `${variant.model} já cadastrada no banco`
+                                  : `Selecionar ${variant.model}`
+                              }
+                              className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 text-orange-700 focus:ring-orange-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+                            />
+                          </td>
+                          <td
+                            className="py-2.5 px-3"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <input
+                              type="text"
+                              value={variant.model}
+                              onChange={(e) =>
+                                setBatDatasheetModels((prev) =>
+                                  prev.map((m) =>
+                                    m.key === variant.key
+                                      ? { ...m, model: e.target.value }
+                                      : m,
+                                  ),
+                                )
+                              }
+                              className={`w-full h-8 px-2.5 text-xs font-medium bg-white dark:bg-slate-950 border rounded focus:outline-none focus:border-orange-600 ${
+                                isDuplicate
+                                  ? 'border-amber-300 dark:border-amber-800 text-slate-600 dark:text-slate-400'
+                                  : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                              }`}
+                            />
+                            {isDuplicate && duplicateMatch && (
+                              <span className="inline-flex items-center gap-1 mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                                <Ban className="w-3 h-3 shrink-0" />
+                                Já cadastrada ({duplicateMatch.brand}{' '}
+                                {duplicateMatch.model}) — importação bloqueada
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
+                            {formatNumber(variant.capacity_kwh, 2)} kWh
+                          </td>
+                          <td className="py-3 px-3 text-center text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                            {formatNumber(variant.battery_voltage_v, 1)} V
+                          </td>
+                          <td className="py-3 px-3 text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            {variant.battery_chemistry}
+                          </td>
+                          <td className="py-3 px-3 text-center text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                            DoD {variant.dod_pct}% · {formatNumber(variant.cycles, 0)}{' '}
+                            ciclos
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+                <button
+                  type="button"
+                  disabled={savingBatBatch}
+                  onClick={() => setShowBatDatasheetModal(false)}
+                  className="h-9 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Fechar
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {selectedCount === 1 && (
+                    <button
+                      type="button"
+                      disabled={savingBatBatch}
+                      onClick={() => {
+                        applyBatteryVariantToSingleForm(selectedList[0]);
+                        setShowBatDatasheetModal(false);
+                      }}
+                      className="h-9 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Carregar no formulário
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={
+                      savingBatBatch || selectedCount === 0 || !batBrand.trim()
+                    }
+                    onClick={handleSaveSelectedBatteryDatasheetModels}
+                    className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-medium text-white bg-orange-700 hover:bg-orange-800 disabled:opacity-50 rounded-md transition-colors"
+                  >
+                    {savingBatBatch ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : allAlreadyRegistered ? (
+                      <Ban className="w-3.5 h-3.5" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    {savingBatBatch
+                      ? 'Salvando no banco...'
+                      : allAlreadyRegistered
+                        ? 'Todas as baterias já cadastradas'
+                        : selectedCount === 1
+                          ? 'Cadastrar 1 bateria no banco'
+                          : `Cadastrar ${selectedCount} baterias no banco`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {previewDatasheet && (
         <div
           role="dialog"
@@ -4374,6 +6714,11 @@ export function EquipmentPricingView({
           </div>
         </div>
       )}
+      <datalist id="registered-suppliers-list">
+        {existingDistributorNames.map((name) => (
+          <option key={name} value={name} />
+        ))}
+      </datalist>
     </div>
   );
 }

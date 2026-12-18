@@ -238,6 +238,91 @@ export function findExistingDuplicateModule(
   });
 }
 
+export function resolveDatasheetMimeType(file: File): string {
+  const rawMime = (file.type || '').split(';')[0].trim().toLowerCase();
+  const normalized =
+    rawMime === 'image/jpg' || rawMime === 'image/pjpeg'
+      ? 'image/jpeg'
+      : rawMime === 'image/x-png'
+        ? 'image/png'
+        : rawMime === 'application/x-pdf' || rawMime === 'application/acrobat'
+          ? 'application/pdf'
+          : rawMime;
+
+  if (ACCEPTED_DATASHEET_MIME_TYPES.has(normalized)) {
+    return normalized;
+  }
+
+  const lowerName = (file.name || '').trim().toLowerCase();
+  if (lowerName.endsWith('.pdf')) return 'application/pdf';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+
+  return normalized;
+}
+
+export async function prepareDatasheetUploadData(
+  file: File,
+  mimeType: string,
+): Promise<{ dataUrl: string; mimeType: string; sizeBytes: number }> {
+  const originalDataUrl = await readFileAsDataUrl(file);
+  if (
+    !mimeType.startsWith('image/') ||
+    file.size <= 1.8 * 1024 * 1024 ||
+    typeof document === 'undefined'
+  ) {
+    return {
+      dataUrl: originalDataUrl,
+      mimeType,
+      sizeBytes: file.size,
+    };
+  }
+
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Falha ao decodificar imagem do datasheet.'));
+      el.src = originalDataUrl;
+    });
+
+    const maxSide = 2048;
+    const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round((img.width || 1) * scale));
+    const height = Math.max(1, Math.round((img.height || 1) * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { dataUrl: originalDataUrl, mimeType, sizeBytes: file.size };
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const compressedUrl = canvas.toDataURL('image/jpeg', 0.86);
+    const approxBytes = Math.round((compressedUrl.length * 3) / 4);
+    if (approxBytes < file.size) {
+      return {
+        dataUrl: compressedUrl,
+        mimeType: 'image/jpeg',
+        sizeBytes: approxBytes,
+      };
+    }
+  } catch {
+    // Fallback para arquivo original
+  }
+
+  return {
+    dataUrl: originalDataUrl,
+    mimeType,
+    sizeBytes: file.size,
+  };
+}
+
 export function findExistingDuplicateInverter(
   brand: string,
   model: string,
@@ -252,6 +337,38 @@ export function findExistingDuplicateInverter(
   return existingInverters.find((existing) => {
     const exPower = Number(existing.nominal_power_kw ?? 0);
     if (Math.abs(exPower - nominalPowerKw) > 0.15) return false;
+
+    const exBrand = normalizeTextBasic(existing.brand);
+    const exCoreBrand = extractCoreEntityKey(existing.brand);
+    const brandMatches =
+      exBrand === normBrand ||
+      (coreBrand.length >= 3 && exCoreBrand.length >= 3 && exCoreBrand === coreBrand);
+    if (!brandMatches) return false;
+
+    const exModel = normalizeTextBasic(existing.model);
+    if (!exModel) return false;
+    return (
+      exModel === normModel ||
+      exModel.includes(normModel) ||
+      normModel.includes(exModel)
+    );
+  });
+}
+
+export function findExistingDuplicateBattery(
+  brand: string,
+  model: string,
+  capacityKwh: number,
+  existingBatteries: OrnerStockItem[],
+): OrnerStockItem | undefined {
+  const normBrand = normalizeTextBasic(brand);
+  const coreBrand = extractCoreEntityKey(brand);
+  const normModel = normalizeTextBasic(model);
+  if (!normBrand || !normModel || capacityKwh <= 0) return undefined;
+
+  return existingBatteries.find((existing) => {
+    const exCap = Number(existing.capacity_kwh ?? 0);
+    if (Math.abs(exCap - capacityKwh) > 0.25) return false;
 
     const exBrand = normalizeTextBasic(existing.brand);
     const exCoreBrand = extractCoreEntityKey(existing.brand);
