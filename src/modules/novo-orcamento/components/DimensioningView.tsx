@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Info,
   Loader2,
+  Lock,
   MapPin,
   Paperclip,
   Pencil,
@@ -75,6 +76,8 @@ interface DimensioningViewProps {
   clients: OrnerClient[];
   billImportEndpoint?: string;
   readOnly?: boolean;
+  canAdvanceToEquipment?: boolean;
+  missingClientGateFields?: string[];
   onChange: (updater: (prev: QuoteFormState) => QuoteFormState) => void;
   onSaveClient: () => Promise<void>;
   onNavigateTab: (tab: 'equipamentos' | 'catalogo' | 'financeiro' | 'proposta') => void;
@@ -340,6 +343,8 @@ export function DimensioningView({
   clients,
   billImportEndpoint = '/api/solar-bill/analyze',
   readOnly = false,
+  canAdvanceToEquipment = true,
+  missingClientGateFields = [],
   onChange,
   onSaveClient,
   onNavigateTab,
@@ -3378,10 +3383,25 @@ export function DimensioningView({
             </div>
             <button
               type="button"
-              onClick={() => onNavigateTab('equipamentos')}
-              className="text-xs font-medium text-orange-700 dark:text-orange-400 hover:text-orange-800 dark:hover:text-orange-300 whitespace-nowrap shrink-0"
+              disabled={!canAdvanceToEquipment}
+              onClick={() => {
+                if (canAdvanceToEquipment) onNavigateTab('equipamentos');
+              }}
+              title={
+                !canAdvanceToEquipment
+                  ? `Preencha os dados do cliente (${missingClientGateFields.join(', ')}) para liberar Equipamentos`
+                  : undefined
+              }
+              className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+                canAdvanceToEquipment
+                  ? 'text-orange-700 dark:text-orange-400 hover:text-orange-800 dark:hover:text-orange-300'
+                  : 'text-slate-400 dark:text-slate-500 cursor-not-allowed'
+              }`}
             >
-              Ver equipamentos e gráfico
+              {!canAdvanceToEquipment && <Lock className="w-3 h-3" />}
+              {canAdvanceToEquipment
+                ? 'Ver equipamentos e gráfico'
+                : 'Preencha o cliente para avançar'}
             </button>
           </div>
           <div className="p-3.5 space-y-2 text-xs">

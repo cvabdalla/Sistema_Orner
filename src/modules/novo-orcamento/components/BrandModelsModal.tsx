@@ -4,7 +4,12 @@ import { OrnerStockItem } from '../types';
 import { DatasheetPreviewItem, resolveModuleDatasheetUrl } from '../utils/moduleDatasheet';
 import { formatBRL, formatNumber } from '../utils/solarEngine';
 
-export type BrandInspectScope = 'modulos' | 'string' | 'micro' | 'distribuidor';
+export type BrandInspectScope =
+  | 'modulos'
+  | 'string'
+  | 'micro'
+  | 'baterias'
+  | 'distribuidor';
 
 export interface BrandInspectTarget {
   name: string;
@@ -25,6 +30,9 @@ function resolveInitialModalTab(
 ): ModalCategoryTab {
   if (target.scope === 'modulos') {
     return 'modulos';
+  }
+  if (target.scope === 'baterias') {
+    return 'baterias';
   }
   if (target.scope === 'micro') {
     return 'micro';
@@ -49,6 +57,8 @@ interface BrandModelsModalProps {
   target: BrandInspectTarget | null;
   preferredTab?: ModalCategoryTab;
   allModulesCatalog: OrnerStockItem[];
+  allInvertersCatalog?: OrnerStockItem[];
+  allBatteriesCatalog?: OrnerStockItem[];
   syncing: boolean;
   onToggleSelected: () => void;
   onSyncNow: () => Promise<void>;
@@ -61,6 +71,8 @@ export function BrandModelsModal({
   target,
   preferredTab,
   allModulesCatalog,
+  allInvertersCatalog = [],
+  allBatteriesCatalog = [],
   syncing,
   onToggleSelected,
   onSyncNow,
@@ -95,6 +107,9 @@ export function BrandModelsModal({
     if (!target) return [];
     if (target.scope === 'modulos') {
       return [{ id: 'modulos', label: 'Placas', count: target.modules.length }];
+    }
+    if (target.scope === 'baterias') {
+      return [{ id: 'baterias', label: 'Baterias', count: target.batteries.length }];
     }
     if (target.scope === 'micro') {
       return [
@@ -140,10 +155,13 @@ export function BrandModelsModal({
         item.model,
         item.sku,
         item.technology,
+        item.battery_chemistry,
         item.voltage,
         item.phase,
         item.power_wp ? `${item.power_wp}w` : '',
         item.nominal_power_kw ? `${item.nominal_power_kw}kw` : '',
+        item.capacity_kwh ? `${item.capacity_kwh}kwh` : '',
+        item.battery_voltage_v ? `${item.battery_voltage_v}v` : '',
         ...(item.distributors ?? []),
       ]
         .filter(Boolean)
@@ -165,9 +183,11 @@ export function BrandModelsModal({
       ? 'Fornecedor / Distribuidor'
       : target.scope === 'modulos'
         ? 'Fabricante de placas'
-        : target.scope === 'micro'
-          ? 'Fabricante de microinversores'
-          : 'Fabricante de inversores';
+        : target.scope === 'baterias'
+          ? 'Fabricante de baterias'
+          : target.scope === 'micro'
+            ? 'Fabricante de microinversores'
+            : 'Fabricante de inversores';
 
   const summaryParts: string[] = [
     scopeLabel,
@@ -178,6 +198,12 @@ export function BrandModelsModal({
       target.modules.length === 1
         ? '1 placa cadastrada'
         : `${target.modules.length} placas cadastradas`,
+    );
+  } else if (target.scope === 'baterias') {
+    summaryParts.push(
+      target.batteries.length === 1
+        ? '1 bateria cadastrada'
+        : `${target.batteries.length} baterias cadastradas`,
     );
   } else if (target.scope === 'micro') {
     summaryParts.push(
@@ -412,39 +438,68 @@ export function BrandModelsModal({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {currentItems.map((bat) => (
-                  <tr
-                    key={bat.id}
-                    className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
-                  >
-                    <td className="py-3 px-5">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">
-                        {bat.brand} {bat.model}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {bat.battery_chemistry ?? 'LiFePO4'} · Garantia{' '}
-                        {bat.warranty_years ?? 10} anos
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {formatNumber(bat.capacity_kwh ?? 5.12, 2)} kWh
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                      {bat.battery_voltage_v ?? 51.2} V
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
-                      {bat.dod_pct ?? 90}% · {formatNumber(bat.cycles ?? 6000, 0)} ciclos
-                    </td>
-                    <td className="py-3 px-3 text-slate-600 dark:text-slate-400 max-w-[180px] truncate">
-                      {bat.distributors && bat.distributors.length > 0
-                        ? bat.distributors.join(', ')
-                        : 'Estoque local'}
-                    </td>
-                    <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {formatBRL(bat.unit_cost, 0)}
-                    </td>
-                  </tr>
-                ))}
+                {currentItems.map((bat) => {
+                  const resolvedUrl = resolveModuleDatasheetUrl(
+                    bat,
+                    allBatteriesCatalog.length > 0 ? allBatteriesCatalog : target.batteries,
+                  );
+                  return (
+                    <tr
+                      key={bat.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="py-3 px-5">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {bat.brand} {bat.model}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>
+                            {bat.battery_chemistry ?? 'LiFePO4'} · Garantia{' '}
+                            {bat.warranty_years ?? 10} anos
+                          </span>
+                          {bat.datasheet_name && resolvedUrl && (
+                            <>
+                              <span>·</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onPreviewDatasheet({
+                                    title: `${bat.brand} ${bat.model}`,
+                                    fileName: bat.datasheet_name ?? 'datasheet.pdf',
+                                    mimeType: bat.datasheet_mime ?? 'application/pdf',
+                                    dataUrl: resolvedUrl,
+                                    sizeBytes: bat.datasheet_size_bytes,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 font-medium underline underline-offset-2"
+                              >
+                                <FileText className="w-3 h-3" />
+                                Datasheet
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {formatNumber(bat.capacity_kwh ?? 5.12, 2)} kWh
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {bat.battery_voltage_v ?? 51.2} V
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                        {bat.dod_pct ?? 90}% · {formatNumber(bat.cycles ?? 6000, 0)} ciclos
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 dark:text-slate-400 max-w-[180px] truncate">
+                        {bat.distributors && bat.distributors.length > 0
+                          ? bat.distributors.join(', ')
+                          : 'Estoque local'}
+                      </td>
+                      <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {formatBRL(bat.unit_cost, 0)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           ) : (
@@ -463,26 +518,54 @@ export function BrandModelsModal({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {currentItems.map((inv) => (
-                  <tr
-                    key={inv.id}
-                    className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
-                  >
-                    <td className="py-3 px-5">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">
-                        {inv.brand} {inv.model}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                        Máx. CC{' '}
-                        {formatNumber(
-                          inv.max_dc_power_kw ?? (inv.nominal_power_kw ?? 5) * 1.4,
-                          2,
-                        )}{' '}
-                        kW · Garantia{' '}
-                        {inv.warranty_years ?? (activeTab === 'hibrido' ? 5 : 10)} anos
-                        {inv.sku ? ` · SKU ${inv.sku}` : ''}
-                      </div>
-                    </td>
+                {currentItems.map((inv) => {
+                  const resolvedUrl = resolveModuleDatasheetUrl(
+                    inv,
+                    allInvertersCatalog.length > 0 ? allInvertersCatalog : currentItems,
+                  );
+                  return (
+                    <tr
+                      key={inv.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="py-3 px-5">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {inv.brand} {inv.model}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>
+                            Máx. CC{' '}
+                            {formatNumber(
+                              inv.max_dc_power_kw ?? (inv.nominal_power_kw ?? 5) * 1.4,
+                              2,
+                            )}{' '}
+                            kW · Garantia{' '}
+                            {inv.warranty_years ?? (activeTab === 'hibrido' ? 5 : 10)} anos
+                            {inv.sku ? ` · SKU ${inv.sku}` : ''}
+                          </span>
+                          {inv.datasheet_name && resolvedUrl && (
+                            <>
+                              <span>·</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onPreviewDatasheet({
+                                    title: `${inv.brand} ${inv.model}`,
+                                    fileName: inv.datasheet_name ?? 'datasheet.pdf',
+                                    mimeType: inv.datasheet_mime ?? 'application/pdf',
+                                    dataUrl: resolvedUrl,
+                                    sizeBytes: inv.datasheet_size_bytes,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 font-medium underline underline-offset-2"
+                              >
+                                <FileText className="w-3 h-3" />
+                                Datasheet
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </td>
                     <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {formatNumber(inv.nominal_power_kw ?? 5, 2)} kW
                     </td>
@@ -510,11 +593,12 @@ export function BrandModelsModal({
                         ? inv.distributors.join(', ')
                         : 'Estoque local'}
                     </td>
-                    <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {formatBRL(inv.unit_cost, 0)}
-                    </td>
-                  </tr>
-                ))}
+                      <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {formatBRL(inv.unit_cost, 0)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

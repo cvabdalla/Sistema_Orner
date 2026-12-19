@@ -23,7 +23,7 @@ export interface PendingModuleDatasheet {
   dataUrl?: string;
 }
 
-export type DatasheetEquipmentType = 'modulo' | 'string' | 'micro' | 'hibrido';
+export type DatasheetEquipmentType = 'modulo' | 'string' | 'micro' | 'hibrido' | 'bateria';
 
 export interface ExtractedDatasheetModel {
   key: string;
@@ -45,6 +45,12 @@ export interface ExtractedDatasheetModel {
   voltage?: '127V' | '220V' | '380V';
   phase?: 'monofasico' | 'trifasico';
   warranty_years?: number;
+  // Campos técnicos quando o datasheet for de bateria (sistema híbrido)
+  capacity_kwh?: number;
+  battery_voltage_v?: number;
+  battery_chemistry?: string;
+  dod_pct?: number;
+  cycles?: number;
   notes?: string;
   selected: boolean;
   alreadyExists: boolean;
@@ -693,7 +699,7 @@ function applyModelHintSelection(
   for (const v of variants) {
     if (v.alreadyExists) continue;
     const hay = normalizeTextBasic(
-      `${v.model} ${v.power_wp || ''}w ${v.nominal_power_kw || ''}kw`,
+      `${v.model} ${v.power_wp || ''}w ${v.nominal_power_kw || ''}kw ${v.capacity_kwh || ''}kwh`,
     );
     if (tokens.every((t) => hay.includes(t)) || hay.includes(cleanHint)) {
       matchedKeys.add(v.key);
@@ -715,10 +721,14 @@ export function parseEquipmentDatasheetPayload(
   existingModules: OrnerStockItem[],
   existingInverters: OrnerStockItem[],
   modelHint?: string,
+  existingBatteries: OrnerStockItem[] = [],
 ): ParsedEquipmentDatasheetResult {
   const rawType = String(payload.equipmentType ?? 'modulo').toLowerCase();
   const equipmentType: DatasheetEquipmentType =
-    rawType === 'string' || rawType === 'micro' || rawType === 'hibrido'
+    rawType === 'string' ||
+    rawType === 'micro' ||
+    rawType === 'hibrido' ||
+    rawType === 'bateria'
       ? rawType
       : 'modulo';
 
@@ -748,6 +758,106 @@ export function parseEquipmentDatasheetPayload(
     suppliers,
     existingDistributors,
   );
+
+  if (equipmentType === 'bateria') {
+    const rawBatteries = Array.isArray(payload.batteryModels)
+      ? (payload.batteryModels as Array<Record<string, unknown>>)
+      : [];
+
+    const parsedBatVariants: ExtractedDatasheetModel[] = rawBatteries
+      .map((bat, idx) => {
+        const modelName = String(bat.model ?? '').trim();
+        const capacityKwh = Number(bat.capacity_kwh) || 0;
+        if (!modelName || capacityKwh < 0.5) return null;
+
+        const batteryVoltage =
+          Number(bat.battery_voltage_v) >= 12
+            ? Number(Number(bat.battery_voltage_v).toFixed(1))
+            : 51.2;
+        const chemistry =
+          typeof bat.battery_chemistry === 'string' && bat.battery_chemistry.trim()
+            ? bat.battery_chemistry.trim()
+            : 'LiFePO4 (Lítio)';
+        const dodPct =
+          Number(bat.dod_pct) >= 50 && Number(bat.dod_pct) <= 100
+            ? Math.round(Number(bat.dod_pct))
+            : 90;
+        const cycles =
+          Number(bat.cycles) >= 500 ? Math.round(Number(bat.cycles)) : 6000;
+        const warrantyYears =
+          Number(bat.warranty_years) >= 2 ? Math.round(Number(bat.warranty_years)) : 10;
+
+        const alreadyExists = Boolean(
+          findExistingDuplicateBattery(
+            brandMatch.value,
+            modelName,
+            capacityKwh,
+            existingBatteries,
+          ),
+        );
+
+        return {
+          key: `ds-bat-${idx}-${capacityKwh}`,
+          model: modelName,
+          power_wp: 0,
+          technology: '',
+          efficiency: 0,
+          temp_coeff_pmax: 0,
+          degradation_annual_pct: 0,
+          area_m2: 0,
+          weight_kg: 0,
+          warranty_product_years: warrantyYears,
+          warranty_performance_years: warrantyYears,
+          warranty_years: warrantyYears,
+          capacity_kwh: Number(capacityKwh.toFixed(2)),
+          battery_voltage_v: batteryVoltage,
+          battery_chemistry: chemistry,
+          dod_pct: dodPct,
+          cycles,
+          notes:
+            typeof bat.notes === 'string' && bat.notes.trim()
+              ? bat.notes.trim()
+              : undefined,
+          selected: !alreadyExists,
+          alreadyExists,
+        } as ExtractedDatasheetModel;
+      })
+      .filter((item): item is ExtractedDatasheetModel => item !== null);
+
+    if (parsedBatVariants.length === 0) {
+      parsedBatVariants.push({
+        key: 'ds-bat-0-5.12',
+        model: modelHint?.trim() || '',
+        power_wp: 0,
+        technology: '',
+        efficiency: 0,
+        temp_coeff_pmax: 0,
+        degradation_annual_pct: 0,
+        area_m2: 0,
+        weight_kg: 0,
+        warranty_product_years: 10,
+        warranty_performance_years: 10,
+        warranty_years: 10,
+        capacity_kwh: 5.12,
+        battery_voltage_v: 51.2,
+        battery_chemistry: 'LiFePO4 (Lítio)',
+        dod_pct: 90,
+        cycles: 6000,
+        selected: true,
+        alreadyExists: false,
+      });
+    }
+
+    return {
+      equipmentType: 'bateria',
+      brand: brandMatch.value,
+      brandMatched: brandMatch.matched,
+      distributor: supplierMatch.name,
+      supplierId: supplierMatch.supplierId,
+      supplierMatched: supplierMatch.matched,
+      models: applyModelHintSelection(parsedBatVariants, modelHint),
+    };
+  }
 
   const rawInverters = Array.isArray(payload.inverterModels)
     ? (payload.inverterModels as Array<Record<string, unknown>>)
@@ -900,17 +1010,52 @@ export function buildStockItemsFromEquipmentDatasheet(params: {
   const finalDistributor = supplierMatch.name || rawDist;
   const finalSupplierId = supplierMatch.supplierId ?? supplierId;
 
+  const baseTs = Date.now();
+  const canEmbedOnAll =
+    Boolean(datasheet?.dataUrl) &&
+    (datasheet?.sizeBytes ?? 0) * selectedModels.length <= MAX_DATASHEET_EMBED_BYTES;
+
+  if (equipmentType === 'bateria') {
+    return selectedModels.map((variant, idx) => {
+      const capacityKwh = Math.max(0.5, Number(variant.capacity_kwh ?? 5.12));
+      const shouldAttachDataUrl =
+        Boolean(datasheet?.dataUrl) && (canEmbedOnAll || idx === 0);
+
+      return {
+        id: `bat-custom-${baseTs}-${idx}`,
+        category: 'bateria',
+        brand: finalBrand,
+        model: variant.model.trim() || `Bateria ${capacityKwh} kWh`,
+        sku: `CUSTOM-BAT-${String(capacityKwh).replace('.', 'K')}`,
+        ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+        quantity: 10,
+        unit_cost: Math.max(2500, Math.round(capacityKwh * 1350)),
+        capacity_kwh: Number(capacityKwh.toFixed(2)),
+        battery_voltage_v: Number((variant.battery_voltage_v ?? 51.2).toFixed(1)),
+        battery_chemistry: variant.battery_chemistry?.trim() || 'LiFePO4 (Lítio)',
+        dod_pct: Math.min(100, Math.max(50, Math.round(variant.dod_pct ?? 90))),
+        cycles: Math.max(500, Math.round(variant.cycles ?? 6000)),
+        warranty_years: Math.max(2, Math.round(variant.warranty_years ?? 10)),
+        distributors: finalDistributor ? [finalDistributor] : ['Cadastro manual'],
+        catalog_source: 'custom',
+        ...(datasheet
+          ? {
+              datasheet_name: datasheet.name,
+              datasheet_mime: datasheet.mimeType,
+              datasheet_size_bytes: datasheet.sizeBytes,
+              ...(shouldAttachDataUrl ? { datasheet_data_url: datasheet.dataUrl } : {}),
+            }
+          : {}),
+      };
+    });
+  }
+
   const inverterTypeLabel: 'String' | 'Microinversor' | 'Híbrido' =
     equipmentType === 'micro'
       ? 'Microinversor'
       : equipmentType === 'hibrido'
         ? 'Híbrido'
         : 'String';
-
-  const baseTs = Date.now();
-  const canEmbedOnAll =
-    Boolean(datasheet?.dataUrl) &&
-    (datasheet?.sizeBytes ?? 0) * selectedModels.length <= MAX_DATASHEET_EMBED_BYTES;
 
   return selectedModels.map((variant, idx) => {
     const nominalKw = Math.max(0.2, Number(variant.nominal_power_kw ?? 5));
@@ -971,6 +1116,7 @@ export function selectBestMatchingVariantForTarget(
   const targetTokens = targetModelNorm.split(' ').filter((t) => t.length >= 2);
   const targetPowerWp = Math.round(targetItem.power_wp ?? 0);
   const targetKw = Number(targetItem.nominal_power_kw ?? 0);
+  const targetKwh = Number(targetItem.capacity_kwh ?? 0);
 
   let bestIndex = 0;
   let bestScore = -Infinity;
@@ -985,6 +1131,13 @@ export function selectBestMatchingVariantForTarget(
         if (diffWp === 0) score += 100;
         else if (diffWp <= 10) score += 60 - diffWp;
         else score -= Math.min(50, diffWp / 5);
+      }
+    } else if (equipmentType === 'bateria') {
+      const diffKwh = Math.abs(Number(variant.capacity_kwh ?? 0) - targetKwh);
+      if (targetKwh > 0) {
+        if (diffKwh <= 0.1) score += 100;
+        else if (diffKwh <= 1.0) score += 60 - diffKwh * 35;
+        else score -= Math.min(50, diffKwh * 5);
       }
     } else {
       const diffKw = Math.abs(Number(variant.nominal_power_kw ?? 0) - targetKw);
@@ -1092,6 +1245,40 @@ export function buildUpdatedStockItemFromDatasheet(params: {
       technology: variant.technology,
       warranty_product_years: variant.warranty_product_years,
       warranty_performance_years: variant.warranty_performance_years,
+      distributors: mergedDistributors,
+      synced_at: new Date().toISOString(),
+      ...datasheetPatch,
+    };
+  }
+
+  if (equipmentType === 'bateria') {
+    const capacityKwh = Math.max(
+      0.5,
+      Number(variant.capacity_kwh ?? targetItem.capacity_kwh ?? 5.12),
+    );
+    return {
+      ...targetItem,
+      category: 'bateria',
+      brand: finalBrand,
+      model: variant.model.trim() || targetItem.model,
+      ...(finalSupplierId ? { supplier_id: finalSupplierId } : {}),
+      capacity_kwh: Number(capacityKwh.toFixed(2)),
+      battery_voltage_v: Number(
+        (variant.battery_voltage_v ?? targetItem.battery_voltage_v ?? 51.2).toFixed(1),
+      ),
+      battery_chemistry:
+        variant.battery_chemistry?.trim() ||
+        targetItem.battery_chemistry ||
+        'LiFePO4 (Lítio)',
+      dod_pct: Math.min(
+        100,
+        Math.max(50, Math.round(variant.dod_pct ?? targetItem.dod_pct ?? 90)),
+      ),
+      cycles: Math.max(500, Math.round(variant.cycles ?? targetItem.cycles ?? 6000)),
+      warranty_years: Math.max(
+        2,
+        Math.round(variant.warranty_years ?? targetItem.warranty_years ?? 10),
+      ),
       distributors: mergedDistributors,
       synced_at: new Date().toISOString(),
       ...datasheetPatch,

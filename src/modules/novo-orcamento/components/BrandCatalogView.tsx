@@ -15,10 +15,12 @@ import {
 } from 'lucide-react';
 import { ChangeEvent, useMemo, useRef, useState } from 'react';
 import {
+  BR_BATTERY_BRANDS,
   BR_MICRO_INVERTER_BRANDS,
   BR_MODULE_BRANDS,
   BR_SOLAR_DISTRIBUTORS,
   BR_STRING_INVERTER_BRANDS,
+  DEFAULT_BRAND_PREFERENCES,
   matchesBrandList,
   normalizeBrandName,
 } from '../data/solarReference';
@@ -41,6 +43,7 @@ import {
   PendingModuleDatasheet,
   buildStockItemsFromEquipmentDatasheet,
   buildUpdatedStockItemFromDatasheet,
+  findExistingDuplicateBattery,
   findExistingDuplicateInverter,
   findExistingDuplicateModule,
   parseDatasheetPayload,
@@ -95,6 +98,8 @@ interface BrandGroupEditorProps {
   presets: string[];
   selected: string[];
   placeholder: string;
+  className?: string;
+  gridClassName?: string;
   getModelCount: (brand: string) => number;
   onInspectBrand: (brand: string) => void;
   onUpdate: (next: string[]) => void;
@@ -106,6 +111,8 @@ function BrandGroupEditor({
   presets,
   selected,
   placeholder,
+  className = '',
+  gridClassName = 'grid-cols-2 sm:grid-cols-3',
   getModelCount,
   onInspectBrand,
   onUpdate,
@@ -133,7 +140,9 @@ function BrandGroupEditor({
   };
 
   return (
-    <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg flex flex-col">
+    <section
+      className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg flex flex-col ${className}`}
+    >
       <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -149,7 +158,7 @@ function BrandGroupEditor({
       </div>
 
       <div className="p-5 space-y-4 flex-1 flex flex-col justify-between">
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+        <div className={`grid ${gridClassName} gap-2`}>
           {allBrands.map((brand) => {
             const active = selected.some((b) => b.toLowerCase() === brand.toLowerCase());
             const count = getModelCount(brand);
@@ -256,7 +265,15 @@ export function BrandCatalogView({
   onUpdateEquipment,
   onNavigateDimensioning,
 }: BrandCatalogViewProps) {
-  const [draft, setDraft] = useState<BrandCatalogPreferences>(preferences);
+  const [draft, setDraft] = useState<BrandCatalogPreferences>(() => ({
+    ...preferences,
+    batteryBrands:
+      preferences.batteryBrands ?? DEFAULT_BRAND_PREFERENCES.batteryBrands ?? [],
+  }));
+  const draftBatteryBrands = useMemo(
+    () => draft.batteryBrands ?? DEFAULT_BRAND_PREFERENCES.batteryBrands ?? [],
+    [draft.batteryBrands],
+  );
   const [dirty, setDirty] = useState(false);
   const [catalogTab, setCatalogTab] = useState<
     'modulos' | 'string' | 'micro' | 'hibrido' | 'baterias' | 'historico'
@@ -358,6 +375,16 @@ export function BrandCatalogView({
       };
     }
 
+    if (scope === 'baterias') {
+      return {
+        modules: [] as OrnerStockItem[],
+        stringInverters: [] as OrnerStockItem[],
+        microInverters: [] as OrnerStockItem[],
+        hybridInverters: [] as OrnerStockItem[],
+        batteries: batteriesCatalog.filter((b) => matchesBrandList(b.brand, [name])),
+      };
+    }
+
     const brandInverters = invertersCatalog.filter((i) =>
       matchesBrandList(i.brand, [name]),
     );
@@ -383,7 +410,9 @@ export function BrandCatalogView({
           ? draft.stringInverterBrands
           : scope === 'micro'
             ? draft.microInverterBrands
-            : draft.distributors;
+            : scope === 'baterias'
+              ? draftBatteryBrands
+              : draft.distributors;
     const isSelected = selectedList.some((b) => b.toLowerCase() === name.toLowerCase());
     return {
       name,
@@ -391,7 +420,15 @@ export function BrandCatalogView({
       isSelected,
       ...items,
     };
-  }, [inspectSelection, modulesCatalog, invertersCatalog, batteriesCatalog, suppliers, draft]);
+  }, [
+    inspectSelection,
+    modulesCatalog,
+    invertersCatalog,
+    batteriesCatalog,
+    suppliers,
+    draft,
+    draftBatteryBrands,
+  ]);
 
   const toggleBrandInScope = (name: string, scope: BrandInspectScope) => {
     const toggleList = (list: string[]) =>
@@ -406,10 +443,30 @@ export function BrandCatalogView({
       updateDraft({ stringInverterBrands: next, hybridInverterBrands: next });
     } else if (scope === 'micro') {
       updateDraft({ microInverterBrands: toggleList(draft.microInverterBrands) });
+    } else if (scope === 'baterias') {
+      updateDraft({ batteryBrands: toggleList(draftBatteryBrands) });
     } else {
       updateDraft({ distributors: toggleList(draft.distributors) });
     }
   };
+
+  const batteryBrandPresets = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const raw of [
+      ...BR_BATTERY_BRANDS,
+      ...batteriesCatalog.map((b) => b.brand),
+    ]) {
+      const trimmed = (raw ?? '').trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(trimmed);
+      }
+    }
+    return list;
+  }, [batteriesCatalog]);
 
   const registeredModuleBrands = useMemo(() => {
     const set = new Set<string>();
@@ -447,12 +504,30 @@ export function BrandCatalogView({
     draft.hybridInverterBrands,
   ]);
 
+  const registeredBatteryBrands = useMemo(() => {
+    const set = new Set<string>();
+    for (const bat of batteriesCatalog) {
+      if (bat.brand?.trim()) set.add(bat.brand.trim());
+    }
+    for (const b of [...draftBatteryBrands, ...BR_BATTERY_BRANDS]) {
+      if (b?.trim()) set.add(b.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [batteriesCatalog, draftBatteryBrands]);
+
   const registeredEquipmentBrands = useMemo(
     () =>
       importEquipmentType === 'modulo'
         ? registeredModuleBrands
-        : registeredInverterBrands,
-    [importEquipmentType, registeredModuleBrands, registeredInverterBrands],
+        : importEquipmentType === 'bateria'
+          ? registeredBatteryBrands
+          : registeredInverterBrands,
+    [
+      importEquipmentType,
+      registeredModuleBrands,
+      registeredBatteryBrands,
+      registeredInverterBrands,
+    ],
   );
 
   const existingDistributorNames = useMemo(() => {
@@ -460,7 +535,7 @@ export function BrandCatalogView({
     for (const sup of suppliers) {
       if (sup.name?.trim()) set.add(sup.name.trim());
     }
-    for (const item of [...modulesCatalog, ...invertersCatalog]) {
+    for (const item of [...modulesCatalog, ...invertersCatalog, ...batteriesCatalog]) {
       for (const dist of item.distributors ?? []) {
         if (dist?.trim() && dist !== 'Cadastro manual') set.add(dist.trim());
       }
@@ -469,7 +544,7 @@ export function BrandCatalogView({
       if (d?.trim()) set.add(d.trim());
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  }, [suppliers, modulesCatalog, invertersCatalog]);
+  }, [suppliers, modulesCatalog, invertersCatalog, batteriesCatalog]);
 
   const updateDraft = (patch: Partial<BrandCatalogPreferences>) => {
     setDraft((prev) => ({ ...prev, ...patch }));
@@ -495,9 +570,10 @@ export function BrandCatalogView({
       modules: draft.moduleBrands.length,
       inverters: draft.stringInverterBrands.length,
       micros: draft.microInverterBrands.length,
+      batteries: draftBatteryBrands.length,
       distributors: draft.distributors.length,
     }),
-    [draft],
+    [draft, draftBatteryBrands],
   );
 
   const allScopeCounts = useMemo(() => {
@@ -507,9 +583,10 @@ export function BrandCatalogView({
       modules: countUnique(BR_MODULE_BRANDS, draft.moduleBrands),
       inverters: countUnique(BR_STRING_INVERTER_BRANDS, draft.stringInverterBrands),
       micros: countUnique(BR_MICRO_INVERTER_BRANDS, draft.microInverterBrands),
+      batteries: countUnique(batteryBrandPresets, draftBatteryBrands),
       distributors: countUnique(BR_SOLAR_DISTRIBUTORS, draft.distributors),
     };
-  }, [draft]);
+  }, [draft, batteryBrandPresets, draftBatteryBrands]);
 
   const resetDatasheetImport = () => {
     setPendingDatasheet(null);
@@ -727,14 +804,21 @@ export function BrandCatalogView({
 
       const rawDetected = String(payload.equipmentType ?? '').toLowerCase();
       const detectedType: DatasheetEquipmentType =
-        rawDetected === 'string' || rawDetected === 'micro' || rawDetected === 'hibrido'
+        rawDetected === 'string' ||
+        rawDetected === 'micro' ||
+        rawDetected === 'hibrido' ||
+        rawDetected === 'bateria'
           ? rawDetected
           : category !== 'auto'
             ? category
             : 'modulo';
 
       const brandsForType =
-        detectedType === 'modulo' ? registeredModuleBrands : registeredInverterBrands;
+        detectedType === 'modulo'
+          ? registeredModuleBrands
+          : detectedType === 'bateria'
+            ? registeredBatteryBrands
+            : registeredInverterBrands;
 
       const parsed = parseEquipmentDatasheetPayload(
         { ...payload, equipmentType: detectedType },
@@ -744,6 +828,7 @@ export function BrandCatalogView({
         modulesCatalog,
         invertersCatalog,
         modelHint,
+        batteriesCatalog,
       );
 
       setUpdatingTargetItem(null);
@@ -828,9 +913,13 @@ export function BrandCatalogView({
           ? targetItem.power_wp
             ? `${targetItem.power_wp}W`
             : ''
-          : targetItem.nominal_power_kw
-            ? `${targetItem.nominal_power_kw}kW`
-            : '';
+          : equipmentType === 'bateria'
+            ? targetItem.capacity_kwh
+              ? `${targetItem.capacity_kwh}kWh`
+              : ''
+            : targetItem.nominal_power_kw
+              ? `${targetItem.nominal_power_kw}kW`
+              : '';
       const modelHint = `${targetItem.brand} ${targetItem.model} ${powerHint}`.trim();
 
       const response = await fetch('/api/solar-equipment/analyze-datasheet', {
@@ -865,7 +954,11 @@ export function BrandCatalogView({
       }
 
       const brandsForType =
-        equipmentType === 'modulo' ? registeredModuleBrands : registeredInverterBrands;
+        equipmentType === 'modulo'
+          ? registeredModuleBrands
+          : equipmentType === 'bateria'
+            ? registeredBatteryBrands
+            : registeredInverterBrands;
 
       const parsed = parseEquipmentDatasheetPayload(
         { ...payload, equipmentType },
@@ -875,6 +968,7 @@ export function BrandCatalogView({
         modulesCatalog,
         invertersCatalog,
         modelHint,
+        batteriesCatalog,
       );
 
       const matchedVariants = selectBestMatchingVariantForTarget(
@@ -914,6 +1008,12 @@ export function BrandCatalogView({
     if (!canPersistCatalog) return;
     if (!importBrand.trim()) return;
     const isModule = importEquipmentType === 'modulo';
+    const isBattery = importEquipmentType === 'bateria';
+    const nextTabForType = isModule
+      ? 'modulos'
+      : isBattery
+        ? 'baterias'
+        : importEquipmentType;
 
     if (updatingTargetItem) {
       const chosenVariant =
@@ -940,7 +1040,7 @@ export function BrandCatalogView({
         } else if (onAddEquipments) {
           await onAddEquipments([updatedItem]);
         }
-        setCatalogTab(isModule ? 'modulos' : importEquipmentType);
+        setCatalogTab(nextTabForType);
         resetDatasheetImport();
       } finally {
         setSavingImportedModels(false);
@@ -953,13 +1053,21 @@ export function BrandCatalogView({
       isModule
         ? m.selected &&
           !findExistingDuplicateModule(importBrand, m.model, m.power_wp, modulesCatalog)
-        : m.selected &&
-          !findExistingDuplicateInverter(
-            importBrand,
-            m.model,
-            m.nominal_power_kw ?? 0,
-            invertersCatalog,
-          ),
+        : isBattery
+          ? m.selected &&
+            !findExistingDuplicateBattery(
+              importBrand,
+              m.model,
+              m.capacity_kwh ?? 0,
+              batteriesCatalog,
+            )
+          : m.selected &&
+            !findExistingDuplicateInverter(
+              importBrand,
+              m.model,
+              m.nominal_power_kw ?? 0,
+              invertersCatalog,
+            ),
     );
     if (selectedModels.length === 0) return;
 
@@ -978,7 +1086,7 @@ export function BrandCatalogView({
       });
 
       await onAddEquipments(items);
-      setCatalogTab(isModule ? 'modulos' : importEquipmentType);
+      setCatalogTab(nextTabForType);
       resetDatasheetImport();
     } finally {
       setSavingImportedModels(false);
@@ -1007,6 +1115,11 @@ export function BrandCatalogView({
       (inv.catalog_source === 'custom' ||
         matchesBrandList(inv.brand, draft.stringInverterBrands)),
   );
+  const activeBatteries = batteriesCatalog.filter(
+    (bat) =>
+      bat.catalog_source === 'custom' ||
+      matchesBrandList(bat.brand, draftBatteryBrands),
+  );
 
   const formattedLastSync = preferences.lastSyncedAt
     ? new Date(preferences.lastSyncedAt).toLocaleString('pt-BR', {
@@ -1028,10 +1141,10 @@ export function BrandCatalogView({
               Marcas homologadas e catálogo de fornecedores no Brasil
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Defina as marcas de módulos, inversores string, microinversores e inversores
-              híbridos com que sua integradora trabalha. Ao acessar o sistema, os modelos e
-              fichas técnicas (eficiência, coeficiente térmico e MPPTs) são atualizados
-              automaticamente para compor o orçamento e os gráficos de rendimento.
+              Defina as marcas de módulos, inversores string, microinversores, inversores
+              híbridos e baterias com que sua integradora trabalha. Ao acessar o sistema, os
+              modelos e fichas técnicas (eficiência, coeficiente térmico e MPPTs) são
+              atualizados automaticamente para compor o orçamento e os gráficos de rendimento.
             </p>
           </div>
 
@@ -1262,11 +1375,24 @@ export function BrandCatalogView({
         />
 
         <BrandGroupEditor
-          title="4. Distribuidores e fornecedores no Brasil"
-          subtitle="Clique no ícone de olho para ver inversores, microinversores e placas de cada fornecedor"
+          title="4. Marcas de baterias (sistemas híbridos)"
+          subtitle="Clique na marca para habilitar ou no ícone de olho para consultar as baterias cadastradas"
+          presets={batteryBrandPresets}
+          selected={draftBatteryBrands}
+          placeholder="Outra marca de bateria (ex.: Freedom, Livoltek, Unico)"
+          getModelCount={(brand) => getItemsForEntity(brand, 'baterias').batteries.length}
+          onInspectBrand={(brand) => setInspectSelection({ name: brand, scope: 'baterias' })}
+          onUpdate={(next) => updateDraft({ batteryBrands: next })}
+        />
+
+        <BrandGroupEditor
+          title="5. Distribuidores e fornecedores no Brasil"
+          subtitle="Clique no ícone de olho para ver inversores, microinversores, placas e baterias de cada fornecedor"
           presets={BR_SOLAR_DISTRIBUTORS}
           selected={draft.distributors}
           placeholder="Outro distribuidor (ex.: Renovigi, Genyx)"
+          className="lg:col-span-2"
+          gridClassName="grid-cols-2 sm:grid-cols-3 lg:grid-cols-5"
           getModelCount={(dist) => {
             const items = getItemsForEntity(dist, 'distribuidor');
             return (
@@ -1355,7 +1481,7 @@ export function BrandCatalogView({
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
                 }`}
               >
-                Baterias ({batteriesCatalog.length})
+                Baterias ({activeBatteries.length})
               </button>
               <button
                 type="button"
@@ -1734,46 +1860,121 @@ export function BrandCatalogView({
                   <th className="py-2.5 px-3 text-right">DoD útil</th>
                   <th className="py-2.5 px-3 text-right">Ciclos</th>
                   <th className="py-2.5 px-3">Distribuidores BR</th>
-                  <th className="py-2.5 px-5 text-right">Custo ref.</th>
+                  <th className="py-2.5 px-3 text-right">Custo ref.</th>
+                  {canPersistCatalog && (
+                    <th className="py-2.5 px-5 text-right whitespace-nowrap">Datasheet</th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {batteriesCatalog.map((bat) => (
-                  <tr
-                    key={bat.id}
-                    className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
-                  >
-                    <td className="py-3 px-5">
-                      <div className="font-medium text-slate-900 dark:text-slate-100">
-                        {bat.brand} {bat.model}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {bat.battery_chemistry ?? 'LiFePO4'} · Garantia{' '}
-                        {bat.warranty_years ?? 10} anos
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
-                      {formatNumber(bat.capacity_kwh ?? 5.12, 2)} kWh
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
-                      {bat.battery_voltage_v ?? 51.2} V
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300">
-                      {bat.dod_pct ?? 90}%
-                    </td>
-                    <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400">
-                      {formatNumber(bat.cycles ?? 6000, 0)}
-                    </td>
-                    <td className="py-3 px-3 text-slate-600 dark:text-slate-400 max-w-[200px] truncate">
-                      {bat.distributors && bat.distributors.length > 0
-                        ? bat.distributors.join(', ')
-                        : 'Estoque local'}
-                    </td>
-                    <td className="py-3 px-5 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100">
-                      {formatBRL(bat.unit_cost, 0)}
+                {activeBatteries.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={canPersistCatalog ? 8 : 7}
+                      className="py-8 px-5 text-center text-slate-500 dark:text-slate-400"
+                    >
+                      Nenhuma bateria habilitada para as marcas selecionadas. Habilite uma marca no
+                      quadro <strong>Marcas de baterias</strong> acima ou cadastre via datasheet.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  activeBatteries.map((bat) => (
+                    <tr
+                      key={bat.id}
+                      className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="py-3 px-5">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">
+                          {bat.brand} {bat.model}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                          <span>
+                            {bat.battery_chemistry ?? 'LiFePO4'} · Garantia{' '}
+                            {bat.warranty_years ?? 10} anos
+                          </span>
+                          {bat.datasheet_name &&
+                            (() => {
+                              const resolvedUrl = resolveModuleDatasheetUrl(
+                                bat,
+                                batteriesCatalog,
+                              );
+                              return resolvedUrl ? (
+                                <>
+                                  <span>·</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setPreviewDatasheet({
+                                        title: `${bat.brand} ${bat.model}`,
+                                        fileName: bat.datasheet_name ?? 'datasheet.pdf',
+                                        mimeType: bat.datasheet_mime ?? 'application/pdf',
+                                        dataUrl: resolvedUrl,
+                                        sizeBytes: bat.datasheet_size_bytes,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300 hover:text-orange-700 dark:hover:text-orange-400 font-medium underline underline-offset-2"
+                                    title={`Abrir datasheet: ${bat.datasheet_name}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    Datasheet
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <span>·</span>
+                                  <span
+                                    className="inline-flex items-center gap-1"
+                                    title={`Datasheet registrado: ${bat.datasheet_name}`}
+                                  >
+                                    <FileText className="w-3 h-3" />
+                                    {bat.datasheet_name}
+                                  </span>
+                                </>
+                              );
+                            })()}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {formatNumber(bat.capacity_kwh ?? 5.12, 2)} kWh
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {bat.battery_voltage_v ?? 51.2} V
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {bat.dod_pct ?? 90}%
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                        {formatNumber(bat.cycles ?? 6000, 0)}
+                      </td>
+                      <td className="py-3 px-3 text-slate-600 dark:text-slate-400 max-w-[200px] truncate">
+                        {bat.distributors && bat.distributors.length > 0
+                          ? bat.distributors.join(', ')
+                          : 'Estoque local'}
+                      </td>
+                      <td className="py-3 px-3 text-right tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {formatBRL(bat.unit_cost, 0)}
+                      </td>
+                      {canPersistCatalog && (
+                        <td className="py-3 px-5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={readingDatasheet}
+                            onClick={() => handleTriggerRowDatasheetUpdate(bat, 'bateria')}
+                            title={`Atualizar "${bat.brand} ${bat.model}" a partir de um datasheet (PDF ou imagem)`}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 hover:border-orange-500 hover:text-orange-700 dark:hover:text-orange-400 disabled:opacity-50 rounded-md transition-colors"
+                          >
+                            {readingRowId === bat.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-orange-600" />
+                            ) : (
+                              <FileUp className="w-3.5 h-3.5" />
+                            )}
+                            {readingRowId === bat.id ? 'Lendo...' : 'Atualizar'}
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           )}
@@ -1903,6 +2104,7 @@ export function BrandCatalogView({
         existingDistributors={existingDistributorNames}
         existingModules={modulesCatalog}
         existingInverters={invertersCatalog}
+        existingBatteries={batteriesCatalog}
         models={importModels}
         warningMessage={importWarning}
         saving={savingImportedModels}
@@ -1933,6 +2135,8 @@ export function BrandCatalogView({
               : undefined
           }
           allModulesCatalog={modulesCatalog}
+          allInvertersCatalog={invertersCatalog}
+          allBatteriesCatalog={batteriesCatalog}
           syncing={syncing}
           onToggleSelected={() => {
             toggleBrandInScope(inspectTarget.name, inspectTarget.scope);

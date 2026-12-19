@@ -26,6 +26,7 @@ interface ScopeCounts {
   modules: number;
   inverters: number;
   micros: number;
+  batteries?: number;
   distributors: number;
 }
 
@@ -230,7 +231,7 @@ export function CatalogSyncScopeModal({
               </p>
               <p className="text-[11px] tabular-nums text-slate-500 dark:text-slate-400 mt-1.5">
                 {hasSelectedBrands
-                  ? `${selectedCounts.modules} placas · ${selectedCounts.inverters} inversores · ${selectedCounts.micros} microinversores · ${selectedCounts.distributors} distribuidores`
+                  ? `${selectedCounts.modules} placas · ${selectedCounts.inverters} inversores · ${selectedCounts.micros} microinversores${typeof selectedCounts.batteries === 'number' ? ` · ${selectedCounts.batteries} baterias` : ''} · ${selectedCounts.distributors} distribuidores`
                   : 'Nenhuma marca selecionada no momento.'}
               </p>
             </div>
@@ -272,7 +273,11 @@ export function CatalogSyncScopeModal({
               </p>
               <p className="text-[11px] tabular-nums text-slate-500 dark:text-slate-400 mt-1.5">
                 {allCounts.modules} placas · {allCounts.inverters} inversores ·{' '}
-                {allCounts.micros} microinversores · {allCounts.distributors} distribuidores
+                {allCounts.micros} microinversores
+                {typeof allCounts.batteries === 'number'
+                  ? ` · ${allCounts.batteries} baterias`
+                  : ''}{' '}
+                · {allCounts.distributors} distribuidores
               </p>
             </div>
           </button>
@@ -366,6 +371,7 @@ export function CatalogSyncScopeModal({
                     <option value="string">Inversor string</option>
                     <option value="micro">Microinversor (MLPE)</option>
                     <option value="hibrido">Inversor híbrido</option>
+                    <option value="bateria">Bateria (sistema híbrido)</option>
                   </select>
                 </div>
 

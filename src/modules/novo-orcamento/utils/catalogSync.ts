@@ -4,6 +4,7 @@ import {
   BR_MODULE_BRANDS,
   BR_SOLAR_DISTRIBUTORS,
   BR_STRING_INVERTER_BRANDS,
+  DEFAULT_BRAND_PREFERENCES,
 } from '../data/solarReference';
 import {
   BrandCatalogPreferences,
@@ -239,6 +240,13 @@ export async function saveBrandPreferencesToConfigs(
       key: 'marcas_inversores_hibridos',
       value: JSON.stringify(prefs.hybridInverterBrands),
       label: 'Marcas preferenciais de inversores híbridos',
+    },
+    {
+      key: 'marcas_baterias',
+      value: JSON.stringify(
+        prefs.batteryBrands ?? DEFAULT_BRAND_PREFERENCES.batteryBrands ?? [],
+      ),
+      label: 'Marcas preferenciais de baterias',
     },
     {
       key: 'fornecedores_br_ativos',

@@ -1345,6 +1345,21 @@ export const BR_HYBRID_INVERTER_BRANDS: string[] = [
   'WEG',
 ];
 
+export const BR_BATTERY_BRANDS: string[] = [
+  'Deye',
+  'Dyness',
+  'Pylontech',
+  'BYD',
+  'Growatt',
+  'GoodWe',
+  'Sungrow',
+  'Huawei',
+  'WEG',
+  'Intelbras',
+  'Moura',
+  'Unipower',
+];
+
 export const BR_SOLAR_DISTRIBUTORS: string[] = [
   'Aldo Solar',
   'BelEnergy',
@@ -1363,6 +1378,7 @@ export const DEFAULT_BRAND_PREFERENCES: BrandCatalogPreferences = {
   stringInverterBrands: ['Growatt', 'Sungrow', 'Deye', 'Fronius'],
   microInverterBrands: ['Hoymiles', 'APsystems', 'Deye'],
   hybridInverterBrands: ['Deye', 'Growatt', 'GoodWe', 'Sungrow'],
+  batteryBrands: ['Deye', 'Dyness', 'Pylontech', 'BYD'],
   distributors: ['Aldo Solar', 'BelEnergy', 'Fortlev Solar', 'Edeltec', 'Solfácil'],
   autoSyncOnLoad: true,
 };
@@ -1435,6 +1451,11 @@ export function parseBrandPreferencesFromConfigs(
       configs,
       'marcas_inversores_hibridos',
       DEFAULT_BRAND_PREFERENCES.hybridInverterBrands,
+    ),
+    batteryBrands: parseJsonStringArray(
+      configs,
+      'marcas_baterias',
+      DEFAULT_BRAND_PREFERENCES.batteryBrands ?? ['Deye', 'Dyness', 'Pylontech', 'BYD'],
     ),
     distributors: parseJsonStringArray(
       configs,

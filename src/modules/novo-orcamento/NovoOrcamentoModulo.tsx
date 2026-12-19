@@ -456,7 +456,7 @@ export function NovoOrcamentoModulo({
     return [...base, ...missingHybrids];
   }, [stockItems]);
 
-  const batteriesCatalog = useMemo(() => {
+  const allBatteriesCatalog = useMemo(() => {
     const storedBats = stockItems.filter((i) => i.category === 'bateria');
     const storedIds = new Set(storedBats.map((b) => b.id));
     const missingFallbacks = FALLBACK_BATTERIES.filter((b) => !storedIds.has(b.id));
@@ -522,6 +522,17 @@ export function NovoOrcamentoModulo({
     brandPreferences.stringInverterBrands,
     brandPreferences.microInverterBrands,
   ]);
+
+  const batteriesCatalog = useMemo(() => {
+    const allowedBatteryBrands =
+      brandPreferences.batteryBrands ?? DEFAULT_BRAND_PREFERENCES.batteryBrands ?? [];
+    const filtered = allBatteriesCatalog.filter(
+      (b) =>
+        b.catalog_source === 'custom' ||
+        matchesBrandList(b.brand, allowedBatteryBrands),
+    );
+    return filtered.length > 0 ? filtered : allBatteriesCatalog;
+  }, [allBatteriesCatalog, brandPreferences.batteryBrands]);
 
   const handleSaveBrandPreferences = async (nextPrefs: BrandCatalogPreferences) => {
     const updatedConfigs = await saveBrandPreferencesToConfigs(
@@ -910,6 +921,47 @@ export function NovoOrcamentoModulo({
     });
   }, [externalClientName]);
 
+  const missingClientGateFields = useMemo(() => {
+    const missing: string[] = [];
+    const matchedRegistered = formState.client.clientId
+      ? clients.find((c) => String(c.id) === String(formState.client.clientId))
+      : undefined;
+    const resolvedName =
+      formState.client.name.trim() ||
+      matchedRegistered?.name?.trim() ||
+      (externalClientName || '').trim();
+    const phoneDigits = (formState.client.phone || matchedRegistered?.phone || '').replace(
+      /\D/g,
+      '',
+    );
+    const cityVal = (formState.client.city || matchedRegistered?.city || '').trim();
+    const ufVal = (formState.client.uf || matchedRegistered?.uf || '').trim();
+
+    if (resolvedName.length < 2) {
+      missing.push('Nome do cliente');
+    }
+    if (phoneDigits.length < 10) {
+      missing.push('Telefone / WhatsApp');
+    }
+    if (cityVal.length < 2 || ufVal.length !== 2) {
+      missing.push('Cidade e UF');
+    }
+    return missing;
+  }, [
+    formState.client.clientId,
+    formState.client.name,
+    formState.client.phone,
+    formState.client.city,
+    formState.client.uf,
+    clients,
+    externalClientName,
+  ]);
+
+  const isClientGateActive = !isReadOnly && missingClientGateFields.length > 0;
+  const clientGateMessage = isClientGateActive
+    ? `Preencha os dados do cliente na etapa 1 (${missingClientGateFields.join(', ')}) para liberar esta etapa`
+    : undefined;
+
   // Expõe controle imperativo e notificações para o container unificado
   useEffect(() => {
     if (solarControlRef) {
@@ -925,11 +977,23 @@ export function NovoOrcamentoModulo({
             performanceRatioCustomized: Boolean(next.performanceRatioCustomized),
           }),
         getResult: () => result,
-        setActiveTab: (tab: ActiveTab) => setActiveTab(tab),
+        setActiveTab: (tab: ActiveTab) => {
+          if (
+            isClientGateActive &&
+            (tab === 'equipamentos' ||
+              tab === 'formacao' ||
+              tab === 'financeiro' ||
+              tab === 'proposta')
+          ) {
+            setActiveTab('dimensionamento');
+            return;
+          }
+          setActiveTab(tab);
+        },
         triggerSave: handleSaveQuote,
       };
     }
-  }, [solarControlRef, formState, result, handleSaveQuote]);
+  }, [solarControlRef, formState, result, handleSaveQuote, isClientGateActive]);
 
   useEffect(() => {
     if (!onSolarStateChange || loading) return;
@@ -1146,12 +1210,23 @@ export function NovoOrcamentoModulo({
   };
 
   const isPricingGateActive = !isReadOnly && Boolean(renderPricingTab) && !pricingValidated;
+  const isProposalPreviewLocked = isClientGateActive || isPricingGateActive;
 
   useEffect(() => {
+    if (
+      isClientGateActive &&
+      (activeTab === 'equipamentos' ||
+        activeTab === 'formacao' ||
+        activeTab === 'financeiro' ||
+        activeTab === 'proposta')
+    ) {
+      setActiveTab('dimensionamento');
+      return;
+    }
     if (isPricingGateActive && (activeTab === 'financeiro' || activeTab === 'proposta')) {
       setActiveTab('formacao');
     }
-  }, [isPricingGateActive, activeTab]);
+  }, [isClientGateActive, isPricingGateActive, activeTab]);
 
   const activeStepIndex = workflowSteps.findIndex((s) => s.id === activeTab);
   const isWorkflowTab = activeStepIndex >= 0;
@@ -1160,9 +1235,12 @@ export function NovoOrcamentoModulo({
     activeStepIndex >= 0 && activeStepIndex < workflowSteps.length - 1
       ? workflowSteps[activeStepIndex + 1]
       : null;
-  const isNextStepLocked =
+  const isNextLockedByClient =
+    isClientGateActive && Boolean(nextStep && nextStep.id !== 'dimensionamento');
+  const isNextLockedByPricing =
     isPricingGateActive &&
     Boolean(nextStep && (nextStep.id === 'financeiro' || nextStep.id === 'proposta'));
+  const isNextStepLocked = isNextLockedByClient || isNextLockedByPricing;
 
   if (loading) {
     return (
@@ -1269,22 +1347,24 @@ export function NovoOrcamentoModulo({
 
               <button
                 type="button"
-                disabled={isPricingGateActive}
+                disabled={isProposalPreviewLocked}
                 onClick={() => {
-                  if (!isPricingGateActive) setShowProposalPreview(true);
+                  if (!isProposalPreviewLocked) setShowProposalPreview(true);
                 }}
                 title={
-                  isPricingGateActive
-                    ? 'Valide a formação de preço na etapa 3 para visualizar a proposta'
-                    : 'Visualizar proposta comercial'
+                  isClientGateActive
+                    ? clientGateMessage
+                    : isPricingGateActive
+                      ? 'Valide a formação de preço na etapa 3 para visualizar a proposta'
+                      : 'Visualizar proposta comercial'
                 }
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium border rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  isPricingGateActive
+                  isProposalPreviewLocked
                     ? 'text-slate-400 bg-slate-800/50 border-slate-700/70 cursor-not-allowed opacity-65'
                     : 'text-slate-100 bg-slate-800 hover:bg-slate-700 border-slate-600'
                 }`}
               >
-                {isPricingGateActive ? (
+                {isProposalPreviewLocked ? (
                   <Lock className="w-3.5 h-3.5" />
                 ) : (
                   <Eye className="w-3.5 h-3.5" />
@@ -1316,9 +1396,12 @@ export function NovoOrcamentoModulo({
             {workflowSteps.map((step, idx) => {
               const Icon = step.icon;
               const isActive = activeTab === step.id;
-              const isLockedStep =
+              const isLockedByClient =
+                isClientGateActive && step.id !== 'dimensionamento';
+              const isLockedByPricing =
                 isPricingGateActive &&
                 (step.id === 'financeiro' || step.id === 'proposta');
+              const isLockedStep = isLockedByClient || isLockedByPricing;
               const isCompleted = isWorkflowTab && !isLockedStep && idx < activeStepIndex;
               return (
                 <button
@@ -1331,9 +1414,11 @@ export function NovoOrcamentoModulo({
                   aria-current={isActive ? 'step' : undefined}
                   aria-disabled={isLockedStep || undefined}
                   title={
-                    isLockedStep
-                      ? 'Valide o preço na etapa 3 (Formação de preço) para liberar esta aba'
-                      : undefined
+                    isLockedByClient
+                      ? clientGateMessage
+                      : isLockedByPricing
+                        ? 'Valide o preço na etapa 3 (Formação de preço) para liberar esta aba'
+                        : undefined
                   }
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition-all whitespace-nowrap shrink-0 border ${
                     isLockedStep
@@ -1439,7 +1524,11 @@ export function NovoOrcamentoModulo({
               result={result}
               financingMonths={formState.financial.financingMonths}
               pricingValidated={pricingValidated}
-              onNavigatePricing={renderPricingTab ? () => setActiveTab('formacao') : undefined}
+              onNavigatePricing={
+                renderPricingTab && !isClientGateActive
+                  ? () => setActiveTab('formacao')
+                  : undefined
+              }
             />
           )}
 
@@ -1456,9 +1545,14 @@ export function NovoOrcamentoModulo({
             clients={clients}
             billImportEndpoint={billImportEndpoint}
             readOnly={isReadOnly}
+            canAdvanceToEquipment={!isClientGateActive}
+            missingClientGateFields={missingClientGateFields}
             onChange={handleFormStateChange}
             onSaveClient={handleSaveClient}
-            onNavigateTab={(tab) => setActiveTab(tab)}
+            onNavigateTab={(tab) => {
+              if (isClientGateActive && tab !== 'catalogo') return;
+              setActiveTab(tab);
+            }}
           />
         )}
 
@@ -1491,7 +1585,7 @@ export function NovoOrcamentoModulo({
             preferences={brandPreferences}
             modulesCatalog={allModulesCatalog}
             invertersCatalog={allInvertersCatalog}
-            batteriesCatalog={batteriesCatalog}
+            batteriesCatalog={allBatteriesCatalog}
             suppliers={suppliers}
             datasheetAnalyzeEndpoint={datasheetAnalyzeEndpoint}
             syncing={catalogSyncing}
@@ -1504,7 +1598,9 @@ export function NovoOrcamentoModulo({
             onSyncNow={handleSyncCatalogNow}
             onAddEquipments={handleAddCustomEquipments}
             onUpdateEquipment={handleUpdateCatalogEquipment}
-            onNavigateDimensioning={() => setActiveTab('equipamentos')}
+            onNavigateDimensioning={() =>
+              setActiveTab(isClientGateActive ? 'dimensionamento' : 'equipamentos')
+            }
           />
         )}
 
@@ -1601,31 +1697,42 @@ export function NovoOrcamentoModulo({
               )}
 
               {nextStep ? (
-                <button
-                  type="button"
-                  disabled={isNextStepLocked}
-                  onClick={() => {
-                    if (!isNextStepLocked) setActiveTab(nextStep.id);
-                  }}
-                  title={
-                    isNextStepLocked
-                      ? 'Valide a formação de preço acima para liberar a Análise financeira'
-                      : undefined
-                  }
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    isNextStepLocked
-                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
-                      : activeTab === 'equipamentos'
-                        ? 'text-white bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600'
-                        : 'text-white bg-orange-700 hover:bg-orange-800'
-                  }`}
-                >
-                  {isNextStepLocked && <Lock className="w-3.5 h-3.5" />}
-                  {isNextStepLocked
-                    ? 'Valide o preço para avançar'
-                    : `Próxima: ${nextStep.shortLabel}`}
-                  {!isNextStepLocked && <ArrowRight className="w-3.5 h-3.5" />}
-                </button>
+                <div className="flex flex-col items-end gap-1">
+                  <button
+                    type="button"
+                    disabled={isNextStepLocked}
+                    onClick={() => {
+                      if (!isNextStepLocked) setActiveTab(nextStep.id);
+                    }}
+                    title={
+                      isNextLockedByClient
+                        ? clientGateMessage
+                        : isNextLockedByPricing
+                          ? 'Valide a formação de preço acima para liberar a Análise financeira'
+                          : undefined
+                    }
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      isNextStepLocked
+                        ? 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 cursor-not-allowed'
+                        : activeTab === 'equipamentos'
+                          ? 'text-white bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600'
+                          : 'text-white bg-orange-700 hover:bg-orange-800'
+                    }`}
+                  >
+                    {isNextStepLocked && <Lock className="w-3.5 h-3.5" />}
+                    {isNextLockedByClient
+                      ? 'Preencha os dados do cliente'
+                      : isNextLockedByPricing
+                        ? 'Valide o preço para avançar'
+                        : `Próxima: ${nextStep.shortLabel}`}
+                    {!isNextStepLocked && <ArrowRight className="w-3.5 h-3.5" />}
+                  </button>
+                  {isNextLockedByClient && (
+                    <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                      Falta informar: {missingClientGateFields.join(', ')}
+                    </span>
+                  )}
+                </div>
               ) : (
                 <button
                   type="button"

@@ -108,6 +108,7 @@ export interface BrandCatalogPreferences {
   stringInverterBrands: string[];
   microInverterBrands: string[];
   hybridInverterBrands: string[];
+  batteryBrands?: string[];
   distributors: string[];
   autoSyncOnLoad: boolean;
   lastSyncedAt?: string;
@@ -125,7 +126,8 @@ export type CatalogSyncSpecificCategory =
   | 'modulo'
   | 'string'
   | 'micro'
-  | 'hibrido';
+  | 'hibrido'
+  | 'bateria';
 
 export interface CatalogSyncRequestOptions {
   scope: CatalogSyncScope;
