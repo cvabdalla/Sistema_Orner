@@ -394,6 +394,11 @@ interface ApSystemsCachedViewMeta {
 
 const apSystemsViewMetaCache = new Map<string, ApSystemsCachedViewMeta>();
 const APSYSTEMS_VIEW_META_TTL_MS = 6 * 60 * 60 * 1000;
+const apSystemsLifetimeCache = new Map<
+  string,
+  { expiresAt: number; lifetimeKwh: number }
+>();
+const APSYSTEMS_LIFETIME_TTL_MS = 30 * 60 * 1000;
 let apSystemsSessionSelectChain: Promise<void> = Promise.resolve();
 
 function serializeApSystemsSelect<T>(task: () => Promise<T>): Promise<T> {
@@ -478,18 +483,176 @@ async function queryApSystemsWebDailyMap(
   const energies = Array.isArray(payload.energy) ? payload.energy : [];
   const map = new Map<string, number>();
 
+  let computedSum = 0;
   for (let i = 0; i < Math.min(times.length, energies.length); i += 1) {
     const ts = Number(times[i]);
-    const val = round2(safeNumber(energies[i], 0));
+    const val = Number(safeNumber(energies[i], 0).toFixed(3));
     if (Number.isFinite(ts) && ts > 0) {
       map.set(apSystemsChinaEpochToIso(ts), val);
+      computedSum += val;
     }
   }
 
+  const reportedTotal = safeNumber(payload.total, 0);
+  const totalKwh = Number(
+    (reportedTotal > 0 ? reportedTotal : computedSum).toFixed(3)
+  );
+
   return {
     map,
-    totalKwh: round2(safeNumber(payload.total, 0)),
+    totalKwh,
   };
+}
+
+function extractApSystemsEnergyTotalFromPayload(
+  raw: unknown,
+  sid: string
+): number {
+  if (!raw || typeof raw !== 'object') return 0;
+  const root = raw as Record<string, unknown>;
+  const direct = safeNumber(
+    root.total ?? root.lifetime ?? root.allEnergy ?? root.totalEnergy,
+    0
+  );
+  if (direct > 0) return direct;
+
+  const nested =
+    (root[sid] && typeof root[sid] === 'object'
+      ? (root[sid] as Record<string, unknown>)
+      : (Object.values(root).find(
+          (v) => v && typeof v === 'object'
+        ) as Record<string, unknown> | undefined)) ?? null;
+
+  if (nested) {
+    const nestedDirect = safeNumber(
+      nested.total ?? nested.lifetime ?? nested.allEnergy ?? nested.totalEnergy,
+      0
+    );
+    if (nestedDirect > 0) return nestedDirect;
+    if (Array.isArray(nested.energy)) {
+      const sum = nested.energy.reduce(
+        (acc: number, v: unknown) => acc + Math.max(0, safeNumber(v, 0)),
+        0
+      );
+      if (sum > 0) return sum;
+    }
+  }
+
+  if (Array.isArray(root.energy)) {
+    const sum = root.energy.reduce(
+      (acc: number, v: unknown) => acc + Math.max(0, safeNumber(v, 0)),
+      0
+    );
+    if (sum > 0) return sum;
+  }
+
+  if (Array.isArray(root.list)) {
+    const sum = root.list.reduce(
+      (acc: number, v: unknown) => acc + Math.max(0, safeNumber(v, 0)),
+      0
+    );
+    if (sum > 0) return sum;
+  }
+
+  return 0;
+}
+
+async function fetchApSystemsWebLifetimeKwh(
+  sid: string,
+  todayIso: string,
+  curYear: number
+): Promise<number> {
+  const cached = apSystemsLifetimeCache.get(sid);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.lifetimeKwh;
+  }
+
+  // 1. Try EMA yearly/lifetime summary AJAX endpoints first (fast single request)
+  const fastEndpoints = [
+    '/ema/ajax/getReportApiAjax/getYearlyEnergyForUserAjax',
+    '/ema/ajax/getReportApiAjax/getUserYearlyEnergyAjax',
+  ];
+  for (const endpoint of fastEndpoints) {
+    try {
+      const resp = await postApSystemsEmaForm(endpoint, {
+        selectedValue: '1',
+        systemId: sid,
+        userId: sid,
+      });
+      if (resp.ok && resp.json) {
+        const val = extractApSystemsEnergyTotalFromPayload(resp.json, sid);
+        if (val > 0) {
+          const rounded = Number(val.toFixed(3));
+          apSystemsLifetimeCache.set(sid, {
+            expiresAt: Date.now() + APSYSTEMS_LIFETIME_TTL_MS,
+            lifetimeKwh: rounded,
+          });
+          return rounded;
+        }
+      }
+    } catch {
+      // Try next strategy
+    }
+  }
+
+  // 2. Query multi-year daily map (single request if EMA supports wide range)
+  try {
+    const wide = await queryApSystemsWebDailyMap(sid, '2014-01-01', todayIso);
+    let earliestYear = curYear;
+    for (const iso of wide.map.keys()) {
+      const y = parseInt(iso.slice(0, 4), 10);
+      if (Number.isFinite(y) && y < earliestYear) earliestYear = y;
+    }
+    if (wide.totalKwh > 0 && earliestYear < curYear) {
+      apSystemsLifetimeCache.set(sid, {
+        expiresAt: Date.now() + APSYSTEMS_LIFETIME_TTL_MS,
+        lifetimeKwh: wide.totalKwh,
+      });
+      return wide.totalKwh;
+    }
+  } catch {
+    // Fall through to year-by-year aggregation
+  }
+
+  // 3. Guaranteed fallback: aggregate year-by-year backwards until empty
+  let grandTotal = 0;
+  const maxYearsBack = 12;
+  const BATCH = 4;
+  for (let offset = 0; offset < maxYearsBack; offset += BATCH) {
+    const years: number[] = [];
+    for (let i = 0; i < BATCH && offset + i < maxYearsBack; i += 1) {
+      years.push(curYear - (offset + i));
+    }
+    const batchResults = await Promise.all(
+      years.map((y) => {
+        const startIso = `${y}-01-01`;
+        const endIso = y === curYear ? todayIso : `${y}-12-31`;
+        return queryApSystemsWebDailyMap(sid, startIso, endIso)
+          .then((r) => r.totalKwh)
+          .catch(() => 0);
+      })
+    );
+    let batchSum = 0;
+    for (const v of batchResults) {
+      grandTotal += v;
+      batchSum += v;
+    }
+    if (batchSum <= 0 && offset > 0) {
+      break;
+    }
+    if (batchSum <= 0 && offset === 0) {
+      break;
+    }
+  }
+
+  const rounded = Number(grandTotal.toFixed(3));
+  if (rounded > 0) {
+    apSystemsLifetimeCache.set(sid, {
+      expiresAt: Date.now() + APSYSTEMS_LIFETIME_TTL_MS,
+      lifetimeKwh: rounded,
+    });
+  }
+  return rounded;
 }
 
 async function fetchApSystemsWebHistory(
@@ -961,12 +1124,13 @@ async function fetchApSystemsWebArchitecture(
   const monthEndIso = `${dp.yearMonth}-${String(daysInMonth(dp.year, dp.month)).padStart(2, '0')}`;
 
   try {
-    const [meta, monthSummary] = await Promise.all([
+    const [meta, monthSummary, summaryLifetime] = await Promise.all([
       resolveApSystemsViewMeta(sid, ecuIdHint),
       queryApSystemsWebDailyMap(sid, monthStartIso, monthEndIso).catch(() => ({
         map: new Map<string, number>(),
         totalKwh: 0,
       })),
+      fetchApSystemsWebLifetimeKwh(sid, dp.isoDate, dp.year).catch(() => 0),
     ]);
 
     const energyByUidChannel = new Map<string, number>();
@@ -1139,7 +1303,7 @@ async function fetchApSystemsWebArchitecture(
       layoutChannelsByUid,
       summaryToday,
       summaryMonth,
-      summaryLifetime: 0,
+      summaryLifetime,
       sourceLabel: 'portal APsystems EMA (login direto · sem limite de créditos)',
       fetchedAt,
     });
@@ -1551,13 +1715,16 @@ function buildApSystemsArchitectureResult(input: {
   }
 
   const liveMetrics: PlantLiveMetrics = {
-    currentPowerKw: round2(totalPowerW / 1000),
+    currentPowerKw: Number((totalPowerW / 1000).toFixed(3)),
     todayEnergyKwh: Number(
-      (summaryToday > 0 ? summaryToday : sumPanelTodayKwh).toFixed(1)
+      (summaryToday > 0 ? summaryToday : sumPanelTodayKwh).toFixed(3)
     ),
-    monthEnergyKwh: summaryMonth > 0 ? Math.round(summaryMonth) : undefined,
+    monthEnergyKwh:
+      summaryMonth > 0 ? Number(summaryMonth.toFixed(3)) : undefined,
     totalEnergyMwh:
-      summaryLifetime > 0 ? round2(summaryLifetime / 1000) : undefined,
+      summaryLifetime > 0
+        ? Number((summaryLifetime / 1000).toFixed(4))
+        : undefined,
   };
 
   return {

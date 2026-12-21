@@ -136,7 +136,7 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
                     
                     if (isFullyPaid && relatedCount > 0) {
                         report.status = 'Pago';
-                        await dataService.save('expense_reports', { ...report, status: 'Pago' });
+                        await dataService.update<ExpenseReport>('expense_reports', report.id, { status: 'Pago' });
                         updatedAny = true;
                     }
                 }
@@ -202,6 +202,7 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
   }, [view, loadReports, loadConfig, loadSuppliers]);
 
   useEffect(() => {
+    let cancelled = false;
     if (view === 'reembolso') {
         if (reportToEdit) {
             setSolicitante(reportToEdit.requester || ''); 
@@ -209,8 +210,17 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
             setPeriodStart(reportToEdit.periodStart || ''); 
             setPeriodEnd(reportToEdit.periodEnd || ''); 
             setItems(reportToEdit.items || []); 
-            setAttachments(reportToEdit.attachments || []);
             setValorPorKm(reportToEdit.kmValueUsed || configKmValue);
+            if (Array.isArray(reportToEdit.attachments)) {
+                setAttachments(reportToEdit.attachments);
+            } else {
+                setAttachments([]);
+                void dataService.getById<ExpenseReport>('expense_reports', reportToEdit.id).then((full) => {
+                    if (!cancelled && full && Array.isArray(full.attachments)) {
+                        setAttachments(full.attachments);
+                    }
+                });
+            }
         } else {
             setSolicitante(currentUser.name); 
             setSetor(''); setPeriodStart(''); setPeriodEnd(''); 
@@ -218,6 +228,7 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
             setAttachments([]); setValorPorKm(configKmValue);
         }
     }
+    return () => { cancelled = true; };
   }, [view, reportToEdit, currentUser, configKmValue]);
 
   const handleAddSupplier = async () => {
@@ -354,7 +365,11 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
     if (!validateItemsDates(reportInAction.items)) return;
     setIsLoading(true);
     try {
-        await dataService.save('expense_reports', { ...reportInAction, status: 'Transferido' });
+        if (Array.isArray(reportInAction.attachments)) {
+            await dataService.save('expense_reports', { ...reportInAction, status: 'Transferido' });
+        } else {
+            await dataService.update<ExpenseReport>('expense_reports', reportInAction.id, { status: 'Transferido' });
+        }
         setModalMessage("Reembolso efetivado com sucesso! Agora disponível para análise.");
         setSuccessModalOpen(true);
         await loadReports();
@@ -387,7 +402,7 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
                     }
                 }
             }
-            await dataService.save('expense_reports', { ...reportInAction, status: 'Env. p/ Pagamento' });
+            await dataService.update<ExpenseReport>('expense_reports', reportInAction.id, { status: 'Env. p/ Pagamento' });
             setModalMessage("Aprovado! Os itens vinculados agora aparecem como 'Liberados p/ Pagar' no Financeiro.");
         } else {
             const financialCategories = await dataService.getAll<FinancialCategory>('financial_categories');
@@ -414,7 +429,7 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
                 invoiceSent: true 
             });
             
-            await dataService.save('expense_reports', { ...reportInAction, status: 'Env. p/ Pagamento' });
+            await dataService.update<ExpenseReport>('expense_reports', reportInAction.id, { status: 'Env. p/ Pagamento' });
             setModalMessage("Reembolso aprovado! Transação de pagamento criada em 'Contas a Pagar'.");
         }
         setSuccessModalOpen(true);
@@ -432,7 +447,7 @@ const RelatoriosPage: React.FC<ExtendedRelatoriosPageProps> = ({ view, reportToE
       if (!reportInAction || !cancelReason.trim()) { alert("Informe o motivo."); return; }
       setIsLoading(true);
       try {
-          await dataService.save('expense_reports', { ...reportInAction, status: 'Cancelado', cancelReason });
+          await dataService.update<ExpenseReport>('expense_reports', reportInAction.id, { status: 'Cancelado', cancelReason });
           
           const { data: relatedTx } = await supabase.from('financial_transactions').select('*').eq('id', `tx-reemb-${reportInAction.id}`).single();
           if (relatedTx) await dataService.save('financial_transactions', { ...relatedTx, status: 'cancelado', cancelReason: `Cancelado via RD: ${cancelReason}` });

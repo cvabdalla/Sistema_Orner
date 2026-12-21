@@ -311,25 +311,22 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
                 const reportId = tx.relatedReportId || (tx.id.startsWith('tx-reemb-') ? tx.id.replace('tx-reemb-', '') : null);
                 
                 if (reportId) {
-                    const allReports = await dataService.getAll<ExpenseReport>('expense_reports');
-                    const report = allReports.find(r => r.id === reportId);
+                    const report = await dataService.getById<ExpenseReport>('expense_reports', reportId);
                     if (report) {
-                        await dataService.save('expense_reports', { 
-                            ...report, 
+                        await dataService.update<ExpenseReport>('expense_reports', report.id, {
                             status: 'Cancelado',
                             cancelReason: `Cancelado via Financeiro: ${cancelReason}`
                         });
                     }
                 } else if (tx.id.startsWith('tx-inst-')) {
-                    // Busca se há algum relatório técnico ativo contendo esta instalação
-                    const allReports = await dataService.getAll<ExpenseReport>('expense_reports');
+                    // Busca se há algum relatório técnico ativo contendo esta instalação (sem baixar anexos pesados)
+                    const allReports = await dataService.getPartial<ExpenseReport>('expense_reports', 'id, status, items');
                     const matchingReport = allReports.find(r => 
                         r.status !== 'Cancelado' && 
                         (r.items || []).some(item => item.id === tx.id)
                     );
                     if (matchingReport) {
-                        await dataService.save('expense_reports', {
-                            ...matchingReport,
+                        await dataService.update<ExpenseReport>('expense_reports', matchingReport.id, {
                             status: 'Cancelado',
                             cancelReason: `Cancelado via Financeiro: ${cancelReason}`
                         });
@@ -348,18 +345,17 @@ const FinanceiroPage: React.FC<FinanceiroPageProps> = ({ view, currentUser }) =>
         const reportId = relatedReportId || (txId.startsWith('tx-reemb-') ? txId.replace('tx-reemb-', '') : null);
         if (!reportId) return;
         try {
-            const allReports = await dataService.getAll<ExpenseReport>('expense_reports');
-            const report = allReports.find(r => r.id === reportId);
+            const report = await dataService.getById<ExpenseReport>('expense_reports', reportId);
             if (!report) return;
             if (report.isInstallmentWash) {
                 const allTxs = await dataService.getAll<FinancialTransaction>('financial_transactions');
                 const relatedTxs = allTxs.filter(t => t.relatedReportId === reportId);
                 const allPaid = relatedTxs.every(t => t.id === txId || t.status === 'pago');
                 if (allPaid) {
-                    await dataService.save('expense_reports', { ...report, status: 'Pago' });
+                    await dataService.update<ExpenseReport>('expense_reports', report.id, { status: 'Pago' });
                 }
             } else {
-                await dataService.save('expense_reports', { ...report, status: 'Pago' });
+                await dataService.update<ExpenseReport>('expense_reports', report.id, { status: 'Pago' });
             }
         } catch (e) {
             console.warn("[SYNC] Falha ao sincronizar status do relatório:", e);

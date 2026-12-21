@@ -515,7 +515,7 @@ const App: React.FC = () => {
       case 'CATALOGO_SOLAR': return <CatalogoSolarPage currentUser={currentUser} setCurrentPage={handleSetCurrentPage} />;
       case 'MONITORAMENTO': return <MonitoramentoPage isAdmin={isAdmin} />;
       case 'MONITORAMENTO_INTEGRACOES': return <IntegracoesMonitoramentoPage isAdmin={isAdmin} onOpenMyPlants={() => handleSetCurrentPage('MONITORAMENTO')} />;
-      case 'MONITORAMENTO_RELATORIO': return <RelatorioEconomiaPage companyLogo={companyLogo} />;
+      case 'MONITORAMENTO_RELATORIO': return <RelatorioEconomiaPage companyLogo={companyLogo} isAdmin={isAdmin} />;
       default: return <DashboardPage setCurrentPage={handleSetCurrentPage} userPermissions={userPermissions} />;
     }
   };

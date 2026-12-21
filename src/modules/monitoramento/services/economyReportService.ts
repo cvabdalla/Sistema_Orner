@@ -2,6 +2,7 @@ import { dataService } from '../../../../services/dataService';
 import { SolarBrand } from '../types/solar';
 
 export type AccountRole = 'geradora' | 'beneficiaria';
+export type ReportVisualStyle = 'modern' | 'classic';
 
 export interface EconomyMonthEntry {
   monthKey: string; // YYYY-MM
@@ -10,6 +11,8 @@ export interface EconomyMonthEntry {
   tariff: number;
   economyOverride?: number | null;
   included?: boolean;
+  injectedKwh?: number;
+  billingPeriod?: string;
   sourceFileName?: string;
 }
 
@@ -22,8 +25,10 @@ export interface ClientUtilityAccount {
   tariff: number;
   consumedKwh: number;
   compensatedKwh: number;
+  injectedKwh?: number;
   billPaidBrl: number;
   creditBalanceKwh: number;
+  billingPeriod?: string;
   sourceFileName?: string;
 }
 
@@ -36,8 +41,12 @@ export interface EconomyReportProfile {
   installedKwp: number;
   defaultTariff: number;
   referenceMonth: string; // YYYY-MM
+  reportStyle?: ReportVisualStyle;
   showAccountsBreakdownInPdf: boolean;
   showEnvironmentalImpact: boolean;
+  distributorCode?: string;
+  tariffSource?: TariffSourceMode;
+  gdRegime?: SolarGdRegime;
   notes?: string;
   months: EconomyMonthEntry[];
   accounts: ClientUtilityAccount[];
@@ -45,12 +54,16 @@ export interface EconomyReportProfile {
   updatedAt: string;
 }
 
+export type TariffSourceMode = 'aneel' | 'bill' | 'manual';
+export type SolarGdRegime = 'gd1' | 'gd2';
+
 export interface ExtractedEconomyBill {
   fileName: string;
   utilityName: string;
   clientName: string;
   consumerUnit: string;
   referenceMonth: string | null; // YYYY-MM
+  billingPeriod?: string;
   accountRole: AccountRole;
   injectedKwh: number;
   consumedKwh: number;
@@ -73,12 +86,35 @@ export interface ComputedMonthRow {
   economyBrl: number;
 }
 
+export interface ComputedUnitBreakdownItem {
+  id: string;
+  label: string;
+  ucNumber: string;
+  role: AccountRole;
+  sharePct: number;
+  tariff: number;
+  consumedKwh: number;
+  compensatedKwh: number;
+  injectedKwh: number;
+  creditBalanceKwh: number;
+  billPaidBrl: number;
+  economyBrl: number;
+  simultaneousEconomyBrl: number;
+  totalEconomyBrl: number;
+  savingsPct: number;
+}
+
 export interface ComputedReportMetrics {
   referenceMonthLabel: string; // e.g. "Agosto 2025"
   referenceYear: number;
   referenceMonthNum: number;
   includedMonthsCount: number;
+  hasBillData: boolean;
+  billingPeriodLabel: string | null;
   currentMonth: ComputedMonthRow;
+  previousMonth: ComputedMonthRow | null;
+  economyDeltaPct: number | null;
+  generationDeltaPct: number | null;
   yearlyBars: Array<{
     monthNum: number;
     label: string; // jan..dez
@@ -89,10 +125,36 @@ export interface ComputedReportMetrics {
   yearTotalEconomyBrl: number;
   yearTotalGenerationMwh: number;
   yearTotalGenerationKwh: number;
+  yearAveragePerformancePct: number;
   historyRows: ComputedMonthRow[];
   historyTotalGenerationKwh: number;
   historyAveragePerformancePct: number;
   historyTotalEconomyBrl: number;
+  cumulativeEconomySeries: Array<{
+    monthNum: number;
+    label: string;
+    monthEconomyBrl: number;
+    cumulativeBrl: number;
+  }>;
+  sparklineSeries: Array<{
+    monthKey: string;
+    label: string;
+    generationKwh: number;
+    estimatedKwh: number;
+    injectedKwh: number;
+    consumedKwh: number;
+    performancePct: number;
+  }>;
+  energyFlow: {
+    generationKwh: number;
+    injectedKwh: number;
+    instantConsumptionKwh: number;
+    generatorRegisteredConsumedKwh: number;
+    generatorTotalConsumedKwh: number;
+    totalConsumedAllUcsKwh: number;
+    simultaneousEconomyBrl: number;
+  };
+  unitBreakdown: ComputedUnitBreakdownItem[];
   environmental: {
     treesPlanted: number;
     co2TonsAvoided: number;
@@ -102,9 +164,11 @@ export interface ComputedReportMetrics {
     count: number;
     totalConsumedKwh: number;
     totalCompensatedKwh: number;
+    totalInjectedKwh: number;
     totalBillPaidBrl: number;
     totalCreditBalanceKwh: number;
     totalEconomyBrl: number;
+    totalSimultaneousEconomyBrl: number;
   };
 }
 
@@ -265,7 +329,9 @@ export function advanceProfileToNextMonth(
       ...acc,
       consumedKwh: 0,
       compensatedKwh: 0,
+      injectedKwh: 0,
       billPaidBrl: 0,
+      billingPeriod: undefined,
       sourceFileName: undefined,
     }));
 
@@ -332,6 +398,7 @@ export function createNewProfile(
     installedKwp,
     defaultTariff,
     referenceMonth,
+    reportStyle: overrides.reportStyle ?? 'modern',
     showAccountsBreakdownInPdf: overrides.showAccountsBreakdownInPdf ?? true,
     showEnvironmentalImpact: overrides.showEnvironmentalImpact ?? true,
     notes: overrides.notes ?? '',
@@ -345,6 +412,28 @@ export function createNewProfile(
       (accounts.length > 0 ? { [referenceMonth]: accounts } : {}),
     updatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Distributes injected energy credits across UCs using each unit's configured `sharePct`.
+ * Useful when the client only provides the generator bill and wants to allocate credits to beneficiary UCs.
+ */
+export function distributeCreditsBySharePct(
+  accounts: ClientUtilityAccount[],
+  totalCreditsPoolKwh: number,
+): ClientUtilityAccount[] {
+  if (accounts.length === 0 || totalCreditsPoolKwh <= 0) return accounts;
+  const sumPct = accounts.reduce((s, a) => s + Math.max(0, Number(a.sharePct) || 0), 0);
+  if (sumPct <= 0) return accounts;
+  return accounts.map((acc) => {
+    const pct = Math.max(0, Number(acc.sharePct) || 0);
+    if (pct <= 0) return acc;
+    const allocated = Number(((totalCreditsPoolKwh * pct) / sumPct).toFixed(1));
+    return {
+      ...acc,
+      compensatedKwh: allocated,
+    };
+  });
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -464,12 +553,17 @@ export function applyExtractedBillToProfile(
               bill.compensatedKwh > 0
                 ? bill.compensatedKwh
                 : prevUc.compensatedKwh,
+            injectedKwh:
+              bill.injectedKwh > 0
+                ? bill.injectedKwh
+                : prevUc.injectedKwh ?? 0,
             billPaidBrl:
               bill.billPaidBrl > 0 ? bill.billPaidBrl : prevUc.billPaidBrl,
             creditBalanceKwh:
               bill.creditBalanceKwh > 0
                 ? bill.creditBalanceKwh
                 : prevUc.creditBalanceKwh,
+            billingPeriod: bill.billingPeriod || prevUc.billingPeriod,
             sourceFileName: bill.fileName,
           }
         : acc,
@@ -489,8 +583,10 @@ export function applyExtractedBillToProfile(
       tariff: resolvedTariff,
       consumedKwh: bill.consumedKwh,
       compensatedKwh: bill.compensatedKwh,
+      injectedKwh: bill.injectedKwh,
       billPaidBrl: bill.billPaidBrl,
       creditBalanceKwh: bill.creditBalanceKwh,
+      billingPeriod: bill.billingPeriod,
       sourceFileName: bill.fileName,
     };
     nextMonthAccounts = [...existingMonthAccounts, newUc];
@@ -501,20 +597,27 @@ export function applyExtractedBillToProfile(
     (sum, u) => sum + (Number(u.compensatedKwh) || 0),
     0,
   );
+  const totalInjectedInMonth = nextMonthAccounts.reduce(
+    (sum, u) => sum + (Number(u.injectedKwh) || 0),
+    0,
+  );
   const existingMonthIdx = profile.months.findIndex(
     (m) => m.monthKey === targetMonthKey,
   );
 
   const computeNextGeneration = (prevGen: number): number => {
     if (bill.accountRole === 'geradora' && bill.injectedKwh > 0) {
-      return bill.injectedKwh;
+      // Preserve portal inverter generation if it is >= injectedKwh (so simultaneous consumption = gen - injected)
+      return prevGen >= bill.injectedKwh ? prevGen : bill.injectedKwh;
     }
     if (prevGen > 0 && bill.injectedKwh === 0) {
       // Keep existing geradora/inverter generation if this PDF is only a beneficiary bill
       return prevGen;
     }
-    if (bill.injectedKwh > 0) return bill.injectedKwh;
-    if (totalCompensatedInMonth > 0) return Number(totalCompensatedInMonth.toFixed(2));
+    if (bill.injectedKwh > 0) return Math.max(prevGen, bill.injectedKwh);
+    if (totalCompensatedInMonth > 0) {
+      return prevGen > 0 ? prevGen : Number(totalCompensatedInMonth.toFixed(2));
+    }
     return prevGen;
   };
 
@@ -525,6 +628,13 @@ export function applyExtractedBillToProfile(
         ? {
             ...m,
             generationKwh: computeNextGeneration(m.generationKwh),
+            injectedKwh:
+              totalInjectedInMonth > 0
+                ? totalInjectedInMonth
+                : bill.injectedKwh > 0
+                ? bill.injectedKwh
+                : m.injectedKwh,
+            billingPeriod: bill.billingPeriod || m.billingPeriod,
             tariff:
               bill.effectiveTariffBrlPerKwh > 0
                 ? bill.effectiveTariffBrlPerKwh
@@ -543,6 +653,9 @@ export function applyExtractedBillToProfile(
         profile.installedKwp,
         targetMonthNum,
       ),
+      injectedKwh:
+        totalInjectedInMonth > 0 ? totalInjectedInMonth : bill.injectedKwh,
+      billingPeriod: bill.billingPeriod,
       tariff: resolvedTariff,
       economyOverride: null,
       included: true,
@@ -572,15 +685,19 @@ export function applyExtractedBillToProfile(
     [targetMonthKey]: nextMonthAccounts,
   };
 
+  const hasBillTariff = bill.effectiveTariffBrlPerKwh > 0;
+  const shouldAdoptBillTariff =
+    hasBillTariff && profile.tariffSource !== 'manual';
+
   const nextProfile: EconomyReportProfile = {
     ...profile,
     clientName: profile.clientName.trim()
       ? profile.clientName
       : bill.clientName || profile.clientName,
-    defaultTariff:
-      bill.effectiveTariffBrlPerKwh > 0 && profile.defaultTariff === 0.86
-        ? bill.effectiveTariffBrlPerKwh
-        : profile.defaultTariff,
+    defaultTariff: shouldAdoptBillTariff
+      ? bill.effectiveTariffBrlPerKwh
+      : profile.defaultTariff,
+    tariffSource: shouldAdoptBillTariff ? 'bill' : profile.tariffSource,
     referenceMonth: nextReferenceMonth,
     showAccountsBreakdownInPdf: true,
     months: nextMonths,
@@ -797,59 +914,281 @@ export function computeReportMetrics(
         rowsWithEstimate.length
       : 0;
 
-  // Environmental impact calibrated to MCTI Brazil grid emission factor & GDash ratios
+  // Environmental impact calibrated to MCTI Brazil SIN emission factor (0.0458 tCO2e/MWh, 0.7623 trees/MWh)
   const impactMwh =
     yearTotalGenerationMwh > 0
       ? yearTotalGenerationMwh
       : historyTotalGenerationKwh / 1000;
 
   const environmental = {
-    treesPlanted: impactMwh * 1.3025,
-    co2TonsAvoided: impactMwh * 0.0787,
+    treesPlanted: impactMwh * 0.7623,
+    co2TonsAvoided: impactMwh * 0.0458,
     carKmEquivalent: impactMwh * 318.73,
   };
 
-  // Multi-UC shared accounts summary for active referenceMonth
+  // Multi-UC shared accounts summary & energy flow for active referenceMonth
   const accounts = getAccountsForMonth(profile, refKey);
-  const accountsSummary = accounts.reduce(
-    (acc, item) => {
+  const refRawEntry = sortedAllMonths.find((m) => m.monthKey === refKey);
+
+  const hasBillData = Boolean(
+    profile.showAccountsBreakdownInPdf &&
+      accounts.length > 0 &&
+      accounts.some(
+        (a) =>
+          (Number(a.consumedKwh) || 0) > 0 ||
+          (Number(a.compensatedKwh) || 0) > 0 ||
+          (Number(a.injectedKwh) || 0) > 0 ||
+          (Number(a.billPaidBrl) || 0) > 0 ||
+          (Number(a.creditBalanceKwh) || 0) > 0,
+      ),
+  );
+
+  const generatorAccounts = accounts.filter((a) => a.role === 'geradora');
+  const primaryGenerator = generatorAccounts[0] ?? accounts[0] ?? null;
+
+  const summedAccountInjected = accounts.reduce(
+    (s, a) => s + Math.max(0, Number(a.injectedKwh) || 0),
+    0,
+  );
+  const summedCompensated = accounts.reduce(
+    (s, a) => s + Math.max(0, Number(a.compensatedKwh) || 0),
+    0,
+  );
+
+  const flowInjectedKwh =
+    summedAccountInjected > 0
+      ? summedAccountInjected
+      : Math.max(0, Number(refRawEntry?.injectedKwh) || 0) > 0
+      ? Math.max(0, Number(refRawEntry?.injectedKwh) || 0)
+      : hasBillData
+      ? summedCompensated
+      : 0;
+
+  const flowGenerationKwh =
+    currentMonth.generationKwh > 0 ? currentMonth.generationKwh : flowInjectedKwh;
+
+  const instantConsumptionKwh =
+    hasBillData && flowInjectedKwh > 0 && flowGenerationKwh > flowInjectedKwh
+      ? Number((flowGenerationKwh - flowInjectedKwh).toFixed(1))
+      : 0;
+
+  const generatorTariff =
+    (primaryGenerator && primaryGenerator.tariff > 0
+      ? primaryGenerator.tariff
+      : currentMonth.tariff) || profile.defaultTariff || 0;
+
+  const simultaneousEconomyBrl = instantConsumptionKwh * generatorTariff;
+
+  const generatorRegisteredConsumedKwh =
+    generatorAccounts.length > 0
+      ? generatorAccounts.reduce(
+          (s, a) => s + Math.max(0, Number(a.consumedKwh) || 0),
+          0,
+        )
+      : primaryGenerator
+      ? Math.max(0, Number(primaryGenerator.consumedKwh) || 0)
+      : 0;
+
+  const generatorTotalConsumedKwh =
+    generatorRegisteredConsumedKwh + instantConsumptionKwh;
+
+  const unitBreakdown: ComputedUnitBreakdownItem[] = accounts
+    .map((item) => {
       const consumed = Math.max(0, Number(item.consumedKwh) || 0);
       const compensated = Math.max(0, Number(item.compensatedKwh) || 0);
+      const injected = Math.max(0, Number(item.injectedKwh) || 0);
       const paid = Math.max(0, Number(item.billPaidBrl) || 0);
       const credits = Math.max(0, Number(item.creditBalanceKwh) || 0);
       const tariff = Math.max(0, Number(item.tariff) || profile.defaultTariff || 0);
+      const economyBrl = compensated * tariff;
+      const isPrimaryGen = primaryGenerator && item.id === primaryGenerator.id;
+      const unitSimultaneousBrl = isPrimaryGen ? simultaneousEconomyBrl : 0;
+      const totalEconomyBrl = economyBrl + unitSimultaneousBrl;
+      const denom = totalEconomyBrl + paid;
+      const savingsPct = denom > 0 ? Math.round((totalEconomyBrl / denom) * 100) : 0;
+
+      return {
+        id: item.id,
+        label: item.ucNumber?.trim() || item.name?.trim() || 'Unidade Consumidora',
+        ucNumber: item.ucNumber?.trim() || '',
+        role: item.role,
+        sharePct: Math.max(0, Number(item.sharePct) || 0),
+        tariff,
+        consumedKwh: consumed,
+        compensatedKwh: compensated,
+        injectedKwh: injected,
+        creditBalanceKwh: credits,
+        billPaidBrl: paid,
+        economyBrl,
+        simultaneousEconomyBrl: unitSimultaneousBrl,
+        totalEconomyBrl,
+        savingsPct,
+      };
+    })
+    .sort((a, b) => b.totalEconomyBrl - a.totalEconomyBrl);
+
+  const accountsSummary = unitBreakdown.reduce(
+    (acc, item) => {
       acc.count += 1;
-      acc.totalConsumedKwh += consumed;
-      acc.totalCompensatedKwh += compensated;
-      acc.totalBillPaidBrl += paid;
-      acc.totalCreditBalanceKwh += credits;
-      acc.totalEconomyBrl += compensated * tariff;
+      acc.totalConsumedKwh += item.consumedKwh;
+      acc.totalCompensatedKwh += item.compensatedKwh;
+      acc.totalInjectedKwh += item.injectedKwh;
+      acc.totalBillPaidBrl += item.billPaidBrl;
+      acc.totalCreditBalanceKwh += item.creditBalanceKwh;
+      acc.totalEconomyBrl += item.economyBrl;
+      acc.totalSimultaneousEconomyBrl += item.simultaneousEconomyBrl;
       return acc;
     },
     {
       count: 0,
       totalConsumedKwh: 0,
       totalCompensatedKwh: 0,
+      totalInjectedKwh: 0,
       totalBillPaidBrl: 0,
       totalCreditBalanceKwh: 0,
       totalEconomyBrl: 0,
+      totalSimultaneousEconomyBrl: 0,
     },
   );
+
+  // Previous month delta comparisons
+  const prevMonthKey = shiftMonthKey(refKey, -1);
+  const previousMonth =
+    includedMap.get(prevMonthKey) ??
+    allMap.get(prevMonthKey) ??
+    (historyRows.length >= 2 ? historyRows[historyRows.length - 2] : null);
+
+  const effectiveCurrentEconomyBrl =
+    hasBillData &&
+    (accountsSummary.totalEconomyBrl + accountsSummary.totalSimultaneousEconomyBrl) > 0 &&
+    !(
+      typeof refRawEntry?.economyOverride === 'number' &&
+      !Number.isNaN(refRawEntry.economyOverride)
+    )
+      ? accountsSummary.totalEconomyBrl + accountsSummary.totalSimultaneousEconomyBrl
+      : currentMonth.economyBrl;
+
+  const enrichedCurrentMonth: ComputedMonthRow = {
+    ...currentMonth,
+    economyBrl: effectiveCurrentEconomyBrl,
+  };
+
+  const economyDeltaPct =
+    previousMonth && previousMonth.economyBrl > 0 && effectiveCurrentEconomyBrl > 0
+      ? Number(
+          (
+            ((effectiveCurrentEconomyBrl - previousMonth.economyBrl) /
+              previousMonth.economyBrl) *
+            100
+          ).toFixed(1),
+        )
+      : null;
+
+  const generationDeltaPct =
+    previousMonth && previousMonth.generationKwh > 0 && currentMonth.generationKwh > 0
+      ? Number(
+          (
+            ((currentMonth.generationKwh - previousMonth.generationKwh) /
+              previousMonth.generationKwh) *
+            100
+          ).toFixed(1),
+        )
+      : null;
+
+  // Year average performance across filled months of referenceYear
+  const yearPerfRows = yearEntries.filter(
+    (r) => r.generationKwh > 0 && r.estimatedKwh > 0,
+  );
+  const yearAveragePerformancePct =
+    yearPerfRows.length > 0
+      ? yearPerfRows.reduce((s, r) => s + r.performancePct, 0) / yearPerfRows.length
+      : historyAveragePerformancePct;
+
+  // Cumulative economy area series for referenceYear (jan..referenceMonthNum)
+  const cumulativeEconomySeries: ComputedReportMetrics['cumulativeEconomySeries'] = [];
+  let runningEcon = 0;
+  for (let m = 1; m <= referenceMonthNum; m += 1) {
+    const k = `${referenceYear}-${String(m).padStart(2, '0')}`;
+    const row = includedMap.get(k);
+    const monthEcon =
+      k === refKey ? effectiveCurrentEconomyBrl : row ? row.economyBrl : 0;
+    runningEcon += monthEcon;
+    cumulativeEconomySeries.push({
+      monthNum: m,
+      label: MONTH_NAMES_SHORT[m - 1],
+      monthEconomyBrl: monthEcon,
+      cumulativeBrl: Number(runningEcon.toFixed(2)),
+    });
+  }
+
+  // Sparkline series across recent months (up to 6 months ending at refKey)
+  const sparkSource = (historyRows.length > 0 ? historyRows : [enrichedCurrentMonth]).slice(
+    -6,
+  );
+  const sparklineSeries = sparkSource.map((row) => {
+    const mAccounts = getAccountsForMonth(profile, row.monthKey);
+    const rawM = sortedAllMonths.find((x) => x.monthKey === row.monthKey);
+    const inj =
+      mAccounts.reduce((s, a) => s + Math.max(0, Number(a.injectedKwh) || 0), 0) ||
+      Math.max(0, Number(rawM?.injectedKwh) || 0) ||
+      mAccounts.reduce((s, a) => s + Math.max(0, Number(a.compensatedKwh) || 0), 0);
+    const cons = mAccounts.reduce(
+      (s, a) => s + Math.max(0, Number(a.consumedKwh) || 0),
+      0,
+    );
+    return {
+      monthKey: row.monthKey,
+      label: row.monthShortName,
+      generationKwh: row.generationKwh,
+      estimatedKwh: row.estimatedKwh,
+      injectedKwh: inj,
+      consumedKwh: cons,
+      performancePct: row.performancePct,
+    };
+  });
+
+  const billingPeriodLabel =
+    refRawEntry?.billingPeriod?.trim() ||
+    primaryGenerator?.billingPeriod?.trim() ||
+    accounts.find((a) => a.billingPeriod?.trim())?.billingPeriod?.trim() ||
+    null;
+
+  // Ensure yearTotalEconomyBrl includes effective current month bill economy when higher
+  const adjustedYearTotalEconomyBrl =
+    yearTotalEconomyBrl - currentMonth.economyBrl + effectiveCurrentEconomyBrl;
 
   return {
     referenceMonthLabel: formatMonthKeyFull(refKey),
     referenceYear,
     referenceMonthNum,
     includedMonthsCount: includedMonths.length,
-    currentMonth,
+    hasBillData,
+    billingPeriodLabel,
+    currentMonth: enrichedCurrentMonth,
+    previousMonth,
+    economyDeltaPct,
+    generationDeltaPct,
     yearlyBars,
-    yearTotalEconomyBrl,
+    yearTotalEconomyBrl: Math.max(0, adjustedYearTotalEconomyBrl),
     yearTotalGenerationMwh,
     yearTotalGenerationKwh,
+    yearAveragePerformancePct,
     historyRows,
     historyTotalGenerationKwh,
     historyAveragePerformancePct,
     historyTotalEconomyBrl,
+    cumulativeEconomySeries,
+    sparklineSeries,
+    energyFlow: {
+      generationKwh: flowGenerationKwh,
+      injectedKwh: flowInjectedKwh,
+      instantConsumptionKwh,
+      generatorRegisteredConsumedKwh,
+      generatorTotalConsumedKwh,
+      totalConsumedAllUcsKwh: accountsSummary.totalConsumedKwh,
+      simultaneousEconomyBrl,
+    },
+    unitBreakdown,
     environmental,
     accountsSummary,
   };

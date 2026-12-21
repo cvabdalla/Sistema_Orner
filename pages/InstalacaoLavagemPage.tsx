@@ -800,7 +800,7 @@ const InstalacaoLavagemPage: React.FC<InstalacaoLavagemPageProps> = ({ currentUs
             const [txsRes, catsRes, reportsRes, configsRes, instsRes, orcsRes, profsRes] = await Promise.allSettled([
                 dataService.getAll<FinancialTransaction>('financial_transactions', currentUserId, true),
                 dataService.getAll<FinancialCategory>('financial_categories'),
-                dataService.getAll<ExpenseReport>('expense_reports', undefined, true),
+                dataService.getPartial<ExpenseReport>('expense_reports', 'id, status, items', undefined, true),
                 dataService.getAll<any>('system_configs', undefined, true),
                 dataService.getAll<Instalador>('instaladores'),
                 dataService.getPartial<SavedOrcamento>('orcamentos', 'id, status, formState, variants, venda_etapas', undefined, true),
@@ -1098,7 +1098,12 @@ const InstalacaoLavagemPage: React.FC<InstalacaoLavagemPageProps> = ({ currentUs
             if (activeReport && activeReport.items) {
                 const draftIds = activeReport.items.map(i => i.id);
                 setSelectedTxIds(draftIds);
-                setAttachments(activeReport.attachments || []);
+                if (Array.isArray(activeReport.attachments)) {
+                    setAttachments(activeReport.attachments);
+                } else {
+                    const fullReport = await dataService.getById<ExpenseReport>('expense_reports', activeReport.id);
+                    setAttachments(fullReport?.attachments || []);
+                }
             }
 
         } catch (e) {

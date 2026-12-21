@@ -2967,7 +2967,7 @@ async function enrichApSystemsWebPlantsTelemetry(
               Math.max(0, safeNumber(list[h], 0))
             );
             const sumToday = hourly.reduce((acc, v) => acc + v, 0);
-            todayEnergyKwh = Number(sumToday.toFixed(1));
+            todayEnergyKwh = Number(sumToday.toFixed(3));
 
             if (plant.status === 'offline') {
               currentPowerKw = 0;
@@ -2986,7 +2986,7 @@ async function enrichApSystemsWebPlantsTelemetry(
               } else if (currVal > 0) {
                 estKw = currVal / Math.max(0.25, brNow.minute / 60);
               }
-              currentPowerKw = Number(Math.min(capKw, estKw).toFixed(2));
+              currentPowerKw = Number(Math.min(capKw, estKw).toFixed(3));
             }
           }
         } catch {
@@ -3015,9 +3015,9 @@ async function enrichApSystemsWebPlantsTelemetry(
             energies.reduce((acc, v) => acc + v, 0)
           );
           if (totalMonth > 0) {
-            monthEnergyKwh = Math.round(totalMonth);
+            monthEnergyKwh = Number(totalMonth.toFixed(3));
           } else if (todayEnergyKwh > 0) {
-            monthEnergyKwh = Math.round(todayEnergyKwh);
+            monthEnergyKwh = Number(todayEnergyKwh.toFixed(3));
           }
         } catch {
           // Ignore malformed monthly JSON

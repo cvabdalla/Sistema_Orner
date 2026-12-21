@@ -74,7 +74,7 @@ const DashboardPage: React.FC<DashboardPageProps> = ({ setCurrentPage, userPermi
               dataService.getAll<SavedOrcamento>('orcamentos'),
               dataService.getAll<StockItem>('stock_items'),
               dataService.getAll<PurchaseRequest>('purchase_requests'),
-              dataService.getAll<ExpenseReport>('expense_reports'),
+              dataService.getPartial<ExpenseReport>('expense_reports', 'id, status'),
               dataService.getAll<FinancialCategory>('financial_categories'),
               dataService.getAll<BankAccount>('bank_accounts'),
               dataService.getAll<LavagemRecord>('lavagem_records'),

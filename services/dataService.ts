@@ -465,13 +465,18 @@ class SupabaseDataService implements IDataService {
                 'historical_revenue'
             ];
 
+            // Evita baixar anexos base64 pesados em listagens em massa de expense_reports (causa statement timeout no Supabase)
+            const EXPENSE_REPORT_LIGHT_FIELDS =
+                'id, owner_id, requester, sector, period, periodStart, periodEnd, items, kmValueUsed, status, createdAt, totalValue, cancelReason, isInstallmentWash';
+
+            let selectFields = collection === 'expense_reports' ? EXPENSE_REPORT_LIGHT_FIELDS : '*';
             let allRows: any[] = [];
-            const pageSize = 1000;
+            let pageSize = collection === 'expense_reports' ? 200 : 1000;
             let from = 0;
             let hasMore = true;
 
             while (hasMore) {
-                let query = supabase.from(collection).select('*');
+                let query = supabase.from(collection).select(selectFields);
                 
                 // Se for admin, não filtra. Se não for admin e tiver userId em coleção privada, filtra.
                 if (!isAdmin && userId && privateCollections.includes(collection)) {
@@ -491,6 +496,27 @@ class SupabaseDataService implements IDataService {
                 const { data, error } = await query;
                 
                 if (error) {
+                    const isTimeout =
+                        error.code === '57014' ||
+                        error.message?.toLowerCase().includes('statement timeout') ||
+                        error.message?.toLowerCase().includes('canceling statement');
+                    const isMissingColumn =
+                        error.code === '42703' ||
+                        (selectFields !== '*' && error.message?.toLowerCase().includes('column'));
+
+                    // Se alguma coluna opcional não existir no esquema antigo, volta para '*' em lotes pequenos
+                    if (isMissingColumn && selectFields !== '*') {
+                        selectFields = '*';
+                        pageSize = Math.min(pageSize, 25);
+                        continue;
+                    }
+
+                    // Se ocorrer statement timeout, reduz o tamanho da página progressivamente e tenta novamente
+                    if (isTimeout && pageSize > 5) {
+                        pageSize = pageSize >= 200 ? 50 : pageSize >= 50 ? 15 : 5;
+                        continue;
+                    }
+
                     if (from === 0) {
                         const isNetworkError = error.message?.includes('fetch') || error.message?.includes('Failed to fetch') || error.message?.includes('network');
                         const isMissingTable = error.message?.includes('Could not find the table') || error.message?.includes('does not exist') || error.message?.includes('schema cache') || error.code === '42P01';
@@ -499,6 +525,8 @@ class SupabaseDataService implements IDataService {
                             console.warn(`[OFFLINE WARNING] Conexão indisponível ao carregar ${collection}. Usando cache local.`);
                         } else if (isMissingTable) {
                             console.warn(`[DB INFO] Tabela '${collection}' ainda não criada no Supabase ou cache de esquema pendente. Execute o script 'supabase_update.sql' para criá-la. Detalhes:`, error.message);
+                        } else if (isTimeout) {
+                            console.warn(`[DB TIMEOUT] Tempo limite excedido ao carregar ${collection}. Usando cache local.`);
                         } else {
                             console.error(`[DB ERROR] Erro ao carregar ${collection}:`, error.message, error.details);
                         }

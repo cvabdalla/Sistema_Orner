@@ -16,6 +16,7 @@ import {
   fetchPlantHistory,
 } from './plantDetails.ts';
 import { extractUtilityBillFromFile } from './billExtractor.ts';
+import { fetchAneelTariffsSnapshot } from './aneelTariffs.ts';
 import {
   ALLOWED_BRANDS,
   ISO_DATE_REGEX,
@@ -379,6 +380,26 @@ export function registerMonitoringRoutes(app: Express): void {
         res.status(500).json({
           ok: false,
           error: 'Erro interno ao processar a conta de energia.',
+        });
+      }
+    },
+  );
+
+  // 7. Synchronize official ANEEL B1 residential tariffs (Dados Abertos ANEEL)
+  app.get(
+    '/api/monitoramento/aneel-tariffs',
+    connectorRateLimit,
+    async (req: Request, res: Response) => {
+      try {
+        const force = req.query.force === '1' || req.query.force === 'true';
+        const snapshot = await fetchAneelTariffsSnapshot({ force });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: true, snapshot });
+      } catch (err) {
+        console.error('[monitoramento/aneel-tariffs]', err);
+        res.status(500).json({
+          ok: false,
+          error: 'Erro interno ao sincronizar tarifas oficiais da ANEEL.',
         });
       }
     },

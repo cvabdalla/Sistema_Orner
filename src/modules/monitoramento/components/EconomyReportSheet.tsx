@@ -9,6 +9,8 @@ interface EconomyReportSheetProps {
   profile: EconomyReportProfile;
   metrics: ComputedReportMetrics;
   companyLogo?: string | null;
+  reportSubtitle?: string;
+  reportFooterLabel?: string;
 }
 
 const fmtCurrency = (val: number) =>
@@ -32,6 +34,8 @@ export const EconomyReportSheet: React.FC<EconomyReportSheetProps> = ({
   profile,
   metrics,
   companyLogo,
+  reportSubtitle,
+  reportFooterLabel,
 }) => {
   const {
     referenceMonthLabel,
@@ -121,6 +125,11 @@ export const EconomyReportSheet: React.FC<EconomyReportSheetProps> = ({
             <p className="text-base font-bold text-slate-600 mt-0.5 truncate">
               {profile.clientName || 'Cliente Orner Energia Solar'}
             </p>
+            {reportSubtitle && (
+              <p className="text-[11px] font-semibold text-orange-600 mt-0.5">
+                {reportSubtitle}
+              </p>
+            )}
           </div>
 
           <div className="shrink-0 flex items-center gap-2.5">
@@ -709,7 +718,7 @@ export const EconomyReportSheet: React.FC<EconomyReportSheetProps> = ({
       <div className="bg-slate-900 text-white px-7 py-2 flex items-center justify-between text-[10px] font-bold tracking-wide">
         <span className="text-amber-400">ORNER ENERGIA SOLAR</span>
         <span className="text-slate-400">
-          Relatório Mensal de Geração e Economia
+          {reportFooterLabel || 'Relatório Mensal de Geração e Economia'}
         </span>
       </div>
     </div>

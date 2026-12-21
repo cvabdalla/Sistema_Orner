@@ -12,6 +12,7 @@ export interface ExtractedEconomyBill {
   clientName: string;
   consumerUnit: string;
   referenceMonth: string | null; // YYYY-MM
+  billingPeriod?: string; // e.g. "14/04/2026 até 13/05/2026"
   accountRole: 'geradora' | 'beneficiaria';
   injectedKwh: number;
   consumedKwh: number;
@@ -225,7 +226,8 @@ Regras importantes:
 11. "billPaidBrl": valor total a pagar da fatura em Reais (R$).
 12. "effectiveTariffBrlPerKwh": tarifa efetiva final de energia com tributos (R$/kWh). Se TE e TUSD aparecerem em linhas separadas com preços unitários com impostos, SOME o preço unitário da TE + TUSD para obter a tarifa cheia em R$/kWh (normalmente entre 0.55 e 1.45 R$/kWh).
 13. "sharePct": percentual de rateio / excedente alocado a esta UC, se informado na fatura (0 a 100); caso não conste, retorne 0.
-14. Use 0 para valores numéricos ausentes e "" para textos ausentes.`;
+14. "billingPeriod": período de leitura da fatura no formato "DD/MM/AAAA até DD/MM/AAAA" (ex.: "14/04/2026 até 13/05/2026") obtido a partir de "Leitura Anterior" e "Leitura Atual"; caso não conste, retorne "".
+15. Use 0 para valores numéricos ausentes e "" para textos ausentes.`;
 
   const schema = {
     type: 'object',
@@ -235,6 +237,7 @@ Regras importantes:
       clientName: { type: 'string' },
       consumerUnit: { type: 'string' },
       referenceMonth: { type: 'string' },
+      billingPeriod: { type: 'string' },
       accountRole: { type: 'string' },
       injectedKwh: { type: 'number' },
       consumedKwh: { type: 'number' },
@@ -378,6 +381,9 @@ Regras importantes:
       .trim()
       .slice(0, 40);
     const referenceMonth = normalizeMonthKey(parsed.referenceMonth);
+    const billingPeriod = String(parsed.billingPeriod ?? '')
+      .trim()
+      .slice(0, 60);
 
     const summaryParts: string[] = [];
     if (utilityName) summaryParts.push(utilityName);
@@ -403,6 +409,7 @@ Regras importantes:
         clientName,
         consumerUnit,
         referenceMonth,
+        ...(billingPeriod ? { billingPeriod } : {}),
         accountRole,
         injectedKwh,
         consumedKwh,
