@@ -42,6 +42,39 @@ export function getAvailabilityKwh(phase: ConnectionPhase): number {
   }
 }
 
+/**
+ * Escadinha oficial de transição do Fio B (Lei 14.300/2022 — GD II):
+ * 2023: 15% | 2024: 30% | 2025: 45% | 2026: 60% | 2027: 75% | 2028: 90% | 2029+: 100%
+ */
+export function getLei14300FioBTransitionRatio(calendarYear: number): number {
+  if (calendarYear <= 2023) return 0.15;
+  if (calendarYear === 2024) return 0.3;
+  if (calendarYear === 2025) return 0.45;
+  if (calendarYear === 2026) return 0.6;
+  if (calendarYear === 2027) return 0.75;
+  if (calendarYear === 2028) return 0.9;
+  return 1.0;
+}
+
+function resolveQuoteStartCalendarYear(createdAt?: string): number {
+  const parsed = createdAt ? new Date(createdAt) : null;
+  if (parsed && !Number.isNaN(parsed.getTime())) {
+    const year = parsed.getFullYear();
+    if (year >= 2023 && year <= 2100) return year;
+  }
+  try {
+    const yearStr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Sao_Paulo',
+      year: 'numeric',
+    }).format(new Date());
+    const brYear = Number(yearStr);
+    if (Number.isFinite(brYear) && brYear >= 2023) return brYear;
+  } catch {
+    // Fallback below
+  }
+  return new Date().getFullYear();
+}
+
 export function getPhaseLabel(
   phase: ConnectionPhase,
   gridVoltage?: GridVoltageOptionId,
@@ -468,11 +501,16 @@ export function calculateSolarQuote(
   const batteryCost =
     isHybrid && selectedBattery ? batteryQty * selectedBattery.unit_cost : 0;
 
-  // 6. Simulação Mensal (12 meses + Lei 14.300)
+  // 6. Simulação Mensal (12 meses + escadinha oficial Lei 14.300)
   // Em sistemas híbridos com bateria, parte da energia gerada de dia é armazenada para consumo noturno,
   // elevando o autoconsumo (simultaneidade) e reduzindo a cobrança de Fio B na rede.
-  const fioBShare =
-    (formState.financial.fioBPct / 100) * (formState.financial.applyLei14300 ? 0.6 : 0);
+  const referenceStartYear = resolveQuoteStartCalendarYear(formState.createdAt);
+  const baseFioBFraction = Math.max(0, formState.financial.fioBPct) / 100;
+  const firstYearTransitionRatio = formState.financial.applyLei14300
+    ? getLei14300FioBTransitionRatio(referenceStartYear)
+    : 0;
+  const firstYearFioBTransitionPct = Math.round(firstYearTransitionRatio * 100);
+
   const baseSimultaneityPct = Math.min(90, Math.max(5, formState.financial.simultaneityPct));
   const avgDailyConsumptionKwh = Math.max(1, effectiveAvgConsumptionKwh / 30);
   const batterySimultaneityBoostPct = isHybrid
@@ -485,87 +523,105 @@ export function calculateSolarQuote(
   const simultaneity = effectiveSimultaneityPct / 100;
   const cip = Math.max(0, formState.financial.cipMonthly);
 
-  // Simulação com banco de créditos anual ANEEL (regime permanente em 2 passos cíclicos):
-  // excedentes de meses com sobra compensam déficits de meses de maior consumo dentro do ciclo anual.
-  const rawMonthly = MONTH_LABELS.map((month, idx) => {
+  const baseMonthlyProfiles = MONTH_LABELS.map((month, idx) => {
     const days = DAYS_IN_MONTH[idx];
     const hsp = monthlyHsp[idx];
     const generationKwh = installedPowerKwp * hsp * days * effectivePr;
     const consumptionKwh = monthlyConsumptions[idx];
-    const instantConsumedKwh = Math.min(consumptionKwh, generationKwh * simultaneity);
-    const gridConsumedKwh = Math.max(0, consumptionKwh - instantConsumedKwh);
-    const injectedKwh = Math.max(0, generationKwh - instantConsumedKwh);
-    return {
-      month,
-      days,
-      hsp,
-      generationKwh,
-      consumptionKwh,
-      gridConsumedKwh,
-      injectedKwh,
-    };
+    return { month, days, hsp, generationKwh, consumptionKwh };
   });
 
-  let carryOverCreditBankKwh = 0;
-  for (const item of rawMonthly) {
-    if (item.consumptionKwh <= 0 && item.generationKwh <= 0) continue;
-    const directCompensated = Math.min(item.gridConsumedKwh, item.injectedKwh);
-    const monthlySurplus = Math.max(0, item.injectedKwh - directCompensated);
-    const monthlyDeficit = Math.max(0, item.gridConsumedKwh - directCompensated);
-    const usedFromBank = Math.min(monthlyDeficit, carryOverCreditBankKwh);
-    carryOverCreditBankKwh = carryOverCreditBankKwh - usedFromBank + monthlySurplus;
-  }
+  // Simulação com banco de créditos anual ANEEL (regime permanente em 2 passos cíclicos):
+  // excedentes de meses com sobra compensam déficits de meses de maior consumo dentro do ciclo anual.
+  const simulateYearBilling = (
+    yearTariff: number,
+    degradationFactor: number,
+    fioBTransitionRatio: number,
+  ): { monthlyPoints: MonthlySimulationPoint[]; totalSavingsR: number } => {
+    const fioBShareForYear = baseFioBFraction * fioBTransitionRatio;
+    const rawYearMonths = baseMonthlyProfiles.map((profile) => {
+      const generationKwh = profile.generationKwh * degradationFactor;
+      const consumptionKwh = profile.consumptionKwh;
+      const instantConsumedKwh = Math.min(consumptionKwh, generationKwh * simultaneity);
+      const gridConsumedKwh = Math.max(0, consumptionKwh - instantConsumedKwh);
+      const injectedKwh = Math.max(0, generationKwh - instantConsumedKwh);
+      return {
+        ...profile,
+        generationKwh,
+        gridConsumedKwh,
+        injectedKwh,
+      };
+    });
 
-  let creditBankKwh = carryOverCreditBankKwh;
-  const monthlyData: MonthlySimulationPoint[] = rawMonthly.map((item) => {
-    const { month, days, hsp, generationKwh, consumptionKwh, gridConsumedKwh, injectedKwh } = item;
-    const balanceKwh = generationKwh - consumptionKwh;
+    let carryOverCreditBankKwh = 0;
+    for (const item of rawYearMonths) {
+      if (item.consumptionKwh <= 0 && item.generationKwh <= 0) continue;
+      const directCompensated = Math.min(item.gridConsumedKwh, item.injectedKwh);
+      const monthlySurplus = Math.max(0, item.injectedKwh - directCompensated);
+      const monthlyDeficit = Math.max(0, item.gridConsumedKwh - directCompensated);
+      const usedFromBank = Math.min(monthlyDeficit, carryOverCreditBankKwh);
+      carryOverCreditBankKwh = carryOverCreditBankKwh - usedFromBank + monthlySurplus;
+    }
 
-    if (consumptionKwh <= 0 && generationKwh <= 0) {
+    let creditBankKwh = carryOverCreditBankKwh;
+    let totalSavingsR = 0;
+
+    const monthlyPoints: MonthlySimulationPoint[] = rawYearMonths.map((item) => {
+      const { month, days, hsp, generationKwh, consumptionKwh, gridConsumedKwh, injectedKwh } = item;
+      const balanceKwh = generationKwh - consumptionKwh;
+
+      if (consumptionKwh <= 0 && generationKwh <= 0) {
+        return {
+          month,
+          days,
+          hsp: Number(hsp.toFixed(2)),
+          generationKwh: 0,
+          consumptionKwh: 0,
+          balanceKwh: 0,
+          billWithoutSolar: 0,
+          billWithSolar: 0,
+          savingsR: 0,
+        };
+      }
+
+      const billWithoutSolar = Math.max(consumptionKwh, availabilityCostKwh) * yearTariff + cip;
+
+      const directCompensatedKwh = Math.min(gridConsumedKwh, injectedKwh);
+      const monthlySurplusKwh = Math.max(0, injectedKwh - directCompensatedKwh);
+      const monthlyDeficitKwh = Math.max(0, gridConsumedKwh - directCompensatedKwh);
+
+      const bankCompensatedKwh = Math.min(monthlyDeficitKwh, creditBankKwh);
+      creditBankKwh = creditBankKwh - bankCompensatedKwh + monthlySurplusKwh;
+
+      const compensatedKwh = directCompensatedKwh + bankCompensatedKwh;
+      const remainingGridKwh = Math.max(0, gridConsumedKwh - compensatedKwh);
+
+      const energyChargeWithSolar =
+        remainingGridKwh * yearTariff + compensatedKwh * (yearTariff * fioBShareForYear);
+      const minAvailabilityCharge = availabilityCostKwh * yearTariff;
+      const billWithSolar = Math.max(energyChargeWithSolar, minAvailabilityCharge) + cip;
+
+      const savingsR = Math.max(0, billWithoutSolar - billWithSolar);
+      totalSavingsR += savingsR;
+
       return {
         month,
         days,
         hsp: Number(hsp.toFixed(2)),
-        generationKwh: 0,
-        consumptionKwh: 0,
-        balanceKwh: 0,
-        billWithoutSolar: 0,
-        billWithSolar: 0,
-        savingsR: 0,
+        generationKwh: Math.round(generationKwh),
+        consumptionKwh: Math.round(consumptionKwh),
+        balanceKwh: Math.round(balanceKwh),
+        billWithoutSolar: Number(billWithoutSolar.toFixed(2)),
+        billWithSolar: Number(billWithSolar.toFixed(2)),
+        savingsR: Number(savingsR.toFixed(2)),
       };
-    }
+    });
 
-    const billWithoutSolar = Math.max(consumptionKwh, availabilityCostKwh) * tariff + cip;
+    return { monthlyPoints, totalSavingsR };
+  };
 
-    const directCompensatedKwh = Math.min(gridConsumedKwh, injectedKwh);
-    const monthlySurplusKwh = Math.max(0, injectedKwh - directCompensatedKwh);
-    const monthlyDeficitKwh = Math.max(0, gridConsumedKwh - directCompensatedKwh);
-
-    const bankCompensatedKwh = Math.min(monthlyDeficitKwh, creditBankKwh);
-    creditBankKwh = creditBankKwh - bankCompensatedKwh + monthlySurplusKwh;
-
-    const compensatedKwh = directCompensatedKwh + bankCompensatedKwh;
-    const remainingGridKwh = Math.max(0, gridConsumedKwh - compensatedKwh);
-
-    const energyChargeWithSolar =
-      remainingGridKwh * tariff + compensatedKwh * (tariff * fioBShare);
-    const minAvailabilityCharge = availabilityCostKwh * tariff;
-    const billWithSolar = Math.max(energyChargeWithSolar, minAvailabilityCharge) + cip;
-
-    const savingsR = Math.max(0, billWithoutSolar - billWithSolar);
-
-    return {
-      month,
-      days,
-      hsp: Number(hsp.toFixed(2)),
-      generationKwh: Math.round(generationKwh),
-      consumptionKwh: Math.round(consumptionKwh),
-      balanceKwh: Math.round(balanceKwh),
-      billWithoutSolar: Number(billWithoutSolar.toFixed(2)),
-      billWithSolar: Number(billWithSolar.toFixed(2)),
-      savingsR: Number(savingsR.toFixed(2)),
-    };
-  });
+  const yearOneSimulation = simulateYearBilling(tariff, 1, firstYearTransitionRatio);
+  const monthlyData = yearOneSimulation.monthlyPoints;
 
   const estimatedAnnualGenKwh = monthlyData.reduce((s, m) => s + m.generationKwh, 0);
   const estimatedMonthlyGenKwh = estimatedAnnualGenKwh / 12;
@@ -651,12 +707,20 @@ export function calculateSolarQuote(
   let paybackFound = false;
 
   for (let year = 1; year <= 25; year++) {
+    const calendarYear = referenceStartYear + (year - 1);
     const degradationFactor = Math.pow(1 - degradationRate, year - 1);
     const tariffFactor = Math.pow(1 + inflationRate, year - 1);
     const yearGen = estimatedAnnualGenKwh * degradationFactor;
     const yearTariff = tariff * tariffFactor;
+    const yearFioBRatio = formState.financial.applyLei14300
+      ? getLei14300FioBTransitionRatio(calendarYear)
+      : 0;
+    const yearFioBTransitionPct = Math.round(yearFioBRatio * 100);
     const inverterMaintenance = year === 13 ? inverterCost * 0.5 : 0;
-    const grossYearSavings = firstYearSavings * degradationFactor * tariffFactor;
+    const grossYearSavings =
+      year === 1
+        ? firstYearSavings
+        : simulateYearBilling(yearTariff, degradationFactor, yearFioBRatio).totalSavingsR;
     const netYearSavings = grossYearSavings - inverterMaintenance;
 
     const prevNet = cumulativeSavings - finalPrice;
@@ -672,6 +736,8 @@ export function calculateSolarQuote(
     annualInflows.push(netYearSavings);
     cashflow25Years.push({
       year,
+      calendarYear,
+      fioBTransitionPct: yearFioBTransitionPct,
       generationKwh: Math.round(yearGen),
       tariff: Number(yearTariff.toFixed(2)),
       annualSavingsR: Math.round(netYearSavings),
@@ -777,6 +843,8 @@ export function calculateSolarQuote(
     paybackYears: normalizedPaybackYears,
     paybackMonthsRemainder: normalizedPaybackMonths,
     paybackTotalYears: paybackExactYears,
+    referenceStartYear,
+    firstYearFioBTransitionPct,
     irrAnnualPct,
     roi25YearsPct,
     financingInstallment,

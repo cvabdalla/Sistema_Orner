@@ -1582,7 +1582,7 @@ export function createInitialFormState(
       simultaneityPct: 30,
       applyLei14300: true,
       cipMonthly: 38,
-      energyInflationPct: 7.5,
+      energyInflationPct: 4.0,
       annualDegradationPct: 0.55,
       financingRateMonthlyPct: 1.59,
       financingMonths: 60,

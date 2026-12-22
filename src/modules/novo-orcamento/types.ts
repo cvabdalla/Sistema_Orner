@@ -473,6 +473,8 @@ export interface MonthlySimulationPoint {
 
 export interface CashflowYearPoint {
   year: number;
+  calendarYear?: number;
+  fioBTransitionPct?: number;
   generationKwh: number;
   tariff: number;
   annualSavingsR: number;
@@ -555,6 +557,8 @@ export interface SolarCalculationResult {
   paybackYears: number;
   paybackMonthsRemainder: number;
   paybackTotalYears: number;
+  referenceStartYear?: number;
+  firstYearFioBTransitionPct?: number;
   irrAnnualPct: number;
   roi25YearsPct: number;
   financingInstallment: number;

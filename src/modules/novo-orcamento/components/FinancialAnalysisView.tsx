@@ -74,7 +74,17 @@ export function FinancialAnalysisView({
                   Aplicar regra de transição Lei 14.300 (GD II)
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Considera incidência gradual sobre a parcela Fio B da energia injetada na rede
+                  {formState.financial.applyLei14300
+                    ? `Escadinha automática do Fio B: ${
+                        (result.referenceStartYear ?? 2026) <= 2026
+                          ? '2026 (60%) → 2027 (75%) → 2028 (90%) → 2029+ (100%)'
+                          : (result.referenceStartYear ?? 2026) === 2027
+                            ? '2027 (75%) → 2028 (90%) → 2029+ (100%)'
+                            : (result.referenceStartYear ?? 2026) === 2028
+                              ? '2028 (90%) → 2029+ (100%)'
+                              : '100% do Fio B vigente'
+                      }`
+                    : 'Desativado — simulação sem cobrança de Fio B (GD I / isenção)'}
                 </div>
               </div>
             </label>
@@ -167,6 +177,36 @@ export function FinancialAnalysisView({
                   }
                   className={inputBase}
                 />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Perfil do payback:
+              </span>
+              <div className="flex items-center gap-1">
+                {[
+                  { label: 'Simples (0%)', value: 0 },
+                  { label: 'Conservador (4%)', value: 4 },
+                  { label: 'Histórico (7,5%)', value: 7.5 },
+                ].map((preset) => {
+                  const isActive =
+                    Math.abs(formState.financial.energyInflationPct - preset.value) < 0.05;
+                  return (
+                    <button
+                      key={preset.value}
+                      type="button"
+                      onClick={() => updateFinancial('energyInflationPct', preset.value)}
+                      className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                        isActive
+                          ? 'bg-orange-50 dark:bg-orange-950/50 border-orange-300 dark:border-orange-700 text-orange-700 dark:text-orange-300'
+                          : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -327,9 +367,22 @@ export function FinancialAnalysisView({
                       return (
                         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md px-3 py-2.5 shadow-sm text-xs">
                           <p className="font-semibold text-slate-900 dark:text-slate-100 mb-1.5">
-                            Ano {pt.year} · Tarifa {formatBRL(pt.tariff, 2)}/kWh
+                            Ano {pt.year}
+                            {pt.calendarYear ? ` (${pt.calendarYear})` : ''} · Tarifa{' '}
+                            {formatBRL(pt.tariff, 2)}/kWh
                           </p>
                           <div className="space-y-1 tabular-nums">
+                            {formState.financial.applyLei14300 &&
+                              typeof pt.fioBTransitionPct === 'number' && (
+                                <div className="flex justify-between gap-4">
+                                  <span className="font-sans text-slate-600 dark:text-slate-400">
+                                    Escadinha Fio B
+                                  </span>
+                                  <span className="text-amber-700 dark:text-amber-400 font-medium">
+                                    {pt.fioBTransitionPct}%
+                                  </span>
+                                </div>
+                              )}
                             <div className="flex justify-between gap-4">
                               <span className="font-sans text-slate-600 dark:text-slate-400">
                                 Geração anual
